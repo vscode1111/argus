@@ -38,7 +38,7 @@ export class AppServerRpc {
   launchMode?: ProviderVpnMode;
 
   constructor(private readonly binary = resolveCodexBinary(), private readonly args = ['app-server'],
-    private readonly agent?: Pick<SessionState, 'agentToken' | 'daemonPort'>) {}
+    private readonly agent?: Pick<SessionState, 'agentToken' | 'agentScopeToken' | 'daemonPort'>) {}
 
   start(): Promise<void> {
     if (this.ready) return this.ready;

@@ -52,6 +52,64 @@ Do not add native protocol branches to React components. Run `npm run test:provi
 for the transport/lifecycle contract tests and the provider picker/switch Playwright
 specs for the browser workflow.
 
+## Local agent scope lookup
+
+**Endpoint** `GET https://127.0.0.1:<trusted-https-port>/agent/scope`, over the
+daemon's existing HTTPS listener. Send `Authorization: Bearer <ARGUS_AGENT_SCOPE_TOKEN>`.
+The route attests the caller's own native session. Argus supplies this scope
+token to execution children. It survives the initial session ID assignment and
+expires on clear or replacement. A replacement execution receives a new token.
+
+Successful requests return HTTP 200 with one of these JSON shapes.
+
+```json
+{"status":"verified","sessionId":"claude:00000000-0000-4000-8000-000000000001","company":"inventory","role":"work","goal":"stock-check"}
+{"status":"unknown"}
+```
+
+The graph supplies the company and goal keys. A worker needs one matching
+binding with role `work` or `review`. A coordinator with matching scope and a
+direct supervisory link to an eligible worker has role `orchestrator`. Missing
+or ambiguous membership returns `unknown`. These results attest current graph
+membership. Company data access requires independent authorization of the graph
+assignment.
+
+Responses use `Cache-Control: no-store`. Errors include only an `error` field.
+Status 400 indicates a supplied `sessionId`, 401 invalid or missing credentials,
+403 a non-loopback peer, non-loopback Host or browser Origin, 405 a method other
+than GET, and 503 an unavailable graph.
+
+From a local Node tool, require `scripts/agent-scope.cjs` from the Argus checkout
+or vendor the dependency-free file.
+
+```js
+const { getCallerScope } = require('./scripts/agent-scope.cjs');
+
+async function requireCallerScope(trustedEndpoint) {
+  const scope = await getCallerScope(trustedEndpoint);
+  if (scope.status !== 'verified') throw new Error('Verified Argus scope required');
+  return scope;
+}
+```
+
+The trusted launcher supplies `trustedEndpoint = { port, certificate }` from
+operator-controlled configuration. Use the daemon's HTTPS port and its exact
+leaf certificate in PEM format, provisioned before launch. Keep launcher
+configuration and the daemon private key outside the caller's control. Only the
+scope token comes from the calling session. The helper pins the service
+certificate on a fresh TLS connection before sending the bearer and validates
+both response shapes. The daemon can restart on the same port with the same
+certificate. A port or certificate change requires updated launcher
+configuration.
+
+Run the helper in a trusted per-session process, or pass credentials from an
+authenticated per-caller transport. Resolve membership for each authorization
+decision so clear and replacement take effect. A shared Hub process cannot
+identify several callers from one startup environment. Treat `unknown`,
+malformed replies and lookup failures as denied. The trust boundary includes the
+launcher's executable and runtime configuration and the operating system's
+protection of its files and processes.
+
 ## Commands
 
 Run `yarn dev:daemon` and open `http://localhost:5174` to share live sessions

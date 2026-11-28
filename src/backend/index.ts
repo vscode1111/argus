@@ -17,6 +17,7 @@ import { findWorkspaceForSession } from './sessions';
 import { lookupGrant, serveMedia } from './media';
 import { readConfig, CONFIG_PATH } from './config';
 import { startUsagePoller } from './usagePoller';
+import { serveAgentScope } from './agentIdentity';
 
 export type { ArgusConfig } from './config';
 
@@ -119,6 +120,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
 
   const httpServer = createServer((req, res) => {
     const urlPath = (req.url ?? '').split('?')[0];
+    if (urlPath === '/agent/scope') { serveAgentScope(req, res); return; }
     const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
     // Peer address, not the Origin header: Origin is client-supplied, and a request that
     // omits it was treated as local from anywhere (measured - see auth.ts).

@@ -9,6 +9,7 @@ import { defaultSelection } from './providers/store';
 
 export interface SessionState {
   readonly agentToken: string;
+  readonly agentScopeToken: string;
   daemonPort?: number;
   selection: ProviderSelection;
   runtime?: AgentSession;
@@ -77,13 +78,24 @@ export interface SessionState {
 }
 
 export function createSessionState(workspaceDir: string): SessionState {
+  let sessionId: string | undefined;
+  let scopeToken = randomBytes(32).toString('hex');
   const state: SessionState = {
     agentToken: randomBytes(32).toString('hex'),
+    get agentScopeToken() { return scopeToken; },
     selection: defaultSelection(),
     broadcast: undefined!,
     workspaceDir,
     serverDefaultModel: '',
-    sessionId: undefined,
+    get sessionId() { return sessionId; },
+    set sessionId(next) {
+      // A credential issued to a pending process can claim its first native ID.
+      // Clearing or replacing that ID starts a new scope credential lifetime.
+      if (next === undefined || (sessionId !== undefined && next !== sessionId)) {
+        scopeToken = randomBytes(32).toString('hex');
+      }
+      sessionId = next;
+    },
     currentProc: undefined,
     currentProcKey: undefined,
     toolMap: new Map(),

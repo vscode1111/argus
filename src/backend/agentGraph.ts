@@ -6,7 +6,7 @@ import { graphNode, scopeDocument, sessionId, name, integer, kinds, choice, work
 export type { GraphNode, ScopeDocument, EdgeKind } from './agentGraphValidation';
 type SQL = string | number | null;
 interface Database { exec(sql: string): void; close(): void; prepare(sql: string): { run(...args: SQL[]): unknown; get(...args: SQL[]): unknown; all(...args: SQL[]): unknown[] } }
-const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string) => Database };
+const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string, options?: { readOnly: boolean }) => Database };
 export interface EdgePush { questions: boolean; errors: boolean; turnEnd: boolean; milestones: 'tool-failure'[] }
 export interface Exchange { summary: string; time: number; awaitingReply: boolean; questionId?: string }
 export const DEFAULT_EDGE_PUSH: EdgePush = { questions: true, errors: true, turnEnd: true, milestones: [] };
@@ -50,8 +50,8 @@ export class AgentGraph {
       if ((db.prepare('SELECT schema_version FROM graph_meta').get() as { schema_version: number }).schema_version !== 1) throw Error('graph_schema_unsupported');
     }); fs.chmodSync(file, 0o600);
   }
-  private database<T>(run: (db: Database) => T): T {
-    const db = new DatabaseSync(this.file); try { db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;'); return run(db); } finally { db.close(); }
+  private database<T>(run: (db: Database) => T, readOnly = false): T {
+    const db = new DatabaseSync(this.file, { readOnly }); try { db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;'); return run(db); } finally { db.close(); }
   }
   private read(db: Database): StoredGraph {
     const meta = db.prepare('SELECT store_id, revision FROM graph_meta').get() as { store_id: string; revision: number };
@@ -60,7 +60,7 @@ export class AgentGraph {
     return canonicalGraph({ storeId: meta.store_id, storeRevision: meta.revision, nodes: decode<GraphNode>(db.prepare('SELECT payload FROM graph_nodes ORDER BY id').all()),
       edges: decode<GraphEdge>(db.prepare('SELECT payload FROM graph_edges ORDER BY id').all()).map(e => ({ ...e, push: edgePush(e.push) })), scopes: decode<GraphScope>(db.prepare('SELECT payload FROM graph_scopes ORDER BY company,goal').all()) });
   }
-  snapshot(): StoredGraph { return this.database(db => { db.exec('BEGIN'); try { const value = this.read(db); db.exec('COMMIT'); return value; } catch (e) { db.exec('ROLLBACK'); throw e; } }); }
+  snapshot({ readOnly = false } = {}): StoredGraph { return this.database(db => { db.exec('BEGIN'); try { const value = this.read(db); db.exec('COMMIT'); return value; } catch (e) { db.exec('ROLLBACK'); throw e; } }, readOnly); }
   onChange(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   private write<T>(run: (graph: StoredGraph) => T, beforeCommit?: () => void): T {
     let changed = false;

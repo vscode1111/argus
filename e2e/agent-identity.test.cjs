@@ -107,22 +107,24 @@ test('malformed identity input never logs the supplied token', async t => {
 });
 
 test('helper environments remove case variants of inherited identity', t => {
-  const previous = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^ARGUS_(AGENT_TOKEN|DAEMON_PORT)$/i.test(key)));
+  const previous = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^ARGUS_(AGENT_TOKEN|AGENT_SCOPE_TOKEN|DAEMON_PORT)$/i.test(key)));
   for (const key of Object.keys(previous)) delete process.env[key];
   process.env.argus_agent_token = randomBytes(32).toString('hex');
+  process.env.argus_agent_scope_token = randomBytes(32).toString('hex');
   process.env.argus_daemon_port = '3999';
   t.after(() => {
-    for (const key of Object.keys(process.env)) if (/^ARGUS_(AGENT_TOKEN|DAEMON_PORT)$/i.test(key)) delete process.env[key];
+    for (const key of Object.keys(process.env)) if (/^ARGUS_(AGENT_TOKEN|AGENT_SCOPE_TOKEN|DAEMON_PORT)$/i.test(key)) delete process.env[key];
     Object.assign(process.env, previous);
   });
   const env = require('../out/backend/agentEnvironment').agentEnvironment();
-  assert.equal(Object.keys(env).some(key => /^ARGUS_(AGENT_TOKEN|DAEMON_PORT)$/i.test(key)), false);
+  assert.equal(Object.keys(env).some(key => /^ARGUS_(AGENT_TOKEN|AGENT_SCOPE_TOKEN|DAEMON_PORT)$/i.test(key)), false);
 });
 
 test('both execution spawns overwrite inherited identity; metadata RPC strips it and keeps PATH', async t => {
   const originalSpawn = cp.spawn;
-  const previous = { token: process.env.ARGUS_AGENT_TOKEN, port: process.env.ARGUS_DAEMON_PORT };
+  const previous = { token: process.env.ARGUS_AGENT_TOKEN, scope: process.env.ARGUS_AGENT_SCOPE_TOKEN, port: process.env.ARGUS_DAEMON_PORT };
   process.env.ARGUS_AGENT_TOKEN = randomBytes(32).toString('hex'); process.env.ARGUS_DAEMON_PORT = '3999';
+  process.env.ARGUS_AGENT_SCOPE_TOKEN = randomBytes(32).toString('hex');
   const calls = [];
   cp.spawn = (binary, args, options) => {
     calls.push(options);
@@ -137,7 +139,7 @@ test('both execution spawns overwrite inherited identity; metadata RPC strips it
   };
   t.after(() => {
     cp.spawn = originalSpawn;
-    for (const [key, value] of [['ARGUS_AGENT_TOKEN', previous.token], ['ARGUS_DAEMON_PORT', previous.port]]) {
+    for (const [key, value] of [['ARGUS_AGENT_TOKEN', previous.token], ['ARGUS_AGENT_SCOPE_TOKEN', previous.scope], ['ARGUS_DAEMON_PORT', previous.port]]) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   });
@@ -146,16 +148,19 @@ test('both execution spawns overwrite inherited identity; metadata RPC strips it
   require('../out/backend/providers/claudeExecution').handleSend(state, { text: 'Check inventory totals.' });
   const execution = calls.at(-1).env;
   assert.equal(execution?.ARGUS_AGENT_TOKEN === state.agentToken, true, 'execution token matches owning entry');
+  assert.equal(execution?.ARGUS_AGENT_SCOPE_TOKEN === state.agentScopeToken, true);
   assert.equal(execution?.ARGUS_DAEMON_PORT, String(port));
   state.currentProc = undefined;
   const { AppServerRpc } = require('../out/backend/providers/rpc');
   const rpc = new AppServerRpc(process.execPath, [], state); await rpc.start();
   const owned = calls.at(-1).env;
   assert.equal(owned.ARGUS_AGENT_TOKEN === state.agentToken, true); assert.equal(owned.ARGUS_DAEMON_PORT, String(port));
+  assert.equal(owned.ARGUS_AGENT_SCOPE_TOKEN === state.agentScopeToken, true);
   rpc.dispose();
   const helper = new AppServerRpc(process.execPath, []); await helper.start();
   const unowned = calls.at(-1).env;
   assert.equal(unowned.ARGUS_AGENT_TOKEN, undefined); assert.equal(unowned.ARGUS_DAEMON_PORT, undefined);
+  assert.equal(unowned.ARGUS_AGENT_SCOPE_TOKEN, undefined);
   if (process.platform === 'win32') {
     const key = Object.keys(unowned).find(k => k.toLowerCase() === 'path');
     assert.equal(unowned[key].startsWith(path.win32.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin') + ';'), true);
