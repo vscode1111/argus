@@ -17,7 +17,8 @@ const stripTrailingSep = (p: string) => p.replace(/[\\/]+$/, '') || p;
  */
 export function matchesRequestedPath(got: string, wanted: string): boolean {
   const g = stripTrailingSep(got);
-  const w = stripTrailingSep(wanted);
+  // The host answers `~/x` with the expanded absolute path, so compare from the separator.
+  const w = stripTrailingSep(wanted).replace(/^~(?=[\\/])/, '');
   return g === w || g.endsWith(w) || g.endsWith(w.replace(/\//g, '\\'));
 }
 

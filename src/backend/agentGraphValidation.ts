@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import * as path from 'path';
 import { provider, providerForSession } from './providers/registry';
 
@@ -22,7 +23,7 @@ export function choice<T extends string>(value: unknown, choices: readonly T[]):
   if (!choices.includes(value as T)) throw Error('invalid_graph_choice'); return value as T;
 }
 export function sessionId(value: unknown): string {
-  const id = bounded(value, 160); if (!/^[a-zA-Z0-9:_-]+$/.test(id)) throw Error('invalid_graph_id'); providerForSession(id); return id;
+  const id = canonicalSessionId(bounded(value, 160)); if (!/^[a-zA-Z0-9:_-]+$/.test(id)) throw Error('invalid_graph_id'); providerForSession(id); return id;
 }
 export function workspace(value: unknown): string {
   const text = bounded(value, 1024); if (!path.isAbsolute(text) && !/^[a-zA-Z]:[\\/]/.test(text)) throw Error('invalid_graph_workspace'); return text;

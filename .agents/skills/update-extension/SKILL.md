@@ -21,7 +21,7 @@ Before scheduling the switch, check the daemon's environment. A conversation ser
 
 ## Build and install before interruption
 
-Save the current session ID and recovery URL in task notes. Read CODEX_SESSION_ID or CODEX_THREAD_ID when available and add the codex provider prefix once. In a Claude conversation read CLAUDE_CODE_SESSION_ID and use it without a prefix. Preserve the existing browser hostname, port and session query. Keep authentication material out of recovery notes and logs.
+Save the current session ID and recovery URL in task notes. Read CODEX_SESSION_ID or CODEX_THREAD_ID when available and add the codex provider prefix once. In a Claude conversation read CLAUDE_CODE_SESSION_ID and add the claude provider prefix once (Argus session IDs are `claude:<uuid>`; a bare UUID in an old link still resolves). Preserve the existing browser hostname, port and session query. Keep authentication material out of recovery notes and logs.
 
 Run `yarn ext:install` and monitor it through completion. The existing installer packages the current version, runs vscode:prepublish to build the webview, compile TypeScript and build the native focus helper, then installs dist/argus-<version>.vsix through code.cmd. Resolve a build or install failure before interrupting agents.
 

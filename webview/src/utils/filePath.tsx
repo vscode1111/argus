@@ -129,7 +129,11 @@ export const WIN_TAIL = `(?:(?:${PATH_SEG}[\\\\/])+(?:${PATH_FINAL})?|${PATH_FIN
 
 const FILE_PATH_RE = new RegExp(
   '(' +
-    `(?<![a-zA-Z])[A-Za-z]:[\\\\/]${WIN_TAIL}` +
+    // `~/x` and `~\x` are home-relative (the host expands them, filePreview.expandHome).
+    // Without this branch the unix one below matched from the slash and linked
+    // `/.argus/x.json`, a path that does not exist.
+    `(?<![\\p{L}\\p{N}_~])~[\\\\/](?:${PATH_CH}+[\\\\/])*@?[\\p{L}\\p{N}_.\\-]*\\.[\\p{L}\\p{N}_]+(?:-\\w+)*` +
+    `|(?<![a-zA-Z])[A-Za-z]:[\\\\/]${WIN_TAIL}` +
     `|\\/(?:${PATH_CH}+\\/)+@?[\\p{L}\\p{N}_.\\-]*\\.[\\p{L}\\p{N}_]+(?:-\\w+)*` +
     `|(?:${PATH_CH}+[\\\\/])+@?[\\p{L}\\p{N}_.\\-]*\\.[\\p{L}\\p{N}_]+(?:-\\w+)*` +
   ')' +

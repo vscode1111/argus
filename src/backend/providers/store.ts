@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../../shared/sessionId';
 import * as fs from 'fs';
 import * as path from 'path';
 import { CONFIG_PATH, readConfig } from '../config';
@@ -25,7 +26,8 @@ export function records(): SessionRecord[] {
     return data.filter((r): r is SessionRecord => !!r && typeof r.id === 'string'
       && typeof r.cwd === 'string' && typeof r.title === 'string' && typeof r.updatedAt === 'number'
       && !!r.selection && typeof r.selection.providerId === 'string' && typeof r.selection.model === 'string'
-      && typeof r.selection.effort === 'string' && typeof r.selection.thinking === 'boolean');
+      && typeof r.selection.effort === 'string' && typeof r.selection.thinking === 'boolean')
+      .map(r => ({ ...r, id: canonicalSessionId(r.id) }));
   } catch { return []; }
 }
 
@@ -43,16 +45,18 @@ export function sameWorkspace(a: string, b: string): boolean {
 }
 
 export function sessionRecord(id: string, cwd?: string): SessionRecord | undefined {
+  id = canonicalSessionId(id);
   return records().find(r => r.id === id && (cwd === undefined || sameWorkspace(r.cwd, cwd)));
 }
 
 export function saveSession(record: SessionRecord): void {
+  record = { ...record, id: canonicalSessionId(record.id) };
   const all = records().filter(r => r.id !== record.id);
   all.push(record);
   write(all);
 }
 
-export function forgetSession(id: string): void { write(records().filter(r => r.id !== id)); }
+export function forgetSession(id: string): void { id = canonicalSessionId(id); write(records().filter(r => r.id !== id)); }
 
 // First-run model for a provider that has no saved default yet. Keyed per provider
 // on purpose: an unlisted provider defers to its own default (every adapter reads an

@@ -1,5 +1,11 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
+
+/** `~/x` or `~\x` names a file under the home folder of the machine Argus runs on. */
+export function expandHome(p: string): string {
+  return /^~(?=[\\/]|$)/.test(p) ? path.join(os.homedir(), p.slice(1)) : p;
+}
 
 const IMAGE_EXTS: Record<string, string> = {
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
@@ -119,6 +125,7 @@ export function readFilePreview(
   requestedPath: string,
   workspaceDir: string,
 ): FilePreviewResult {
+  requestedPath = expandHome(requestedPath);
   const filePath = path.isAbsolute(requestedPath)
     ? requestedPath
     : path.resolve(workspaceDir, requestedPath);

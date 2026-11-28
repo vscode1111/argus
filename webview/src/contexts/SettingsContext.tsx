@@ -132,7 +132,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const setNotifyOnComplete = useCallback((v: boolean) => {
     update({ notifyOnComplete: v });
     if (v && !isVsCode && typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      Notification.requestPermission();
+      Notification.requestPermission().then(p => { if (p === 'granted') window.dispatchEvent(new Event('argus:notify-permission')); });
     }
   }, [update]);
 

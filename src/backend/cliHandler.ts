@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import { saveSession, sessionRecord } from './providers/store';
 import * as fs from 'fs';
 import type { spawn } from 'child_process';
@@ -178,7 +179,7 @@ export function handleCliEvent(s: SessionState, event: Record<string, unknown>):
 
 function handleSystemEvent(s: SessionState, event: Record<string, unknown>): void {
   if (event.subtype === 'init') {
-    const id = event.session_id as string;
+    const id = canonicalSessionId(event.session_id as string);
     const changed = id && id !== s.sessionId;
     s.sessionId = id;
     // Announce the id the CLI just assigned so the browser shims can put it in the

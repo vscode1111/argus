@@ -181,8 +181,9 @@ test('an initial explicit deep link survives before the first server frame', () 
 
 test('refresh cannot select a different conversation', async () => {
   const dir = `D:/sessions/${randomUUID()}`;
-  const currentId = randomUUID();
-  const otherId = randomUUID();
+  // Session state holds canonical IDs (src/shared/sessionId.ts).
+  const currentId = `claude:${randomUUID()}`;
+  const otherId = `claude:${randomUUID()}`;
   const frames = [];
   const socket = new EventEmitter();
   socket.readyState = 1;

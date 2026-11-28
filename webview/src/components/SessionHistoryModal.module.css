@@ -134,11 +134,14 @@
 .editBtn {
   right: 30px;
 }
+/* Browser only; left of the statistics button so neither covers the line count. */
 .linkBtn {
-  right: 52px;
+  right: 122px;
 }
+/* Left of the line-count column (which stays visible on hover, unlike the time): at
+   74px it sat exactly on top of the count. */
 .statsBtn {
-  right: 74px;
+  right: 100px;
   font-weight: 700;
 }
 .row:hover .editBtn,

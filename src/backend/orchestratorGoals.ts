@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -56,7 +57,7 @@ function legacyGoals(): OrchestratorGoal[] {
         || typeof data.workspace !== 'string' || typeof data.title !== 'string') continue;
       workers.push({ key: data.key as string, title: data.title.slice(0, 100),
         status: typeof data.status === 'string' ? data.status.slice(0, 30) : 'unknown',
-        sessionId: typeof data.sessionId === 'string' ? data.sessionId : undefined,
+        sessionId: typeof data.sessionId === 'string' ? canonicalSessionId(data.sessionId) : undefined,
         workspace: data.workspace, providerId: typeof data.providerId === 'string' ? data.providerId : undefined,
         model: typeof data.model === 'string' ? data.model : undefined,
         updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,

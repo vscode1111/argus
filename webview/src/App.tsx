@@ -28,6 +28,8 @@ import { sessionActivity } from './utils/sessionActivity';
 import noticeStyles from './components/ProviderNotice.module.css';
 import action from './components/shared/actionButton.module.css';
 import { showWebNotification } from './utils/webNotification';
+import { canonicalSessionId } from '../../src/shared/sessionId';
+import { ensurePushSubscription, dropPushSubscription } from './utils/webPush';
 
 function playCompletionSound(): void {
   try {
@@ -58,7 +60,7 @@ function notifTitle(workspacePath: string): string {
   return projectName ? `Argus/${projectName}` : 'Argus';
 }
 
-function fireNotification(title: string, body: string): void {
+function fireNotification(title: string, body: string, tag?: string): void {
   // VS Code webviews can't surface web Notifications to the OS, so route to the
   // extension host, which shows a native VS Code notification instead. In the
   // browser dev/app window the Notification API works directly.
@@ -69,7 +71,7 @@ function fireNotification(title: string, body: string): void {
   showWebNotification(title, body, () => {
     postMessage({ type: 'focusPanel' });
     window.focus();
-  });
+  }, tag);
 }
 
 function AppInner() {
@@ -89,7 +91,8 @@ function AppInner() {
   }
   const [initialSessionId] = React.useState(() => {
     const id = new URLSearchParams(window.location.search).get('session');
-    return id && /^(?:codex:[A-Za-z0-9_-]{1,128}|[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})$/.test(id) ? id : null;
+    // A bare UUID from an older link is the same Claude session as claude:<uuid>.
+    return id && /^(?:codex:[A-Za-z0-9_-]{1,128}|(?:claude:)?[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})$/.test(id) ? canonicalSessionId(id) : null;
   });
   const { showLogs, setShowLogs, soundOnComplete, notifyOnComplete } = useSettings();
   const messageListRef = useRef<MessageListHandle>(null);
@@ -244,11 +247,24 @@ function AppInner() {
         if (notifyOnComplete) {
           const lastUserMsg = [...state.messages].reverse().find(m => m.role === 'user');
           const body = lastUserMsg ? lastUserMsg.content.slice(0, 120) : 'Task complete';
-          fireNotification(notifTitle(state.workspacePath), body);
+          fireNotification(notifTitle(state.workspacePath), body, sessionIdRef.current ? 'argus:' + sessionIdRef.current : undefined);
         }
       }
     }
   }, [state.turnCompletions, soundOnComplete, notifyOnComplete]);
+
+  // Web Push: a phone freezes the tab it leaves, so a turn that ends while the user is in
+  // another app can only reach them through the push service (src/backend/webPush.ts).
+  // Resubscribing on each session change tells the server which sessions this device
+  // watches; the permission event covers the moment the user grants it.
+  useEffect(() => {
+    if (!state.wsConnected) return;
+    if (!notifyOnComplete) { void dropPushSubscription(); return; }
+    void ensurePushSubscription(sessionId);
+    const granted = () => void ensurePushSubscription(sessionIdRef.current);
+    window.addEventListener('argus:notify-permission', granted);
+    return () => window.removeEventListener('argus:notify-permission', granted);
+  }, [notifyOnComplete, sessionId, state.wsConnected]);
 
   useEffect(() => {
     setUsageWindows([]); setUsageError(undefined);
@@ -266,7 +282,7 @@ function AppInner() {
     if (hasPendingAsk && !hadPendingAsk.current && state.streaming?.notificationOrigin !== 'graph') {
       if (soundOnComplete) playCompletionSound();
       if (notifyOnComplete) {
-        fireNotification(notifTitle(state.workspacePath), 'Waiting for your answer');
+        fireNotification(notifTitle(state.workspacePath), 'Waiting for your answer', sessionIdRef.current ? 'argus:' + sessionIdRef.current : undefined);
       }
     }
     hadPendingAsk.current = hasPendingAsk;

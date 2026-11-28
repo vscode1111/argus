@@ -1,3 +1,4 @@
+import { canonicalSessionId, nativeClaudeSessionId } from '../shared/sessionId';
 import { hasAutomaticMarker } from './automaticMarker';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -176,12 +177,13 @@ export async function readSessionTitles(workspaceDir: string, ids: readonly stri
   const dir = resolveProjectDir(workspaceDir);
   const titles: { id: string; title: string }[] = [];
   if (!dir) return titles;
-  for (const id of ids) {
+  for (const raw of ids) {
+    const id = nativeClaudeSessionId(raw);
     if (!UUID_RE.test(id)) continue;
     let content: string;
     try { content = await fs.promises.readFile(path.join(dir, `${id}.jsonl`), 'utf8'); } catch { continue; }
     const { title, firstPrompt } = parseSessionMeta(content, true);
-    if (content) titles.push({ id, title: title || firstPrompt || 'Untitled' });
+    if (content) titles.push({ id: canonicalSessionId(id), title: title || firstPrompt || 'Untitled' });
   }
   return titles;
 }
@@ -190,6 +192,7 @@ export async function readSessionTitles(workspaceDir: string, ids: readonly stri
 // Settings "Info" tab. Null for a malformed id or a session not yet written to disk.
 export function sessionFilePath(sessionId: string, workspaceDir: string): string | null {
   if (sessionId.startsWith('codex:')) return codexSessionFilePath(sessionId.slice(6));
+  sessionId = nativeClaudeSessionId(sessionId);
   if (!UUID_RE.test(sessionId)) return null;
   const dir = resolveProjectDir(workspaceDir);
   return dir ? path.join(dir, `${sessionId}.jsonl`) : null;
@@ -284,6 +287,7 @@ function locateSessionFile(sessionId: string): string | null {
 // 10s on a session that was actively working). It answers "when did this last do
 // something", which is all it claims.
 export function sessionLastActivity(sessionId: string): number | null {
+  sessionId = nativeClaudeSessionId(sessionId);
   if (!UUID_RE.test(sessionId)) return null;
   const file = locateSessionFile(sessionId);
   if (!file) return null;
@@ -305,7 +309,7 @@ export function listSessions(workspaceDir: string): SessionSummary[] {
     if (!stat.isFile() || stat.size === 0) continue;
     const meta = readSessionMeta(full);
     out.push({
-      id,
+      id: canonicalSessionId(id),
       title: meta.title || meta.firstPrompt || 'Untitled',
       lastPrompt: meta.lastPrompt,
       delegated: meta.delegated,
@@ -390,7 +394,7 @@ export async function listAllSessions(includedIds: ReadonlySet<string> = new Set
           const st = fs.statSync(full);
           if (st.isFile() && st.size > 0) {
             files.push({ full, mtime: st.mtimeMs });
-            ids.push({ id, full, mtime: st.mtimeMs });
+            ids.push({ id: canonicalSessionId(id), full, mtime: st.mtimeMs });
           }
         } catch {}
       }
@@ -404,7 +408,7 @@ export async function listAllSessions(includedIds: ReadonlySet<string> = new Set
   }
   candidates.sort((a, b) => b.mtime - a.mtime);
   const out: GlobalSessionSummary[] = [];
-  for (const c of candidates.filter((candidate, index) => index < MAX_GLOBAL_SESSIONS || includedIds.has(candidate.id))) {
+  for (const c of candidates.filter((candidate, index) => index < MAX_GLOBAL_SESSIONS || includedIds.has(candidate.id) || includedIds.has(nativeClaudeSessionId(candidate.id)))) {
     const meta = readSessionMeta(c.full);
     out.push({
       id: c.id,
@@ -511,6 +515,7 @@ export async function listDir(target?: string): Promise<DirListing> {
 // Returns null when the id is malformed, no transcript exists, or the recovered
 // workspace path no longer exists on disk.
 export function findWorkspaceForSession(sessionId: string): string | null {
+  sessionId = nativeClaudeSessionId(sessionId);
   if (!UUID_RE.test(sessionId)) return null;
   const root = projectsRoot();
   let names: string[];
@@ -620,6 +625,7 @@ export function scanTranscriptForImage(file: string, toolUseId: string): ToolIma
 // Validate that a sessionId maps to a transcript file directly inside the project
 // dir (no traversal), returning the resolved path or null.
 function resolveSessionFile(sessionId: string, workspaceDir: string): string | null {
+  sessionId = nativeClaudeSessionId(sessionId);
   if (!UUID_RE.test(sessionId)) return null;
   const dir = resolveProjectDir(workspaceDir);
   if (!dir) return null;
@@ -793,7 +799,7 @@ export function renameSession(sessionId: string, workspaceDir: string, rawTitle:
   // Single-line JSON record: strip newlines and cap length.
   const title = rawTitle.replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
   if (!title) return false;
-  const record = JSON.stringify({ type: 'custom-title', customTitle: title, sessionId });
+  const record = JSON.stringify({ type: 'custom-title', customTitle: title, sessionId: nativeClaudeSessionId(sessionId) });
   try {
     // The record must be a complete line. The CLI may still be appending to this
     // transcript (renaming a session mid-turn is normal), and without the trailing
@@ -829,7 +835,7 @@ export function deleteSession(sessionId: string, workspaceDir: string): boolean 
   const base = path.dirname(file);
   let removed = false;
   try { if (fs.existsSync(file)) { fs.rmSync(file); removed = true; } } catch {}
-  const sub = path.resolve(path.join(base, sessionId));
+  const sub = path.resolve(path.join(base, nativeClaudeSessionId(sessionId)));
   if (path.dirname(sub) === base) {
     try { if (fs.existsSync(sub)) fs.rmSync(sub, { recursive: true, force: true }); } catch {}
   }

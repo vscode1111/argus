@@ -1,7 +1,8 @@
 const cp = require('node:child_process'), fs = require('node:fs'), path = require('node:path'), { createHash } = require('node:crypto');
 const spawn = cp.spawn, histories = new Map(), workspaces = new Map();
 const sessions = require('../../out/backend/sessions'), find = sessions.findWorkspaceForSession;
-sessions.findWorkspaceForSession = id => workspaces.get(id) ?? find(id);
+// Argus asks with claude:<uuid>; the fake CLI reports the bare UUID.
+sessions.findWorkspaceForSession = id => workspaces.get(id) ?? workspaces.get(String(id).replace(/^claude:/, '')) ?? find(id);
 cp.spawn = (binary, args, options) => {
   if (args?.[0] !== 'app-server' && !args?.includes('--input-format')) return spawn(binary, args, options);
   const rpc = args[0] === 'app-server', resumed = args[args.indexOf('--resume') + 1];
@@ -25,7 +26,7 @@ cp.spawn = (binary, args, options) => {
     buffer += String(data); let newline;
     while ((newline = buffer.indexOf('\n')) !== -1) {
       const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-      try { const message = JSON.parse(line); if (message.type === 'system' && message.subtype === 'init') bind(message.session_id);
+      try { const message = JSON.parse(line); if (message.type === 'system' && message.subtype === 'init') bind('claude:' + message.session_id);
         else if (message.result?.thread?.id) bind('codex:' + message.result.thread.id);
       } catch {}
     }

@@ -8,7 +8,7 @@ import { copyImageToClipboard } from '../utils/win32Clipboard';
 import { showWindowsToast } from '../utils/win32Toast';
 
 import { readDaemon, ensureDaemon, restartDaemon, FOCUS_PROTOCOL } from '../extension';
-import { readFilePreview } from '../../backend/filePreview';
+import { readFilePreview, expandHome } from '../../backend/filePreview';
 import { buildWorkspaceInfo } from '../../backend/workspaceInfo';
 
 export class ChatPanel {
@@ -117,7 +117,7 @@ export class ChatPanel {
 
   private async onWebviewMessage(msg: { type: string; path?: string; line?: number; url?: string; data?: string; mediaType?: string; active?: boolean; outcome?: string; title?: string; body?: string }): Promise<void> {
     if (msg.type === 'openFile' && msg.path) {
-      const uri = vscode.Uri.file(msg.path);
+      const uri = vscode.Uri.file(expandHome(msg.path));
       const opts: vscode.TextDocumentShowOptions = { preview: true, viewColumn: vscode.ViewColumn.One };
       if (typeof msg.line === 'number') {
         const pos = new vscode.Position(Math.max(0, msg.line - 1), 0);

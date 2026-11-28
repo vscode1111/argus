@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
@@ -88,6 +89,7 @@ function getDatabase(): DatabaseSync {
       CREATE INDEX IF NOT EXISTS requests_session_started_idx ON requests(session_id, started_at_ms);
     `);
     migrateLegacy(db);
+    canonicalizeSessionIds(db);
     database = db;
     return db;
   } catch (error) {
@@ -97,15 +99,16 @@ function getDatabase(): DatabaseSync {
 }
 
 function insertRequest(db: DatabaseSync, record: RequestStat): void {
+  const sessionId = canonicalSessionId(record.sessionId);
   db.prepare('INSERT OR IGNORE INTO workspaces(path) VALUES (?)').run(record.workspacePath);
   db.prepare(`INSERT INTO sessions(id, workspace_id, provider_id) VALUES (?, (SELECT id FROM workspaces WHERE path = ?), ?)
     ON CONFLICT(id) DO UPDATE SET workspace_id = excluded.workspace_id, provider_id = excluded.provider_id`)
-    .run(record.sessionId, record.workspacePath, record.providerId);
+    .run(sessionId, record.workspacePath, record.providerId);
   db.prepare('INSERT OR IGNORE INTO models(provider_id, name) VALUES (?, ?)').run(record.providerId, record.model);
   db.prepare(`INSERT OR IGNORE INTO requests
     (id, session_id, model_id, started_at_ms, ended_at_ms, duration_ms, input_tokens, output_tokens, outcome)
     VALUES (?, ?, (SELECT id FROM models WHERE provider_id = ? AND name = ?), ?, ?, ?, ?, ?, ?)`)
-    .run(record.id, record.sessionId, record.providerId, record.model, record.startedAt,
+    .run(record.id, sessionId, record.providerId, record.model, record.startedAt,
       record.endedAt, record.durationMs, record.inputTokens, record.outputTokens, record.outcome);
 }
 
@@ -145,16 +148,45 @@ function migrateLegacy(db: DatabaseSync): void {
   }
 }
 
+// Claude IDs used to be stored bare; Argus now uses `claude:<uuid>` (src/shared/sessionId.ts).
+export function canonicalizeSessionIds(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const candidates = db.prepare('SELECT id FROM sessions WHERE length(id) = 36').all() as { id: string }[];
+    const merge = db.prepare(`INSERT INTO sessions(id, workspace_id, provider_id, task_key)
+      SELECT ?, workspace_id, provider_id, task_key FROM sessions WHERE id = ?
+      ON CONFLICT(id) DO UPDATE SET
+        workspace_id = COALESCE(sessions.workspace_id, excluded.workspace_id),
+        provider_id = COALESCE(sessions.provider_id, excluded.provider_id),
+        task_key = COALESCE(sessions.task_key, excluded.task_key)`);
+    const moveRequests = db.prepare('UPDATE requests SET session_id = ? WHERE session_id = ?');
+    const removeLegacy = db.prepare('DELETE FROM sessions WHERE id = ?');
+    for (const { id } of candidates) {
+      const canonicalId = canonicalSessionId(id);
+      if (canonicalId === id) continue;
+      merge.run(canonicalId, id);
+      moveRequests.run(canonicalId, id);
+      removeLegacy.run(id);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export function closeStatsDatabase(): void {
   database?.close();
   database = undefined;
 }
 
 export function deleteSessionStats(sessionId: string): void {
+  sessionId = canonicalSessionId(sessionId);
   getDatabase().prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
 }
 
 export function setSessionTaskKey(sessionId: string, taskKey: string | null): string | null {
+  sessionId = canonicalSessionId(sessionId);
   if (!sessionId || sessionId.length > 128) throw new Error('Invalid session ID');
   const normalized = taskKey?.trim().toUpperCase() || null;
   if (normalized && !/^[A-Z][A-Z0-9]*-\d{1,10}$/.test(normalized)) throw new Error('Use an issue key such as SCSOL-29');
@@ -169,6 +201,7 @@ export function readSessionTaskKeys(): Record<string, string> {
 }
 
 export function readSessionTaskKey(sessionId: string): string | null {
+  sessionId = canonicalSessionId(sessionId);
   const row = getDatabase().prepare('SELECT task_key FROM sessions WHERE id = ?').get(sessionId) as { task_key: string | null } | undefined;
   return row?.task_key ?? null;
 }
@@ -231,6 +264,7 @@ export function noteCodexUsage(state: SessionState, inputTokens: number, outputT
 }
 
 export function readRequestStats(sessionId: string): RequestStat[] {
+  sessionId = canonicalSessionId(sessionId);
   if (!sessionId) return [];
   return getDatabase().prepare(`SELECT r.id, r.session_id AS sessionId, w.path AS workspacePath,
     s.provider_id AS providerId, m.name AS model, r.started_at_ms AS startedAt,

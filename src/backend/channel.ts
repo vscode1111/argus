@@ -3,6 +3,7 @@ import type { WebSocket } from 'ws';
 import { createSessionState, type SessionState } from './sessionState';
 import { killProc } from './cli';
 import type { ReplayMessage } from './sessions';
+import { notifyPush } from './webPush';
 import { displaySegments, latestPage, rememberSessionReplay, replayPageBefore, type HistoryPageSource } from './sessionPages';
 import { noteRequestEvent } from './sessionStats';
 import { sessionJournal } from './sessionJournal';
@@ -534,6 +535,7 @@ function createBroadcastForEntry(entry: SessionEntry): (msg: string) => void {
       noteRequestEvent(entry.state, parsed);
       applyMsg(entry, parsed);
       observeAgentGraph(entry.state, parsed);
+      notifyPush(entry.state, parsed);
     }
     if (parsed?.type === 'contextUsage') entry.lastContextUsage = { sessionId: entry.state.sessionId, frame: msg };
     if (parsed?.type === 'clear') entry.lastContextUsage = null;

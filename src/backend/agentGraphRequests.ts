@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import type { WebSocket } from 'ws';
@@ -182,7 +183,7 @@ export async function handleAgentGraphRequest(ws: WebSocket, message: Record<str
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId, ok: true }));
       } else if (message.type === 'linkAgents') {
         const nodes = message.nodes === undefined ? [] : message.nodes;
-        if (!Array.isArray(nodes) || nodes.length > 2 || nodes.some(n => ![parent, child].includes((n as { id?: string })?.id ?? ''))) throw Error('graph_invalid_nodes');
+        if (!Array.isArray(nodes) || nodes.length > 2 || nodes.some(n => ![parent, child].includes(canonicalSessionId((n as { id?: string })?.id ?? '')))) throw Error('graph_invalid_nodes');
         const edge = graph.store.link(parent, child, kind as EdgeKind, nodes, message.role === undefined ? undefined : bounded(message.role, 40));
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId, ok: true, edge }));
       } else { graph.store.unlink(parent, child, kind as EdgeKind); if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId, ok: true })); }

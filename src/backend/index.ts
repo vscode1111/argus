@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import { sessionRecord, sameWorkspace, selectionFor } from './providers/store';
 import { createServer } from 'http';
 import { createServer as createHttpsServer } from 'https';
@@ -110,6 +111,9 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
     '/webview.js': ['webview.js', 'text/javascript; charset=utf-8'],
     '/webview.css': ['webview.css', 'text/css; charset=utf-8'],
     '/ws-bridge.js': ['ws-bridge.js', 'text/javascript; charset=utf-8'],
+    // Service worker for Web Push (src/backend/webPush.ts); served from the root so its
+    // scope covers the whole page.
+    '/sw.js': ['sw.js', 'text/javascript; charset=utf-8'],
     '/argus-icon.ico': ['argus-icon.ico', 'image/x-icon'],
   };
 
@@ -463,7 +467,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
     // placed in the wrong channel could not be fixed by any later message. An id that
     // resolves nowhere (malformed, unknown, or its workspace is gone) is dropped and
     // the connection proceeds on ?dir= alone.
-    const rawSession = reqUrl.searchParams.get('session');
+    const rawSession = canonicalSessionId(reqUrl.searchParams.get('session'));
     const strict = reqUrl.searchParams.get('purpose') === 'dashboard-target';
     const providerId = reqUrl.searchParams.get('provider');
     if (strict) {

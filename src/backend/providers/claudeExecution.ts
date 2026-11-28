@@ -1,3 +1,4 @@
+import { nativeClaudeSessionId } from '../../shared/sessionId';
 import { spawn } from 'child_process';
 import { agentEnvironment } from '../agentEnvironment';
 import { nativeQuestionAnswers, resolveClaudeQuestion, clearClaudeQuestions } from './claudeQuestions';
@@ -95,7 +96,7 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
   const procKey = route + ':' + baseArgs.join(' ');
   const args = [...baseArgs];
   if (s.sessionId && (!s.currentProc || s.currentProcKey !== procKey)) {
-    args.push('--resume', s.sessionId);
+    args.push('--resume', nativeClaudeSessionId(s.sessionId));
   }
 
   if (!msg._silent) {

@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import type { WebSocket } from 'ws';
 import type { Channel } from './channel';
 import { findAgentState, listAgentStates, acquireSessionEntry } from './channel';
@@ -120,14 +121,14 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     const r = bySocket.get(ws);
     if (!r || !r.fresh || r.registered || r.company !== company || r.goal !== goal || r.key !== key || r.token !== msg.agentToken || r.state !== channel.getClientState(ws)
       || r.state.sessionId || r.state.runtime || r.state.currentProc || channel.getViewingSessionId(ws)) throw Error('graph_assignment_required');
-    if (caller ? caller.sessionId !== msg.parent : typeof msg.parent !== 'string') throw Error('agent_forbidden');
+    if (caller ? caller.sessionId !== canonicalSessionId(msg.parent) : typeof msg.parent !== 'string') throw Error('agent_forbidden');
     const binding = worker(msg.worker); const scope = store.readScope(company, goal);
     if (!scope?.data || JSON.stringify(binding) !== JSON.stringify(r.binding) || binding.sessionId !== null || binding.providerId !== r.state.selection.providerId || binding.model !== r.state.selection.model || binding.effort !== r.state.selection.effort
       || !sameWorkspace(binding.workspace, r.state.workspaceDir)) throw Error('graph_worker_conflict');
     if (scope.data.workers[key] || Object.values(scope.data.workers).some(w => w.role === binding.role)) throw Error('graph_worker_conflict');
     const saved = store.updateScope(company, goal, { ...scope.data, workers: { ...scope.data.workers, [key]: binding } }, integer(msg.expectedRevision));
     r.registered = true; r.binding = binding; r.revision = saved.revision;
-    const parentId = String(msg.parent);
+    const parentId = canonicalSessionId(String(msg.parent));
     r.off = onAgentGraphChange((state, event) => {
       if (state !== r.state) return;
       if (r.state !== channel.getClientState(ws) || event?.type === 'clear') { r.close(); return; }

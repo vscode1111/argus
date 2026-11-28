@@ -94,6 +94,13 @@
       var params = new URLSearchParams(window.location.search);
       var dir = params.get('dir');
       var session = params.get('session');
+      // An older link carries the bare Claude UUID; Argus names it claude:<uuid> (src/shared/sessionId.ts).
+      if (session && /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/.test(session)) {
+        session = 'claude:' + session;
+        var canonicalUrl = new URL(window.location.href);
+        canonicalUrl.searchParams.set('session', session);
+        window.history.replaceState(null, '', canonicalUrl.pathname + '?' + canonicalUrl.searchParams.toString().replace(/%3A/gi, ':') + canonicalUrl.hash);
+      }
       var nonce = params.get('nonce');
       // ?mock=1 isolates e2e mock tests: do not forward these data-query messages to
       // the live dev backend (their async replies would clobber injected mock data).
@@ -117,7 +124,8 @@
         if (session) p.set('session', session);
         if (useBackendPort) p.set('backendPort', requestedPort);
         if (new URLSearchParams(window.location.search).get('view') === 'agents') p.set('view', 'agents');
-        var hash = p.toString();
+        // A colon is valid in a query: keep session=claude:<uuid> readable instead of claude%3A...
+        var hash = p.toString().replace(/%3A/gi, ':');
         if (window.location.search.slice(1) !== hash) {
           var newUrl = window.location.pathname + (hash ? '?' + hash : '');
           window.history.replaceState(null, '', newUrl);

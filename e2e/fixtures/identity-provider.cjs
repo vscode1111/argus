@@ -33,7 +33,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       emit({ type: 'system', subtype: 'init', session_id: id });
       await new Promise(r => setTimeout(r, 20));
       const current = await identity();
-      const checks = { pending: pending.sessionId === null, assigned: current.sessionId === id,
+      const checks = { pending: pending.sessionId === null, assigned: current.sessionId === `claude:${id}`,
         workspace: current.workspace === process.cwd(), provider: current.providerId === 'claude',
         port: Number(process.env.ARGUS_DAEMON_PORT) > 0 };
       emit({ type: 'assistant', message: { content: [{ type: 'text', text: JSON.stringify(checks) }] } });

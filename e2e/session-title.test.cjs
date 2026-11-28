@@ -25,7 +25,8 @@ function transcript(lines) {
   return id;
 }
 const prompt = (text) => [{ type: 'user', message: { role: 'user', content: text } }, { type: 'last-prompt', lastPrompt: text }];
-const titleOf = (id) => sessions.listSessions(workspace).find((s) => s.id === id);
+// Listed IDs are canonical (claude:<uuid>, src/shared/sessionId.ts); transcript files keep the bare UUID.
+const titleOf = (id) => sessions.listSessions(workspace).find((s) => s.id === 'claude:' + id);
 
 before(() => { fs.mkdirSync(workspace, { recursive: true }); fs.mkdirSync(projectDir, { recursive: true }); });
 after(() => {

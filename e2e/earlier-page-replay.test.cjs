@@ -9,7 +9,7 @@ const { sendInitialPage, SESSION_PAGE_SIZE, INITIAL_HISTORY_BATCHES } = require(
 
 test('earlier pages reuse the client replay, including after refresh and live attach', async () => {
   const dir = `D:/sessions/${randomUUID()}`;
-  const id = randomUUID();
+  const id = `claude:${randomUUID()}`;
   const messages = Array.from({ length: SESSION_PAGE_SIZE * (INITIAL_HISTORY_BATCHES + 2) }, (_, index) => ({ id: `message-${index}`, role: 'user', content: `Entry ${index}` }));
   const channel = getOrCreateChannel(dir);
   const socket = new EventEmitter();

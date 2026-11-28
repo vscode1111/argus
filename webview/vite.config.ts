@@ -15,6 +15,11 @@ function copyWsBridge() {
         resolve(__dirname, 'public/ws-bridge.js'),
         resolve(__dirname, '../media/ws-bridge.js'),
       );
+      // Web Push service worker, served by the daemon at /sw.js.
+      copyFileSync(
+        resolve(__dirname, 'public/sw.js'),
+        resolve(__dirname, '../media/sw.js'),
+      );
     },
   };
 }

@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
@@ -19,6 +20,23 @@ export interface GraphEdge { id: string; from: string; to: string; kind: EdgeKin
 export interface GraphScope { company: string; goal: string; owned: true; revision: number; receipt: string | null; data: ScopeDocument | null }
 export interface StoredGraph { storeId: string; storeRevision: number; nodes: GraphNode[]; edges: GraphEdge[]; scopes: GraphScope[] }
 const decode = <T>(rows: unknown[]) => rows.map(row => JSON.parse((row as { payload: string }).payload) as T);
+/** Every session-ID field of a stored graph in canonical form (`claude:<uuid>`, src/shared/sessionId.ts). */
+export function canonicalGraph(graph: StoredGraph): StoredGraph {
+  const c = canonicalSessionId;
+  for (const node of graph.nodes) node.id = c(node.id);
+  for (const edge of graph.edges) {
+    let from = c(edge.from), to = c(edge.to);
+    if (edge.kind === 'peer' && from > to) [from, to] = [to, from];
+    edge.from = from; edge.to = to; edge.id = JSON.stringify([edge.kind, from, to]);
+  }
+  for (const scope of graph.scopes) {
+    if (!scope.data) continue;
+    for (const worker of Object.values(scope.data.workers)) if (worker.sessionId) worker.sessionId = c(worker.sessionId);
+    const config = scope.data.coordinatorConfiguration;
+    if (config && typeof config.sessionId === 'string') config.sessionId = c(config.sessionId);
+  }
+  return graph;
+}
 export class AgentGraph {
   private listeners = new Set<() => void>();
   constructor(readonly file: string) {
@@ -37,8 +55,10 @@ export class AgentGraph {
   }
   private read(db: Database): StoredGraph {
     const meta = db.prepare('SELECT store_id, revision FROM graph_meta').get() as { store_id: string; revision: number };
-    return { storeId: meta.store_id, storeRevision: meta.revision, nodes: decode<GraphNode>(db.prepare('SELECT payload FROM graph_nodes ORDER BY id').all()),
-      edges: decode<GraphEdge>(db.prepare('SELECT payload FROM graph_edges ORDER BY id').all()).map(e => ({ ...e, push: edgePush(e.push) })), scopes: decode<GraphScope>(db.prepare('SELECT payload FROM graph_scopes ORDER BY company,goal').all()) };
+    // Records written before Claude IDs carried their `claude:` prefix are read as canonical
+    // and rewritten on the next change; see canonicalGraph.
+    return canonicalGraph({ storeId: meta.store_id, storeRevision: meta.revision, nodes: decode<GraphNode>(db.prepare('SELECT payload FROM graph_nodes ORDER BY id').all()),
+      edges: decode<GraphEdge>(db.prepare('SELECT payload FROM graph_edges ORDER BY id').all()).map(e => ({ ...e, push: edgePush(e.push) })), scopes: decode<GraphScope>(db.prepare('SELECT payload FROM graph_scopes ORDER BY company,goal').all()) });
   }
   snapshot(): StoredGraph { return this.database(db => { db.exec('BEGIN'); try { const value = this.read(db); db.exec('COMMIT'); return value; } catch (e) { db.exec('ROLLBACK'); throw e; } }); }
   onChange(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
@@ -73,11 +93,11 @@ export class AgentGraph {
   }
   putNodes(nodes: unknown[]): void { this.write(graph => this.nodes(graph, nodes)); }
   setUserStopped(id: string, stopped: boolean): void {
-    sessionId(id); if (typeof stopped !== 'boolean') throw Error('invalid_graph_stop');
+    id = sessionId(id); if (typeof stopped !== 'boolean') throw Error('invalid_graph_stop');
     this.write(graph => { const node = graph.nodes.find(n => n.id === id); if (node && !!node.userStopped !== stopped) node.userStopped = stopped; });
   }
   configurePush(from: string, to: string, kind: EdgeKind, value: unknown, expected: number): void {
-    sessionId(from); sessionId(to); choice(kind, kinds); integer(expected); const push = edgePush(value);
+    from = sessionId(from); to = sessionId(to); choice(kind, kinds); integer(expected); const push = edgePush(value);
     if (kind === 'peer') throw Error('graph_peer_subscription');
     this.write(graph => {
       if (graph.storeRevision !== expected) throw Error('graph_revision_conflict');
@@ -91,10 +111,11 @@ export class AgentGraph {
       summary, time: Date.now(), awaitingReply: !!questionId, ...(questionId ? { questionId } : {}) }; });
   }
   resolveReverse(child: string, questionId: string): void {
+    child = canonicalSessionId(child);
     this.write(graph => { for (const edge of graph.edges) if (edge.to === child && edge.reverse?.questionId === questionId) edge.reverse = { ...edge.reverse, awaitingReply: false }; });
   }
   private edge(graph: StoredGraph, from: string, to: string, kind: EdgeKind): GraphEdge {
-    sessionId(from); sessionId(to); choice(kind, kinds); if (from === to) throw Error('graph_self_edge');
+    from = sessionId(from); to = sessionId(to); choice(kind, kinds); if (from === to) throw Error('graph_self_edge');
     if (!graph.nodes.some(n => n.id === from) || !graph.nodes.some(n => n.id === to)) throw Error('graph_node_missing');
     if (kind === 'peer' && from > to) [from, to] = [to, from]; const id = JSON.stringify([kind, from, to]);
     const existing = graph.edges.find(e => e.id === id); if (existing) return existing;
@@ -110,11 +131,11 @@ export class AgentGraph {
     return this.write(graph => { this.nodes(graph, nodes); if (role !== undefined && graph.nodes.find(n => n.id === to)?.role !== role) throw Error('graph_role_conflict'); return this.edge(graph, from, to, kind); });
   }
   unlink(from: string, to: string, kind: EdgeKind): void {
-    sessionId(from); sessionId(to); choice(kind, kinds); if (kind === 'peer' && from > to) [from, to] = [to, from];
+    from = sessionId(from); to = sessionId(to); choice(kind, kinds); if (kind === 'peer' && from > to) [from, to] = [to, from];
     this.write(graph => { graph.edges = graph.edges.filter(e => !(e.from === from && e.to === to && e.kind === kind)); });
   }
   removeNode(id: string): void {
-    sessionId(id); this.write(graph => {
+    id = sessionId(id); this.write(graph => {
       if (graph.scopes.some(s => s.data && (Object.values(s.data.workers).some(w => w.sessionId === id) || s.data.coordinatorConfiguration?.sessionId === id))) throw Error('graph_node_referenced');
       graph.nodes = graph.nodes.filter(n => n.id !== id); graph.edges = graph.edges.filter(e => e.from !== id && e.to !== id);
     });
@@ -124,7 +145,7 @@ export class AgentGraph {
     return this.write(graph => {
       const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
       const binding = scope?.data?.workers[key];
-      if (!binding || binding.sessionId || graph.nodes.some(n => n.id === child.id)) throw Error('graph_assignment_conflict');
+      if (!binding || binding.sessionId || graph.nodes.some(n => n.id === canonicalSessionId(child.id))) throw Error('graph_assignment_conflict');
       if (binding.providerId !== child.providerId || binding.role !== child.role || workspaceIdentity(binding.workspace) !== workspaceIdentity(child.workspace)) throw Error('graph_assignment_conflict');
       // Validate the parent's identity without passing server-owned stop state as node input.
       const { userStopped: _userStopped, ...parentIdentity } = parent;
@@ -135,9 +156,11 @@ export class AgentGraph {
     });
   }
   recordForward(parent: string, child: string, summary: string): void {
+    parent = canonicalSessionId(parent); child = canonicalSessionId(child);
     this.write(graph => { for (const edge of graph.edges) if (edge.from === parent && edge.to === child && edge.kind !== 'peer') edge.forward = { summary: bounded(summary, 200), time: Date.now(), awaitingReply: true }; });
   }
   resolveForward(child: string): void {
+    child = canonicalSessionId(child);
     this.write(graph => { for (const edge of graph.edges) if (edge.to === child && edge.forward?.awaitingReply) edge.forward = { ...edge.forward, awaitingReply: false }; });
   }
   private scope(graph: StoredGraph, company: string, goal: string, value: unknown, expected: number, receipt?: string): GraphScope {

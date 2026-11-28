@@ -124,6 +124,9 @@ export function isAutomatedClient(ws: WebSocket): boolean {
   const m = meta.get(ws);
   return !!m && !m.origin && !m.browser;
 }
+export function clientUserAgent(ws: WebSocket): string | undefined {
+  return meta.get(ws)?.userAgent || undefined;
+}
 export function isUiClient(ws: WebSocket): boolean {
   const m = meta.get(ws);
   return !!m && (!!m.origin || m.browser);

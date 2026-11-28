@@ -1,3 +1,5 @@
+import { canonicalSessionId } from '../shared/sessionId';
+const SESSION_ID_MESSAGES = new Set(['resumeSession', 'refreshSession', 'loadEarlier', 'deleteSession', 'renameSession', 'getSessionActivity', 'getSubagentThread', 'getSessionStats', 'setSessionTaskKey']);
 import { getCliLaunchCount, resetCliLaunchCount } from './providers/claudeExecution';
 import { runtime, providerForSession, restoreSelection, selectionMessage } from './providers/registry';
 import { agentIdentity } from './agentIdentity';
@@ -30,7 +32,7 @@ import { createLoginHandler } from './login';
 import { type SessionState } from './sessionState';
 import { type Channel, listActiveSessions, listOwnedProcs, listAgentStates, acquireSessionEntry } from './channel';
 import { listCliProcesses, killCliProcess, cpuCoreCount, invalidateProcessSamples } from './processes';
-import { type ClientInfo, type CloseClientResult, isAutomatedClient, isUiClient } from './clients';
+import { type ClientInfo, type CloseClientResult, isAutomatedClient, isUiClient, clientUserAgent } from './clients';
 import { withAutomaticMarker } from './automaticMarker';
 import { readAuth, setPassword, clearPassword, dropAllSessions, sessionCount, MIN_PASSWORD_LENGTH } from './auth';
 import { broadcastBgTasks } from './cliHandler';
@@ -41,6 +43,7 @@ import { searchFiles, type FileSearchResult } from './fileSearch';
 import { workspaceChanges } from './workspaceChanges';
 import { listOrchestratorGoals } from './orchestratorGoals';
 import { beginRequest, readRequestStats, readSessionTaskKey, readSessionTaskKeys, setSessionTaskKey } from './sessionStats';
+import { loadVapid, saveSubscription, removeSubscription } from './webPush';
 import { sendInitialPage, sendEarlierPage, sendCachedEarlierPage, sendProviderEarlierPage } from './sessionPages';
 import { loadSessionHistory } from './sessionHistory';
 
@@ -285,6 +288,13 @@ export function attachClientHandlers(
       s.sendLog('warn', 'Malformed WS message');
       return;
     }
+    // Session IDs arrive bare from older pages, links and scripts; Argus works with
+    // `claude:<uuid>` (src/shared/sessionId.ts). Only these messages carry a session in `id`:
+    // elsewhere `id` is a request or interaction ID that may itself be a bare UUID.
+    if (SESSION_ID_MESSAGES.has(msg.type)) msg.id = canonicalSessionId(msg.id);
+    msg.expectedSessionId = canonicalSessionId(msg.expectedSessionId);
+    const pushMsg = msg as { sessionId?: unknown };
+    if (msg.type === 'pushSubscribe' || msg.type === 'watchSession') pushMsg.sessionId = canonicalSessionId(pushMsg.sessionId);
 
     if (msg.type === 'whoami') {
       const identity = await agentIdentity(msg.agentToken);
@@ -718,6 +728,15 @@ export function attachClientHandlers(
     } else if (msg.type === 'getOrchestratorGoals') {
       const goals = listOrchestratorGoals();
       ws.send(JSON.stringify({ type: 'orchestratorGoals', goals }));
+    } else if (msg.type === 'getPushKey') {
+      const { vapid, error } = loadVapid();
+      ws.send(JSON.stringify(vapid ? { type: 'pushKey', key: vapid.publicKey } : { type: 'pushKey', error }));
+    } else if (msg.type === 'pushSubscribe') {
+      const push = msg as unknown as { subscription?: unknown; sessionId?: unknown };
+      const result = saveSubscription(push.subscription, typeof push.sessionId === 'string' ? push.sessionId : undefined, clientUserAgent(ws));
+      ws.send(JSON.stringify({ type: 'pushSubscribed', ...result }));
+    } else if (msg.type === 'pushUnsubscribe') {
+      removeSubscription((msg as unknown as { endpoint?: unknown }).endpoint);
     } else if (msg.type === 'getBgTasks') {
       // Same shape: the count is pushed only when it changes, so a client that joined
       // mid-watch (page reload, daemon restart) has to ask for the current one.

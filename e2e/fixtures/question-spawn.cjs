@@ -8,7 +8,8 @@ const spawn = cp.spawn;
 const workspaces = new Map();
 const sessions = require('../../out/backend/sessions');
 const nativeWorkspace = sessions.findWorkspaceForSession;
-sessions.findWorkspaceForSession = id => workspaces.get(id) ?? nativeWorkspace(id);
+// Argus asks with claude:<uuid>; the fake CLI reports the bare UUID.
+sessions.findWorkspaceForSession = id => workspaces.get(id) ?? workspaces.get(String(id).replace(/^claude:/, '')) ?? nativeWorkspace(id);
 cp.spawn = (binary, args, options) => {
   if (args?.[0] === 'app-server' || args?.includes('--input-format')) {
     const serverModule = path.resolve(__dirname, '../../out/backend/index.js');

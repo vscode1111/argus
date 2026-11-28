@@ -1,3 +1,4 @@
+import { canonicalSessionId } from '../shared/sessionId';
 import { execFile, execFileSync } from 'child_process';
 import * as os from 'os';
 import { CLAUDE_IMAGE_WIN, CLAUDE_PROC_POSIX, CODEX_IMAGE_WIN, CODEX_PROC_POSIX, IS_WIN } from './cli';
@@ -318,7 +319,7 @@ export async function listCliProcesses(owned: OwnedProcs): Promise<CliProcessLis
     // its own command line cannot name the session; the server's registry can.
     const mine = owned.owned.get(p.pid) ?? owned.owned.get(p.ppid);
     const ownedSession = mine?.sessionId;
-    const sessionId = resume?.[1] ?? (ownedSession || undefined);
+    const sessionId = canonicalSessionId(resume?.[1]) ?? (ownedSession || undefined);
     return {
       pid: p.pid,
       ppid: p.ppid,
