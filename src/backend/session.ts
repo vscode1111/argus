@@ -88,6 +88,7 @@ export function buildAskFollowUp(rawQuestions: unknown, answers: Record<string, 
 
 export interface ConnectionHooks {
   strictTarget?: { sessionId: string; workspace: string; providerId: string };
+  hostWorkerControl?: () => boolean;
   onSettingsChange?: () => void;
   getClientCount?: () => number;
   /** One row per connection the count above describes - see clients.ts. */
@@ -307,6 +308,10 @@ export function attachClientHandlers(
     let controlledState = s;
     const expectedTarget = channel.getViewingSessionId(ws) ?? s.sessionId;
     const checkControl = () => {
+      if (msg.agentToken === undefined && hooks.hostWorkerControl
+        && ['stop', 'toolAnswer', 'providerResponse'].includes(msg.type) && !hooks.hostWorkerControl()) {
+        throw Error('agent_forbidden');
+      }
       if (hooks.strictTarget || msg.expectedSessionId !== undefined || msg.expectedWorkspace !== undefined) {
         const target = hooks.strictTarget;
         if (ws.readyState !== 1 || channel.getClientState(ws) !== controlledState || channel.getViewingSessionId(ws)

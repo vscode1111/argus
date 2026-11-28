@@ -10,6 +10,8 @@ playwright-report/
 *.log
 media/webview.js
 media/webview.css
+media/send-approval.js
+media/send-approval.css
 media/ws-bridge.js
 media/sw.js
 media/argus-focus.exe

@@ -1,4 +1,4 @@
-import { randomBytes, scryptSync, timingSafeEqual } from 'crypto';
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ARGUS_DIR, LEGACY_ARGUS_DIR, migrateLegacyFile } from './paths';
@@ -132,15 +132,30 @@ export function clearPassword(currentPassword: string): SetPasswordResult {
  * Constant-time credential check. Returns false when nothing is configured, so a server
  * with no password refuses every remote client rather than accepting any of them.
  */
-export function verifyPassword(user: string, password: string): boolean {
+function passwordRecord(user: string, password: string): AuthRecord | undefined {
   const record = readAuth();
-  if (!record) return false;
-  if (typeof password !== 'string' || password.length === 0) return false;
+  if (!record || typeof password !== 'string' || password.length === 0) return;
   // The user field is a label, not a secret; an empty configured user accepts anything.
-  if (record.user && String(user ?? '') !== record.user) return false;
+  if (!record.user || String(user ?? '') === record.user) return record;
+}
+
+function matchesPassword(record: AuthRecord, actual: Buffer) {
   const expected = Buffer.from(record.hash, 'hex');
-  const actual = Buffer.from(hashPassword(password, record.salt), 'hex');
   return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+export function verifyPassword(user: string, password: string): boolean {
+  const record = passwordRecord(user, password);
+  return !!record && matchesPassword(record, Buffer.from(hashPassword(password, record.salt), 'hex'));
+}
+
+export async function verifyPasswordAsync(user: string, password: string): Promise<boolean> {
+  const record = passwordRecord(user, password);
+  if (!record) return false;
+  const actual = await new Promise<Buffer>((resolve, reject) => {
+    scrypt(password, record.salt, SCRYPT_KEYLEN, (error, key) => error ? reject(error) : resolve(key));
+  });
+  return matchesPassword(record, actual);
 }
 
 interface Session {

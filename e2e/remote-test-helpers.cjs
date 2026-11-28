@@ -44,7 +44,7 @@ function findOpenssl() {
  * Nothing is committed: a test key in the repository would still be a private key in
  * the repository. Returns undefined when no openssl is available.
  */
-function makeCerts(dir, { ips = ['127.0.0.1'], dns = ['localhost'] } = {}) {
+function makeCerts(dir, { ips = ['127.0.0.1'], dns = ['localhost'], client = false } = {}) {
   const openssl = findOpenssl();
   if (!openssl) return undefined;
   const f = (name) => path.join(dir, name);
@@ -55,7 +55,7 @@ function makeCerts(dir, { ips = ['127.0.0.1'], dns = ['localhost'] } = {}) {
   run('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', f('server.key'));
   run('req', '-new', '-key', f('server.key'), '-subj', '/CN=Argus Test', '-out', f('server.csr'));
   const san = [...ips.map((ip) => `IP:${ip}`), ...dns.map((d) => `DNS:${d}`)].join(',');
-  fs.writeFileSync(f('ext.cnf'), `basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=${san}\n`);
+  fs.writeFileSync(f('ext.cnf'), `basicConstraints=CA:FALSE\nextendedKeyUsage=${client ? 'clientAuth' : 'serverAuth'}\nsubjectAltName=${san}\n`);
   run('x509', '-req', '-in', f('server.csr'), '-CA', f('ca.crt'), '-CAkey', f('ca.key'), '-CAcreateserial',
     '-days', '2', '-sha256', '-extfile', f('ext.cnf'), '-out', f('server.crt'));
   // A second, unrelated key for the "key does not match certificate" case.

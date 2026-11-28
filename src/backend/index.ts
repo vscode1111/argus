@@ -18,6 +18,8 @@ import { lookupGrant, serveMedia } from './media';
 import { readConfig, CONFIG_PATH } from './config';
 import { startUsagePoller } from './usagePoller';
 import { serveAgentScope } from './agentIdentity';
+import { HOST_WORKER_AUTHORITY_PATH, HOST_WORKER_AUTHORITY_HEADER, loadHostWorkerAuthority } from './hostWorkerAuthority';
+import { TLSSocket } from 'node:tls';
 
 export type { ArgusConfig } from './config';
 
@@ -98,6 +100,8 @@ const TLS_RETRY_FAST_COUNT = 25;
 const TLS_RETRY_SLOW_MS = 2000;
 
 export function startServer(options: StartServerOptions = {}): Promise<ArgusServer> {
+  const workerAuthority = loadHostWorkerAuthority();
+  if (workerAuthority && !options.tls) throw new Error('Host worker control requires Argus HTTPS');
   const PORT = options.port ?? 3001;
   const MODEL = options.model ?? DEFAULT_MODEL;
   const nonce = randomBytes(16).toString('hex');
@@ -120,6 +124,15 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
 
   const httpServer = createServer((req, res) => {
     const urlPath = (req.url ?? '').split('?')[0];
+    if (urlPath === HOST_WORKER_AUTHORITY_PATH) {
+      if (req.method === 'GET' && workerAuthority && req.socket instanceof TLSSocket) {
+        res.writeHead(204, { 'Cache-Control': 'no-store', [HOST_WORKER_AUTHORITY_HEADER]: workerAuthority.fingerprint });
+      } else {
+        res.writeHead(404);
+      }
+      res.end();
+      return;
+    }
     if (urlPath === '/agent/scope') { serveAgentScope(req, res); return; }
     const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
     // Peer address, not the Origin header: Origin is client-supplied, and a request that
@@ -511,7 +524,8 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
     // The upgrade headers (Origin, User-Agent, peer address) are gone once this handler
     // returns, so what the connection list shows about a client is captured here.
     noteClientConnect(ws, req, { browser: isBrowserClient });
-    attachClientHandlers(ws, channel, MODEL, { onSettingsChange: enforceOrigins, getClientCount: clientCount, getClients: () => listClients(wss.clients, ws), closeClient: (id) => closeClient(wss.clients, id, ws), onAuthChange: enforceAuth, getServerPort: () => serverPort, onRestartRequest: options.onRespawn ? doRestart : undefined, onStopRequest: options.onIdleShutdown ? doStop : undefined, fresh: isBrowserClient, sessionId, panelId, strictTarget: strict ? { sessionId: sessionId!, workspace: workspaceDir, providerId: providerId! } : undefined });
+    attachClientHandlers(ws, channel, MODEL, { onSettingsChange: enforceOrigins, getClientCount: clientCount, getClients: () => listClients(wss.clients, ws), closeClient: (id) => closeClient(wss.clients, id, ws), onAuthChange: enforceAuth, getServerPort: () => serverPort, onRestartRequest: options.onRespawn ? doRestart : undefined, onStopRequest: options.onIdleShutdown ? doStop : undefined, fresh: isBrowserClient, sessionId, panelId, strictTarget: strict ? { sessionId: sessionId!, workspace: workspaceDir, providerId: providerId! } : undefined,
+      hostWorkerControl: workerAuthority && (() => workerAuthority.admits(req.socket)) });
     if (strict && ws.readyState === 1) ws.send(JSON.stringify({ type: 'targetReady', sessionId, workspace: channel.getClientState(ws).workspaceDir, providerId }));
     broadcastClientCount();
   });
@@ -539,6 +553,11 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       socket.destroy();
       return;
     }
+    if (workerAuthority && reqUrl.searchParams.get('purpose') === 'dashboard-target' && !workerAuthority.admits(req.socket)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     wss.handleUpgrade(req, socket, head as Buffer, (ws) => {
       wss.emit('connection', ws, req);
     });
@@ -559,7 +578,8 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   }
   function startHttps(tls: NonNullable<StartServerOptions['tls']>, attempt = 0): void {
     if (httpsClosed) return;
-    const server = createHttpsServer({ cert: tls.cert, key: tls.key, minVersion: 'TLSv1.2' },
+    const server = createHttpsServer({ cert: tls.cert, key: tls.key, minVersion: 'TLSv1.2',
+      ...(workerAuthority && { requestCert: true, rejectUnauthorized: false }) },
       (req, res) => httpServer.emit('request', req, res));
     server.on('upgrade', (req, socket, head) => httpServer.emit('upgrade', req, socket, head));
     // A failed handshake (a scanner, a client that does not trust the certificate) is
