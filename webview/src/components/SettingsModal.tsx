@@ -11,6 +11,7 @@ import { ClientsModal } from './ClientsModal';
 import { PasswordInput } from './shared/PasswordInput';
 import { ProviderVpnSettings } from './ProviderVpnSettings';
 import styles from './SettingsModal.module.css';
+import { showWebNotification } from '../utils/webNotification';
 
 interface ToggleProps {
   id: string;
@@ -478,7 +479,7 @@ export function SettingsModal({ onClose, workspacePath, version }: Props) {
     Notification.requestPermission().then(p => {
       setNotifPerm(p);
       if (p === 'granted') {
-        new Notification('Argus', { body: 'Notifications enabled!' });
+        showWebNotification('Argus', 'Notifications enabled!');
       }
     });
   }

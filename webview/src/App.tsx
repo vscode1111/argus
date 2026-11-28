@@ -27,6 +27,7 @@ import { fmtLineCount } from './utils/text';
 import { sessionActivity } from './utils/sessionActivity';
 import noticeStyles from './components/ProviderNotice.module.css';
 import action from './components/shared/actionButton.module.css';
+import { showWebNotification } from './utils/webNotification';
 
 function playCompletionSound(): void {
   try {
@@ -65,13 +66,10 @@ function fireNotification(title: string, body: string): void {
     postMessage({ type: 'notify', title, body });
     return;
   }
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
-  const n = new Notification(title, { body });
-  n.onclick = () => {
+  showWebNotification(title, body, () => {
     postMessage({ type: 'focusPanel' });
     window.focus();
-    n.close();
-  };
+  });
 }
 
 function AppInner() {
