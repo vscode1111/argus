@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { setup, sync, emit, requests, snapshot } from './fixtures/agent-graph-ui';
+import { setup, sync, emit, requests, snapshot, expandAgents } from './fixtures/agent-graph-ui';
 import { waitForApp } from './helpers';
 
 const failure = { type: 'agentGraph', ok: false, error: { code: 'graph_refresh_failed' } };
@@ -28,6 +28,7 @@ test('refresh failure coalesces into one correlated snapshot shared by relations
   await expect(page.getByRole('button', { name: /Stock worker/ })).toHaveCount(0);
   const value = snapshot(); value.nodes[2].title = 'Updated stock worker'; value.scopes[0].data.goal.title = 'Updated inventory delivery';
   await sync(page, value);
+  await expandAgents(page);
   await expect(page.getByRole('button', { name: /Updated stock worker/ })).toBeVisible();
   await page.getByRole('button', { name: 'Company goals' }).click();
   await expect(page.getByRole('dialog', { name: 'Company goals' })).toContainText('Updated inventory delivery');
@@ -52,6 +53,7 @@ for (const outcome of ['failed', 'timeout'] as const) test(`a ${outcome} recover
   await expect(panel.getByRole('button', { name: /Stock worker/ })).toHaveCount(0);
   await retry.click();
   expect(await graphQueries(page)).toHaveLength(3); await sync(page);
+  await expandAgents(page);
   await expect(panel.getByRole('button', { name: /Stock worker/ })).toBeVisible();
 });
 
@@ -63,6 +65,7 @@ test('disconnect cancels recovery and a batched reconnect ignores the replaced r
   await expect.poll(async () => (await graphQueries(page)).length).toBe(3); await sync(page);
   await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
   await emit(page, { ...failure, requestId: recovery.requestId }); await page.clock.fastForward(10000);
+  await expandAgents(page);
   await expect(page.getByRole('button', { name: /Stock worker/ })).toBeVisible(); expect(await graphQueries(page)).toHaveLength(3);
 });
 

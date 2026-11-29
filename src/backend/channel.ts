@@ -606,6 +606,13 @@ function snapshotPage(entry: SessionEntry) {
   return { earlier: segments.slice(0, page.before), blocks: entry.snapshot.blocks.slice(page.before) };
 }
 
+// Live text and its replay from disk can differ only in whitespace (separators between
+// provider message items); a byte-exact comparison then appended the whole turn twice.
+function sameText(a: string | undefined, b: string | undefined): boolean {
+  const norm = (value: string | undefined) => (value ?? '').replace(/\s+/g, ' ').trim();
+  return norm(a) === norm(b);
+}
+
 function mergeHistory(stored: ReplayMessage[], recent: ChannelMessage[], activeTurnId?: string, pagedActiveTurn = false, previousTurns: ReplayMessage[] = []): Array<ReplayMessage | ChannelMessage> {
   if (pagedActiveTurn) {
     let currentUser = recent.length - 1;
@@ -631,7 +638,7 @@ function mergeHistory(stored: ReplayMessage[], recent: ChannelMessage[], activeT
   let overlap = Math.min(savedMessages.length, recent.length);
   while (overlap > 0 && !recent.slice(0, overlap).every((message, index) => {
     const saved = savedMessages[savedMessages.length - overlap + index];
-    return saved.role === message.role && saved.content === message.content;
+    return saved.role === message.role && sameText(saved.content, message.content);
   })) overlap--;
   return [...savedMessages, ...recent.slice(overlap)];
 }

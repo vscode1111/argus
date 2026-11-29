@@ -8,6 +8,8 @@ import * as path from 'path';
 test('a rename from another client updates the open session header', { tag: ['@shared'] }, async ({ page }) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-session-name-'));
   const id = randomUUID();
+  // The transcript file keeps the CLI's bare UUID; Argus lists and reports it as claude:<uuid>.
+  const sessionId = 'claude:' + id;
   const projectDir = path.join(os.homedir(), '.claude', 'projects', path.resolve(workspace).replace(/[^a-zA-Z0-9]/g, '-'));
   const transcript = path.join(projectDir, `${id}.jsonl`);
   fs.mkdirSync(projectDir, { recursive: true });
@@ -24,12 +26,12 @@ test('a rename from another client updates the open session header', { tag: ['@s
     await expect(page.getByPlaceholder('Ask Argus')).toBeVisible();
     await page.getByRole('button', { name: 'Session history' }).click();
     const dialog = page.getByRole('dialog', { name: 'Session History' });
-    await expect(dialog.locator(`[data-session-id="${id}"]`)).toBeVisible();
-    await dialog.locator(`[data-session-id="${id}"]`).click();
+    await expect(dialog.locator(`[data-session-id="${sessionId}"]`)).toBeVisible();
+    await dialog.locator(`[data-session-id="${sessionId}"]`).click();
     await expect(page.locator('button.sessionNameBtn')).toHaveText('Initial conversation');
     await page.getByRole('button', { name: 'Session history' }).click();
     const openDialog = page.getByRole('dialog', { name: 'Session History' });
-    await expect(openDialog.locator(`[data-session-id="${id}"]`)).toContainText('Initial conversation');
+    await expect(openDialog.locator(`[data-session-id="${sessionId}"]`)).toContainText('Initial conversation');
 
     const port = process.env.ARGUS_E2E_PORT ?? '3001';
     const nonce = (await (await fetch(`http://localhost:${port}/nonce`)).text()).trim();
@@ -45,7 +47,7 @@ test('a rename from another client updates the open session header', { tag: ['@s
         if (message.requestId !== requestId) return;
         clearTimeout(timer);
         if (message.type === 'sessionList') {
-          const stored = message.sessions.find((session: { id: string }) => session.id === id);
+          const stored = message.sessions.find((session: { id: string }) => session.id === sessionId);
           if (stored?.title === 'Updated conversation') resolve();
           else reject(new Error(`Stored title: ${stored?.title}`));
         }
@@ -55,7 +57,7 @@ test('a rename from another client updates the open session header', { tag: ['@s
     ws.send(JSON.stringify({ type: 'renameSession', id, title: 'Updated conversation', requestId }));
     await renamed;
     await expect(page.locator('button.sessionNameBtn')).toHaveText('Updated conversation', { timeout: 3_000 });
-    await expect(openDialog.locator(`[data-session-id="${id}"]`)).toContainText('Updated conversation');
+    await expect(openDialog.locator(`[data-session-id="${sessionId}"]`)).toContainText('Updated conversation');
   } finally {
     ws?.close();
     fs.rmSync(transcript, { force: true });

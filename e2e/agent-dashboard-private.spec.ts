@@ -35,14 +35,14 @@ test('built dashboard preserves view and exact cross-workspace session identity 
     await dashboard.getByRole('row').filter({ hasText: 'Parents: Synthetic inventory' }).getByRole('button', { name: 'Open Synthetic inventory', exact: true }).click();
     await expect(page).toHaveURL(new RegExp('session=' + childId));
     expect(new URL(page.url()).searchParams.has('view')).toBe(false);
-    await expect(page.getByRole('region', { name: 'Linked sessions' })).toContainText('Synthetic inventory');
+    await expect(page.getByRole('group', { name: 'Parent sessions' })).toContainText('Synthetic inventory');
     await expect.poll(() => loadedIds.includes(childId)).toBe(true);
     await page.goBack(); await expect(dashboard).toContainText('2 matches');
     expect(new URL(page.url()).searchParams.get('session')).toBe(childId);
     expect(new URL(page.url()).searchParams.get('dir')?.toLowerCase()).toBe(path.join(server.dir, 'dispatch').toLowerCase());
     await page.reload(); await expect(dashboard).toContainText('2 matches');
     await dashboard.getByRole('button', { name: 'Back to conversation' }).click();
-    await expect(page.getByRole('region', { name: 'Linked sessions' })).toContainText('Synthetic inventory');
+    await expect(page.getByRole('group', { name: 'Parent sessions' })).toContainText('Synthetic inventory');
     expect(sockets.every(url => new URL(url).port === String(server.info.port))).toBe(true);
     receipt = { pid: server.info.pid, port: server.info.port, bundleSha256: hash(bytes), checkoutModule: server.spawns.find((m: any) => m.hasIdentity)?.serverModule, checkoutModuleSha256: server.spawns.find((m: any) => m.hasIdentity)?.serverHash, diagramCheck, allSocketsPrivate: true, explicitSessionOverridesStaleDirAndPanel: true, crossWorkspaceHistoryRetainsTarget: true, realProviderCalls: 0 };
     await page.screenshot({ path: test.info().outputPath('built-dashboard-conversation.png') });

@@ -254,3 +254,80 @@ test('opening an idle entry does not replay an abandoned streaming snapshot', ()
     destroyChannel(cwd);
   }
 });
+
+test('a finished Codex turn with several agent messages is not shown twice when reopened', () => {
+  const cwd = path.join(os.tmpdir(), `history-multi-agent-${randomUUID()}`);
+  const frames = [];
+  const streamer = { readyState: 1, send() {} };
+  const viewer = { readyState: 1, send(frame) { frames.push(JSON.parse(frame)); } };
+  const first = 'I will run the test suite.';
+  const second = '`npm test` passed. All tests passed.';
+  try {
+    const channel = getOrCreateChannel(cwd);
+    channel.addClient(streamer, true);
+    const live = channel.getClientState(streamer);
+    live.sessionId = `codex:${randomUUID()}`;
+    // What the Codex adapter emits live: emitAgentText puts a blank line before the second agent message.
+    live.broadcast(JSON.stringify({ type: 'message', message: { id: 'live-user', role: 'user', content: 'test' } }));
+    live.broadcast(JSON.stringify({ type: 'thinking_start' }));
+    live.broadcast(JSON.stringify({ type: 'text_chunk', text: first }));
+    live.broadcast(JSON.stringify({ type: 'tool_start', call: { id: 'cmd', name: 'commandExecution', input: { command: 'npm test' } } }));
+    live.broadcast(JSON.stringify({ type: 'tool_end', call: { id: 'cmd', name: 'commandExecution', input: { command: 'npm test' }, result: 'ok' } }));
+    live.broadcast(JSON.stringify({ type: 'text_chunk', text: '\n\n' + second }));
+    live.broadcast(JSON.stringify({ type: 'done' }));
+    live.cliDone = true;
+    const stored = replayThread({ turns: [
+      { id: 'earlier-turn', items: [
+        { id: 'earlier-user', type: 'userMessage', content: [{ type: 'text', text: 'Earlier request' }] },
+        { id: 'earlier-answer', type: 'agentMessage', text: 'Earlier result' },
+      ] },
+      { id: 'test-turn', items: [
+        { id: 'stored-user', type: 'userMessage', content: [{ type: 'text', text: 'test' }] },
+        { id: 'a1', type: 'agentMessage', text: first },
+        { id: 'cmd', type: 'commandExecution', command: 'npm test', status: 'completed', aggregatedOutput: 'ok' },
+        { id: 'a2', type: 'agentMessage', text: second },
+      ] },
+    ] });
+    // The replay reproduces the live separator, so the two sources agree byte for byte.
+    assert.equal(stored.at(-1).content, `${first}\n\n${second}`);
+    channel.addClient(viewer);
+    frames.length = 0;
+    channel.replayHistory(viewer, stored);
+    const loaded = frames.find(frame => frame.type === 'sessionLoaded');
+    assert.equal(loaded.messages.filter(message => message.role === 'user' && message.content === 'test').length, 1);
+    assert.equal(loaded.messages.filter(message => message.role === 'assistant' && message.content.includes(second)).length, 1);
+    assert.equal(loaded.messages.filter(message => message.content === 'Earlier result').length, 1);
+  } finally {
+    destroyChannel(cwd);
+  }
+});
+
+test('overlap matching ignores whitespace-only differences between live text and its replay', () => {
+  const cwd = path.join(os.tmpdir(), `history-whitespace-${randomUUID()}`);
+  const frames = [];
+  const streamer = { readyState: 1, send() {} };
+  const viewer = { readyState: 1, send(frame) { frames.push(JSON.parse(frame)); } };
+  try {
+    const channel = getOrCreateChannel(cwd);
+    channel.addClient(streamer, true);
+    const live = channel.getClientState(streamer);
+    live.sessionId = `codex:${randomUUID()}`;
+    live.broadcast(JSON.stringify({ type: 'message', message: { id: 'u', role: 'user', content: 'Status?' } }));
+    live.broadcast(JSON.stringify({ type: 'thinking_start' }));
+    live.broadcast(JSON.stringify({ type: 'text_chunk', text: 'Part one.\n\nPart two.' }));
+    live.broadcast(JSON.stringify({ type: 'done' }));
+    live.cliDone = true;
+    const stored = [{ id: 'su', role: 'user', content: 'Status?' }, { id: 'sa', role: 'assistant', content: 'Part one.Part two.'.replace('.P', '. P') }];
+    channel.addClient(viewer);
+    frames.length = 0;
+    channel.replayHistory(viewer, stored);
+    const loaded = frames.find(frame => frame.type === 'sessionLoaded');
+    assert.equal(loaded.messages.length, 2);
+    // Control: a genuinely different answer is still kept as a separate message.
+    frames.length = 0;
+    channel.replayHistory(viewer, [stored[0], { id: 'sb', role: 'assistant', content: 'Something else' }]);
+    assert.equal(frames.find(frame => frame.type === 'sessionLoaded').messages.length, 4);
+  } finally {
+    destroyChannel(cwd);
+  }
+});

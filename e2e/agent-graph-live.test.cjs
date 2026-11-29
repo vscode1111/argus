@@ -128,7 +128,7 @@ test('both providers project normalized needs-input/running/idle/terminal facts 
     observeAgentGraph(s, { type: 'done', interrupted: true }); assert.equal(projectAgentState(s).status, 'stopped');
     s.sessionId = 'different'; assert.equal(projectAgentState(s).status, 'idle', 'rebind cannot inherit a previous terminal result');
   }
-  assert.deepEqual(projectAgentState(undefined), { live: false, status: null, pendingInteraction: null, selected: null, activeSelection: null, lastEventAt: null, lastEventSummary: null });
+  assert.deepEqual(projectAgentState(undefined), { live: false, status: null, pendingInteraction: null, selected: null, activeSelection: null, lastEventAt: null, lastEventSummary: null, turn: null });
 });
 test('initial snapshots, coalesced diffs, selection/title/removal and reconnect preserve client revision continuity', async t => {
   const store = new AgentGraph(path.join(dir, 'subscribe.sqlite')); store.putNodes([node('parent'), node('child')]);
@@ -177,4 +177,49 @@ test('published active settings are independent of selected settings and later r
   state.runtime = { active: true, getSessionControl: () => ({ activeSelection: running }) };
   const before = projectAgentState(state); state.selection.model = 'next-model'; running.model = 'later-model';
   assert.equal(before.activeSelection.model, 'running-model'); assert.notEqual(before.selected.model, 'next-model');
+});
+
+test('a transcript mtime from the title reader is projected as transcriptAt, separate from the record updatedAt', async () => {
+  const store = new AgentGraph(path.join(dir, 'transcript-at.sqlite')); store.putNodes([node('old'), node('fresh'), node('missing')]);
+  const service = new AgentGraphService(store, () => [], async (_provider, _workspace, ids) => ids.filter(id => id !== 'missing')
+    .map(id => ({ id, title: id, updatedAt: id === 'fresh' ? 5000 : 2000 })));
+  const ws = socket();
+  try {
+    await service.get(ws, 'initial', {}, true); await delay(70);
+    const nodes = new Map(ws.frames.flatMap(f => f.snapshot?.nodes ?? f.upsert?.nodes ?? []).map(n => [n.id, n]));
+    assert.equal(nodes.get('fresh').transcriptAt, 5000);
+    assert.equal(nodes.get('old').transcriptAt, 2000);
+    assert.equal(nodes.get('missing').transcriptAt, null, 'no transcript means no activity clock, not zero-as-a-date');
+    assert.equal(nodes.get('fresh').updatedAt, 1, 'the graph record timestamp is untouched');
+  } finally { service.dispose?.(); store.close?.(); }
+});
+
+test('the projected turn carries its clock and token counts without a graph push per token update', async () => {
+  const { onAgentGraphChange } = require('../out/backend/agentGraphLive');
+  const state = createSessionState(dir);
+  let pushes = 0; const off = onAgentGraphChange(changed => { if (changed === state) pushes++; });
+  try {
+    // A new conversation: the turn starts before the CLI names the session.
+    observeAgentGraph(state, { type: 'thinking_start' });
+    state.sessionId = 'turn-stats';
+    observeAgentGraph(state, { type: 'sessionId', id: 'turn-stats' });
+    const started = projectAgentState(state).turn;
+    assert.ok(started && started.endedAt === null, 'the first turn survives the session being named');
+    const before = pushes;
+    for (let i = 1; i <= 20; i++) observeAgentGraph(state, { type: 'token_update', inputTokens: 1000, outputTokens: i * 10 });
+    assert.equal(pushes, before, 'token updates are recorded silently');
+    observeAgentGraph(state, { type: 'retry_status', autoRetry: 1 });
+    observeAgentGraph(state, { type: 'thinking_start' });
+    assert.equal(projectAgentState(state).turn.startedAt, started.startedAt, 'a retry keeps the same turn clock');
+    await delay(5);
+    observeAgentGraph(state, { type: 'done' });
+    const done = projectAgentState(state).turn;
+    assert.deepEqual({ input: done.inputTokens, output: done.outputTokens }, { input: 1000, output: 200 });
+    assert.ok(done.endedAt >= done.startedAt + 5, 'the finished turn has a fixed duration');
+    observeAgentGraph(state, { type: 'thinking_start' });
+    const next = projectAgentState(state).turn;
+    assert.equal(next.endedAt, null); assert.equal(next.outputTokens, 0, 'a new turn starts its own counts');
+    observeAgentGraph(state, { type: 'clear' });
+    assert.equal(projectAgentState(state).turn, null);
+  } finally { off(); }
 });

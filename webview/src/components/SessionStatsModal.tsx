@@ -50,10 +50,17 @@ export function SessionStatsModal({ sessionId, title, onTaskKeyChange, onClose }
     postMessage({ type: 'getSessionStats', id: sessionId });
   }
 
-  const totalInput = requests.length && requests.every(request => request.inputTokens !== null)
-    ? requests.reduce((sum, request) => sum + (request.inputTokens ?? 0), 0) : null;
-  const totalOutput = requests.length && requests.every(request => request.outputTokens !== null)
-    ? requests.reduce((sum, request) => sum + (request.outputTokens ?? 0), 0) : null;
+  // Sum what was reported. A request stopped before the provider reported usage has no counts;
+  // it is named, never estimated, and one such request no longer hides every other total.
+  const tokenTotal = (pick: (request: RequestStat) => number | null) => {
+    const known = requests.map(pick).filter((value): value is number => value !== null);
+    return { total: known.length ? known.reduce((sum, value) => sum + value, 0) : null, missing: requests.length - known.length };
+  };
+  const input = tokenTotal(request => request.inputTokens);
+  const output = tokenTotal(request => request.outputTokens);
+  const missingNote = ({ total, missing }: { total: number | null; missing: number }) => missing > 0 && total !== null
+    ? <small className={styles.partial} title="Stopped before the provider reported usage; not included in the total">
+      {missing.toLocaleString()} of {requests.length.toLocaleString()} not reported</small> : null;
   const totalDuration = requests.reduce((sum, request) => sum + request.durationMs, 0);
   const latest = requests[requests.length - 1];
 
@@ -70,8 +77,8 @@ export function SessionStatsModal({ sessionId, title, onTaskKeyChange, onClose }
       <div className={styles.summary}>
         <div><strong>{requests.length.toLocaleString()}</strong><span>Completed requests</span></div>
         <div><strong>{duration(totalDuration)}</strong><span>Total duration</span></div>
-        <div><strong>{tokens(totalInput)}</strong><span>Input tokens</span></div>
-        <div><strong>{tokens(totalOutput)}</strong><span>Output tokens</span></div>
+        <div><strong>{tokens(input.total)}</strong><span>Input tokens</span>{missingNote(input)}</div>
+        <div><strong>{tokens(output.total)}</strong><span>Output tokens</span>{missingNote(output)}</div>
       </div>
       {latest && <div className={styles.meta}>
         <span>{latest.providerId}{latest.model ? ` · ${latest.model}` : ''}</span>

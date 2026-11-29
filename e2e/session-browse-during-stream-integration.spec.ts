@@ -41,7 +41,8 @@ function createHistorySession(page: Page, title: string): string {
     JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Ready.' }] } }),
   ].join('\n') + '\n');
   historyFixtures.push(file);
-  return id;
+  // The file keeps the CLI's bare UUID; Argus lists the session as claude:<uuid>.
+  return 'claude:' + id;
 }
 
 // Opens the Session History modal and waits for the session list to load.

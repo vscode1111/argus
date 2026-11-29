@@ -31,13 +31,18 @@ test('private graph pushes project real registry questions and navigate linked l
       });
     });
     await page.goto(base + '/?' + new URLSearchParams({ dir: server.dir, session: parentId }));
-    const panel = page.getByRole('region', { name: 'Linked sessions' }); await expect(panel.getByRole('img', { name: 'Running' })).toBeVisible();
+    const panel = page.getByRole('region', { name: 'Linked sessions' });
+    // The panel opens collapsed for a deep-linked session; expand it to see the children.
+    await page.getByRole('button', { name: /^Agents, \d+ of \d+ running$/ }).click();
+    await expect(panel.getByRole('img', { name: 'Running' })).toBeVisible();
     child.send({ type: 'steer', text: 'Choose inventory' });
     await child.wait(f => f.type === 'interaction' && f.request);
     await expect(panel.getByRole('img', { name: 'Needs input' })).toBeVisible();
     await panel.getByRole('button').click(); await expect(page).toHaveURL(new RegExp('session=' + childId));
-    await expect(panel).toContainText('Parents');
-    await panel.getByRole('button').click(); await expect(page).toHaveURL(new RegExp('session=' + parentId));
+    // A worker's parents sit on the header line, outside the linked-sessions panel.
+    const parentLinks = page.getByRole('group', { name: 'Parent sessions' });
+    await expect(parentLinks.getByRole('button')).toHaveCount(1);
+    await parentLinks.getByRole('button').click(); await expect(page).toHaveURL(new RegExp('session=' + parentId));
     await expect(panel.getByRole('img', { name: 'Needs input' })).toBeVisible();
     await page.getByRole('button', { name: 'Company goals' }).click();
     const goals = page.getByRole('dialog', { name: 'Company goals' }); await expect(goals).toContainText('Coordinator'); await expect(goals).toContainText('Inventory delivery');

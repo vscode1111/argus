@@ -152,8 +152,12 @@ export function replayThread(thread: JsonObject): ReplayMessage[] {
           messages.push(assistant);
         }
         if (item.type === 'agentMessage') {
-          assistant.content += string(item.text);
-          assistant.blocks!.push({ type: 'text', text: string(item.text) });
+          // Live streaming separates agent messages of one turn with a blank line (emitAgentText);
+          // the replay must produce the same text or the stored-plus-live merge sees no overlap.
+          const text = string(item.text);
+          const separator = text && assistant.blocks!.some(block => block.type === 'text' && block.text) ? '\n\n' : '';
+          assistant.content += separator + text;
+          assistant.blocks!.push({ type: 'text', text: separator + text });
           assistant.interaction = asyncQuestion(item) ?? assistant.interaction;
         } else if (item.type === 'reasoning') {
           assistant.thinking = array(item.summary).map(v => typeof v === 'string' ? v : string(object(v).text)).join('\n');
@@ -745,7 +749,7 @@ export const codexProvider: AgentProvider = {
   async listTitles(cwd, ids) {
     return ids.flatMap(id => {
       const record = sessionRecord(id, cwd);
-      return record?.selection.providerId === 'codex' ? [{ id, title: record.title }] : [];
+      return record?.selection.providerId === 'codex' ? [{ id, title: record.title, updatedAt: record.updatedAt }] : [];
     });
   },
   async load(id, cwd) {

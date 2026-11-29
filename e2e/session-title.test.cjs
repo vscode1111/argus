@@ -58,4 +58,7 @@ test('the title-only reader used for linked sessions applies the same rule', asy
   const id = transcript([...prompt('Plan the release checklist'), ...prompt('Also add a rollback step')]);
   const [row] = await sessions.readSessionTitles(workspace, [id]);
   assert.equal(row.title, 'Plan the release checklist');
+  // The linked-sessions panel orders idle children by this transcript mtime.
+  assert.equal(typeof row.updatedAt, 'number');
+  assert.ok(row.updatedAt > 0);
 });

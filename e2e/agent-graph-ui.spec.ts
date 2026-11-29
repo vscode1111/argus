@@ -1,9 +1,10 @@
 import { test, expect } from '@playwright/test';
-import { node, snapshot, setup, sync, emit, requests } from './fixtures/agent-graph-ui';
+import { node, snapshot, setup, sync, emit, requests, expandAgents } from './fixtures/agent-graph-ui';
 test('linked sessions follow the viewed identity and preserve multiple parents and navigation', async ({ page }) => {
   const graph = snapshot();
   Object.assign(graph.nodes[2], { selected: { model: 'inventory-model' } });
   await setup(page); await sync(page, graph); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
   const agents = page.getByRole('region', { name: 'Linked sessions' });
   await expect(agents.getByRole('button', { name: /Stock worker/ })).toHaveCount(1);
   await expect(agents.getByRole('button', { name: /Stock worker/ }).getByTitle('inventory-model')).toBeVisible();
@@ -21,12 +22,17 @@ test('linked sessions follow the viewed identity and preserve multiple parents a
   await expect(page.getByRole('button', { name: 'Agent dashboard' })).toBeVisible();
   await expect(toggle).toBeVisible();
   await expect(agents.getByRole('button', { name: /Stock worker/ })).toBeVisible();
-  await expect(agents.getByRole('img', { name: 'Needs input' })).toBeVisible(); await expect(agents).toContainText('Choose section'); await expect(agents).toContainText('Turn finished');
+  await expect(agents.getByRole('img', { name: 'Needs input' })).toBeVisible(); await expect(agents).toContainText('Choose section'); await expect(agents.getByRole('img', { name: 'Last: Turn finished' })).toBeVisible();
+  await expect(agents).not.toContainText('Turn finished'); // shown as an icon, the wording lives in its name and tooltip
   await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
-  await expect(agents.getByRole('button', { name: /Inventory coordinator/ })).toBeVisible();
-  await expect(agents.getByRole('button', { name: /Quality coordinator/ })).toBeVisible();
+  // Parents sit on the header line, outside the linked-sessions panel, which a worker hides entirely.
+  const parentLinks = page.getByRole('group', { name: 'Parent sessions' });
+  await expect(page.locator('.headerLeft').getByRole('group', { name: 'Parent sessions' })).toBeVisible();
+  await expect(parentLinks.getByRole('button', { name: /Inventory coordinator/ })).toBeVisible();
+  await expect(parentLinks.getByRole('button', { name: /Quality coordinator/ })).toBeVisible();
+  await expect(agents).toBeHidden();
   if (process.env.ARGUS_STAGE6_ARTIFACTS) await page.screenshot({ path: process.env.ARGUS_STAGE6_ARTIFACTS + '/parents.png' });
-  await agents.getByRole('button', { name: /Inventory coordinator/ }).focus(); await page.keyboard.press('Enter');
+  await parentLinks.getByRole('button', { name: /Inventory coordinator/ }).focus(); await page.keyboard.press('Enter');
   await expect.poll(async () => (await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('parent');
   await expect(agents).toBeHidden();
 });
@@ -55,8 +61,9 @@ test('long question captions show two lines with an ellipsis', async ({ page }) 
   await setup(page);
   await sync(page, value);
   const panel = page.getByRole('region', { name: 'Linked sessions' });
-  for (const id of ['parent', 'child']) {
+  for (const id of ['parent']) {
     await emit(page, { type: 'sessionLoaded', id, messages: [] });
+    await expandAgents(page);
     const caption = panel.getByText(question, { exact: true });
     for (const width of [320, 768, 1280]) {
       await page.setViewportSize({ width, height: 800 });
@@ -73,8 +80,18 @@ test('long question captions show two lines with an ellipsis', async ({ page }) 
         };
       });
       expect(layout).toEqual({ lines: 2, clamp: '2', clipped: true });
-      await expect(panel.getByText('Last: Turn finished').first()).toBeVisible();
+      await expect(panel.getByRole('img', { name: 'Last: Turn finished' }).first()).toHaveAttribute('title', 'Last: Turn finished');
     }
+  }
+  // On the header line a parent stays one line high; its question and last event move to the tooltip.
+  await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
+  const chip = page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', { name: /Inventory coordinator/ });
+  await expect(chip).toHaveAttribute('title', new RegExp(question.slice(0, 40)));
+  await expect(chip).toHaveAttribute('title', /Last: Turn finished/);
+  for (const width of [320, 768, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    expect((await chip.boundingBox())!.height).toBeLessThanOrEqual(24);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   }
 });
 test('company goals use graph pushes with coordinator heading and no five-second polling', async ({ page }) => {
@@ -90,6 +107,10 @@ test('company goals use graph pushes with coordinator heading and no five-second
 });
 test('revision gaps and reconnect require a fresh correlated snapshot and ignore late replies', async ({ page }) => {
   await setup(page); await sync(page); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  // Expanded first: in a collapsed panel the children are hidden, so the stale-reply
+  // toHaveCount(0) below would pass whether or not the late snapshot was applied.
+  await expandAgents(page);
+  await expect(page.getByRole('button', { name: /Stock worker/ })).toBeVisible();
   const old = (await requests(page)).find(m => m.type === 'getAgentGraph');
   await emit(page, { type: 'agentGraph', baseRevision: { epoch: 'inventory', seq: 9 }, revision: { epoch: 'inventory', seq: 10 }, upsert: {}, remove: {} });
   await expect.poll(async () => (await requests(page)).filter(m => m.type === 'getAgentGraph').length).toBe(2);
@@ -108,6 +129,7 @@ test('removed nodes, duplicate revisions and unknown runtime do not invent progr
   await setup(page); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
   await expect(page.getByRole('region', { name: 'Linked sessions' })).toContainText('Loading');
   const value = snapshot(); Object.assign(value.nodes[2], { live: false, status: null, pendingInteraction: null }); await sync(page, value);
+  await expandAgents(page);
   await expect(page.getByRole('region', { name: 'Linked sessions' }).getByRole('img', { name: 'Unknown' })).toBeVisible();
   await emit(page, { type: 'agentGraph', baseRevision: value.revision, revision: { epoch: 'inventory', seq: 2 },
     upsert: { nodes: [], edges: [], scopes: [] }, remove: { nodes: ['child'], edges: ['a', 'b', 'c'], scopes: [] } });
@@ -122,6 +144,7 @@ test('linked sessions remain readable and keyboard accessible at supported width
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   await setup(page); await sync(page); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
   for (const width of [320, 768, 1280]) {
     await page.setViewportSize({ width, height: 800 });
     const panel = page.getByRole('region', { name: 'Linked sessions' });
@@ -139,7 +162,7 @@ test('linked sessions remain readable and keyboard accessible at supported width
   await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
   for (const width of [320, 768, 1280]) {
     await page.setViewportSize({ width, height: 800 });
-    await expect(page.getByRole('region', { name: 'Linked sessions' })).toContainText('Quality coordinator');
+    await expect(page.getByRole('group', { name: 'Parent sessions' })).toContainText('Quality coordinator');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.screenshot({ path: process.env.ARGUS_STAGE6_ARTIFACTS ? process.env.ARGUS_STAGE6_ARTIFACTS + '/parents-' + width + '.png' : test.info().outputPath('parents-' + width + '.png') });
   }
@@ -161,6 +184,7 @@ test('agent card backgrounds follow live status changes', async ({ page }) => {
   await setup(page);
   await sync(page);
   await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
   const card = page.getByRole('region', { name: 'Linked sessions' }).getByRole('button', { name: /Stock worker/ });
   await expect(card.getByRole('img', { name: 'Needs input' })).toBeVisible();
   const states = [
@@ -196,4 +220,180 @@ test('agent card backgrounds follow live status changes', async ({ page }) => {
     expect.soft(normal, label).toBe(expected);
     expect.soft(hovered, `${label} on hover`).toBe(expectedHover);
   }
+});
+
+test('children are ordered by latest activity and only the first row shows until scrolled', async ({ page }) => {
+  const value = snapshot();
+  const children = [
+    { ...node('w-old', 'Oldest worker'), lastEventAt: null, transcriptAt: 1000 },
+    { ...node('w-live', 'Live worker'), lastEventAt: 9000, transcriptAt: 2000 },
+    { ...node('w-disk', 'Disk worker'), lastEventAt: null, transcriptAt: 8000 },
+    { ...node('w-none', 'Unknown worker'), lastEventAt: null, transcriptAt: null },
+    ...Array.from({ length: 8 }, (_, i) => ({ ...node(`w-${i}`, `Filler worker ${i}`), lastEventAt: 3000 + i })),
+  ];
+  value.nodes.push(...children as any);
+  value.edges.push(...children.map(child => ({ id: 'e-' + child.id, from: 'parent', to: child.id, kind: 'delegates' })) as any);
+  await page.setViewportSize({ width: 900, height: 800 });
+  await setup(page); await sync(page, value); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  const list = page.getByTestId('agent-children');
+  const titles = list.getByRole('button');
+  await expect(titles).toHaveCount(13);
+  const order = await titles.evaluateAll(buttons => buttons.map(b => b.textContent?.match(/(\w+ worker(?: \d)?)/)?.[1]));
+  expect(order.slice(0, 3)).toEqual(['Live worker', 'Disk worker', 'Filler worker 7']);
+  // The fixture's own child (Stock worker, lastEventAt 1) is older than Oldest worker (1000),
+  // so it sorts between Oldest and the worker with no activity at all.
+  expect(order.slice(-3)).toEqual(['Oldest worker', 'Stock worker', 'Unknown worker']);
+  const box = await list.evaluate(el => {
+    const first = el.firstElementChild!.getBoundingClientRect();
+    return { client: el.clientHeight, scroll: el.scrollHeight, first: first.height };
+  });
+  expect(Math.abs(box.client - box.first)).toBeLessThanOrEqual(1);
+  expect(box.scroll).toBeGreaterThan(box.client);
+  // Control: with a single row of children there is nothing to scroll. A fresh snapshot needs a
+  // fresh request: a reply to the already-answered one is ignored as late.
+  await emit(page, { type: 'ws_status', connected: false }); await emit(page, { type: 'ws_status', connected: true });
+  await expect.poll(async () => (await requests(page)).filter(m => m.type === 'getAgentGraph').length).toBe(2);
+  await sync(page);
+  await expect(titles).toHaveCount(1);
+  expect(await list.evaluate(el => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+});
+
+test('the sub-session panel opens collapsed and stays open only while moving through it', async ({ page }) => {
+  const value = snapshot();
+  await setup(page); await sync(page, value);
+  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  const toggle = page.getByRole('button', { name: /^Agents, \d+ of \d+ running$/ });
+  const panel = page.getByRole('region', { name: 'Linked sessions' });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(panel.getByRole('button', { name: /Stock worker/ })).toBeHidden();
+  // Expanded, then moving to a child through the panel and back by Escape keeps it open.
+  await toggle.click();
+  await panel.getByRole('button', { name: /Stock worker/ }).click();
+  await expect.poll(async () => (await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('child');
+  await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
+  await expect(page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', { name: /Inventory coordinator/ })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect.poll(async () => (await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('parent');
+  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(panel.getByRole('button', { name: /Stock worker/ })).toBeVisible();
+  // A session opened from anywhere else (history, deep link, another panel) starts collapsed again.
+  await emit(page, { type: 'sessionLoaded', id: 'second', messages: [] });
+  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  // Control: moving through the panel while it is collapsed does not open it.
+  await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
+  await page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', { name: /Inventory coordinator/ }).click();
+  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('status icons are vertically centred on the card title', async ({ page }) => {
+  const value = snapshot();
+  value.nodes.push({ ...node('wrap', 'A long worker title that has to wrap onto a second line'), status: 'running' } as any);
+  value.edges.push({ id: 'w', from: 'parent', to: 'wrap', kind: 'delegates' } as any);
+  await page.setViewportSize({ width: 900, height: 800 });
+  await setup(page); await sync(page, value); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  const offsets = await page.getByTestId('agent-children').evaluate(list => [...list.children].map(card => {
+    const title = card.firstElementChild!.getBoundingClientRect();
+    const status = [...card.children].find(child => child.getAttribute('role') === 'img')!.getBoundingClientRect();
+    return Math.abs((title.top + title.height / 2) - (status.top + status.height / 2));
+  }));
+  expect(offsets).toHaveLength(2);
+  for (const offset of offsets) expect(offset).toBeLessThanOrEqual(1);
+});
+
+test('returning from a sub-session restores the scroll position of the children list', async ({ page }) => {
+  const value = snapshot();
+  const workers = Array.from({ length: 30 }, (_, i) => ({ ...node(`k${i}`, `Worker ${String(i).padStart(2, '0')}`), lastEventAt: null, transcriptAt: 5000 - i }));
+  value.nodes.push(...workers as any);
+  value.edges.push(...workers.map(w => ({ id: 'e-' + w.id, from: 'parent', to: w.id, kind: 'delegates' })) as any);
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await setup(page); await sync(page, value); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  const list = page.getByTestId('agent-children');
+  await list.evaluate(el => { el.scrollTop = el.clientHeight * 3; });
+  await expect.poll(() => list.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  const before = await list.evaluate(el => el.scrollTop);
+  await page.getByRole('button', { name: /Worker 17/ }).click();
+  await emit(page, { type: 'sessionLoaded', id: 'k17', messages: [] });
+  await expect(list).toHaveCount(0); // the list unmounts while the child is shown, which is what lost the position
+  // The list is also absent during the loading gap, so wait for the child view itself:
+  // an Escape that lands before it commits has no parent to go to and is dropped.
+  await expect(page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', { name: /Inventory coordinator/ })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expect.poll(() => list.evaluate(el => el.scrollTop)).toBe(before);
+  // Arriving some other way opens collapsed; expanding still lands on the remembered position.
+  await emit(page, { type: 'sessionLoaded', id: 'second', messages: [] });
+  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  await expect.poll(() => list.evaluate(el => el.scrollTop)).toBe(before);
+});
+
+test('cards show the turn time and tokens as a second line, ticking only while running', async ({ page }) => {
+  const value = snapshot();
+  const now = Date.now();
+  Object.assign(value.nodes[2], { status: 'running', pendingInteraction: null, lastEventAt: now - 4000,
+    turn: { startedAt: now - 13000, endedAt: null, inputTokens: 442730, outputTokens: 191 } });
+  value.nodes.push({ ...node('done-worker', 'Finished worker'), lastEventAt: now - 5000,
+    turn: { startedAt: now - 200000, endedAt: now - 5000, inputTokens: 1200, outputTokens: 80 } } as any);
+  value.nodes.push({ ...node('no-turn', 'Restarted worker'), turn: null, lastEventSummary: null } as any);
+  value.edges.push(...['done-worker', 'no-turn'].map(id => ({ id: 'e-' + id, from: 'parent', to: id, kind: 'delegates' })) as any);
+  await setup(page); await sync(page, value); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  const panel = page.getByRole('region', { name: 'Linked sessions' });
+  const running = panel.getByRole('button', { name: /Stock worker/ }).getByTestId('turn-stats');
+  const finished = panel.getByRole('button', { name: /Finished worker/ }).getByTestId('turn-stats');
+  await expect(running).toHaveText(/^1\d+s \(\d+s\) · 442.730 in \/ 191 out$/);
+  await expect(finished).toHaveText(/^3m 15s · 1.200 in \/ 80 out$/);
+  const first = await running.textContent();
+  await expect.poll(() => running.textContent(), { timeout: 3000 }).not.toBe(first);
+  await expect(finished).toHaveText(/^3m 15s/); // a finished turn does not tick
+  await expect(panel.getByRole('button', { name: /Restarted worker/ }).getByTestId('turn-stats')).toHaveCount(0);
+  // Second line: last-event icon at the left under the title, stats against the right edge, one row.
+  const layout = await panel.getByRole('button', { name: /Finished worker/ }).evaluate(card => {
+    const box = card.getBoundingClientRect(), title = card.firstElementChild!.getBoundingClientRect();
+    const icon = card.querySelector('[aria-label^="Last:"]')!.getBoundingClientRect();
+    const stats = card.querySelector('[data-testid="turn-stats"]')!.getBoundingClientRect();
+    return { iconLeft: Math.round(icon.left - title.left), belowTitle: icon.top >= title.bottom - 1,
+      sameRow: Math.abs((icon.top + icon.height / 2) - (stats.top + stats.height / 2)) <= 2, rightGap: Math.round(box.right - stats.right) };
+  });
+  expect(layout.iconLeft).toBe(0);
+  expect(layout.belowTitle).toBe(true);
+  expect(layout.sameRow).toBe(true);
+  expect(layout.rightGap).toBeLessThanOrEqual(12);
+  // Cards with and without a second line share a row; their titles start at the same height.
+  const tops = await page.getByTestId('agent-children').evaluate(list => {
+    const cards = [...list.children] as HTMLElement[];
+    const rowTop = cards[0].getBoundingClientRect().top;
+    return cards.filter(card => Math.abs(card.getBoundingClientRect().top - rowTop) < 1)
+      .map(card => ({ lines: card.childElementCount > 2 ? 2 : 1, top: Math.round(card.firstElementChild!.getBoundingClientRect().top) }));
+  });
+  expect(new Set(tops.map(t => t.lines)).size).toBe(2);
+  expect(new Set(tops.map(t => t.top)).size).toBe(1);
+});
+
+test('a lone sub-session card keeps the width of one card in a full row', async ({ page }) => {
+  await page.setViewportSize({ width: 1300, height: 600 });
+  await setup(page); await sync(page); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  const list = page.getByTestId('agent-children');
+  const single = await list.evaluate(el => ({ card: el.firstElementChild!.getBoundingClientRect().width, list: el.getBoundingClientRect().width }));
+  // Control: a full row at the same width.
+  const value = snapshot();
+  const workers = Array.from({ length: 10 }, (_, i) => node(`w${i}`, `Worker ${i}`));
+  value.nodes.push(...workers as any);
+  value.edges.push(...workers.map(w => ({ id: 'e-' + w.id, from: 'parent', to: w.id, kind: 'delegates' })) as any);
+  await emit(page, { type: 'agentGraph', baseRevision: value.revision, revision: { epoch: 'inventory', seq: 2 },
+    upsert: { nodes: workers, edges: value.edges.slice(-10), scopes: [] }, remove: { nodes: [], edges: [], scopes: [] } });
+  await expect(list.getByRole('button')).toHaveCount(11);
+  const full = await list.evaluate(el => el.firstElementChild!.getBoundingClientRect().width);
+  expect(single.card).toBeLessThan(single.list / 2);
+  expect(Math.abs(single.card - full)).toBeLessThanOrEqual(4);
+  // A narrow panel still gives the lone card the whole row.
+  await page.setViewportSize({ width: 360, height: 600 });
+  await expect.poll(() => list.evaluate(el => Math.abs(el.firstElementChild!.getBoundingClientRect().width - el.clientWidth) <= 4)).toBe(true);
 });

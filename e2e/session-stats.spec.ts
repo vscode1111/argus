@@ -29,6 +29,21 @@ test('Session History shows stored request totals and each request', async ({ pa
   await expect(stats.getByRole('row')).toHaveCount(3);
   await expect(stats.getByRole('row').nth(1)).toContainText('stopped');
   await expect(stats).toContainText('D:/Projects/maps');
+  // One request stopped before usage was reported: the others still add up, and the gap is named.
+  await page.evaluate(({ id, started }) => window.dispatchEvent(new MessageEvent('message', { data: {
+    type: 'sessionStats', id, requests: [
+      { id: 'known-one', sessionId: id, workspacePath: 'D:/Projects/maps', providerId: 'provider-one', model: 'sample-model',
+        startedAt: started, endedAt: started + 1000, durationMs: 1000, inputTokens: 250, outputTokens: 40, outcome: 'success' },
+      { id: 'stopped-early', sessionId: id, workspacePath: 'D:/Projects/maps', providerId: 'provider-one', model: 'sample-model',
+        startedAt: started + 2000, endedAt: started + 3000, durationMs: 1000, inputTokens: null, outputTokens: null, outcome: 'stopped' },
+      { id: 'known-two', sessionId: id, workspacePath: 'D:/Projects/maps', providerId: 'provider-one', model: 'sample-model',
+        startedAt: started + 4000, endedAt: started + 5000, durationMs: 1000, inputTokens: 100, outputTokens: 20, outcome: 'success' },
+    ],
+  } })), { id: sessionId, started: startedAt });
+  await expect(stats.getByText('Input tokens').locator('..')).toContainText('350');
+  await expect(stats.getByText('Output tokens').locator('..')).toContainText('60');
+  await expect(stats.getByText('Input tokens').locator('..')).toContainText('1 of 3 not reported');
+  await expect(stats.getByText('Output tokens').locator('..')).toContainText('1 of 3 not reported');
   await page.evaluate(id => window.dispatchEvent(new MessageEvent('message', { data: {
     type: 'sessionStats', id, requests: [{ id: 'request-without-usage', sessionId: id, workspacePath: 'D:/Projects/maps',
       providerId: 'provider-one', model: 'sample-model', startedAt: Date.now(), endedAt: Date.now(), durationMs: 0,
@@ -36,6 +51,7 @@ test('Session History shows stored request totals and each request', async ({ pa
   } })), sessionId);
   await expect(stats.getByText('Input tokens').locator('..')).toContainText('-');
   await expect(stats.getByText('Output tokens').locator('..')).toContainText('-');
+  await expect(stats.getByText(/not reported/)).toHaveCount(0);
   await page.setViewportSize({ width: 320, height: 600 });
   const box = await stats.boundingBox();
   if (!box) throw new Error('Statistics dialog is not visible');

@@ -118,6 +118,17 @@ body {
   margin-left: auto;
   text-align: right;
 }
+/* Agents toggle and parent sessions, portalled in by AgentConnections; shrinks before the name does. */
+.agentHeaderHost {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 1;
+}
+.agentHeaderHost:empty {
+  display: none;
+}
 /* Session-name group on the left of the header bar. */
 .headerLeft {
   display: flex;

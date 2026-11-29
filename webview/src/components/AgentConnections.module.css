@@ -5,8 +5,13 @@
 .toggle:hover { background: var(--tool-bg); }
 .toggle:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 .runningCount { color: var(--vscode-charts-green); }
-.list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 4px; }
-.session { display: flex; flex-wrap: wrap; align-items: baseline; align-content: center; gap: 4px 10px; border: 1px solid var(--border); border-radius: 4px; padding: 5px 8px; color: var(--fg); background: var(--tool-bg); text-align: left; min-width: 0; cursor: pointer; }
+/* auto-fill keeps empty tracks, so a lone card is as wide as one card in a full row instead of stretching. */
+.list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 4px; }
+/* One row of children stays visible; the rest scroll. The cap is measured from the first row (see useFirstRowCap). */
+.list[data-capped] { overflow-y: auto; overscroll-behavior: contain; scroll-snap-type: y mandatory; }
+.list[data-capped] > .session { scroll-snap-align: start; }
+/* Content starts at the top, so titles line up across a row whose height a two-line card sets. */
+.session { display: flex; flex-wrap: wrap; align-items: baseline; align-content: flex-start; gap: 4px 10px; border: 1px solid var(--border); border-radius: 4px; padding: 5px 8px; color: var(--fg); background: var(--tool-bg); text-align: left; min-width: 0; cursor: pointer; }
 .session:hover { background: var(--assistant-bg); }
 .session:is([data-status="idle"], [data-status="running"], [data-status="error"], [data-status="needs-input"], [data-status="stopped"]) {
   background: color-mix(in srgb, var(--session-accent) var(--session-tint, 20%), var(--tool-bg));
@@ -21,8 +26,25 @@
 .session:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 .title { display: flex; align-items: flex-start; gap: 6px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .provider { margin-block-start: calc((1lh - 13px) / 2); }
-.status { font-size: 13px; line-height: 1; }
-.status svg { width: 14px; height: 14px; vertical-align: middle; }
+/* Centred on the title line; baseline alignment left the SVG sitting low. */
+.status { font-size: 13px; line-height: 1; display: inline-flex; align-items: center; align-self: center; }
+.status svg { width: 14px; height: 14px; display: block; }
 .session[data-status="running"] .status { color: var(--vscode-charts-green); }
 .detail { width: 100%; overflow-wrap: anywhere; opacity: 0.85; }
 .caption { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* Parent sessions in the 30px header line, beside the agents toggle. */
+.headerParents { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; font-size: 12px; flex-shrink: 1; }
+.session.parentChip { flex-wrap: nowrap; align-items: center; gap: 6px; height: 22px; padding: 0 6px; min-width: 0; max-width: 260px; flex-shrink: 1; }
+.parentTitle { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.parentChip .provider { margin-block-start: 0; flex-shrink: 0; }
+.parentChip .status { flex-shrink: 0; }
+/* Last-event icon: muted beside the status icon, centred on the title line like it. */
+.lastEvent { display: inline-flex; align-items: center; align-self: center; flex-shrink: 0; opacity: 0.7; margin-left: auto; }
+.lastEvent + .status { margin-left: 0; }
+.lastEvent svg { width: 13px; height: 13px; display: block; }
+.lastEvent[data-event="error"] { color: var(--error-fg); opacity: 1; }
+/* Second line of a card: turn time and tokens, styled like the timer under a reply. */
+.turnStats { margin-left: auto; min-width: 0; font-size: 11px; font-style: italic; opacity: 0.75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+/* Second line: last event on the left, turn time and tokens on the right. */
+.metaRow { width: 100%; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.metaRow .lastEvent { margin-left: 0; }

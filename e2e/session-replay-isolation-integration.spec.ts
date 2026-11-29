@@ -7,6 +7,8 @@ import { randomUUID } from 'crypto';
 test('refresh after choosing another idle session shows only that session', { tag: ['@codex'] }, async ({ page }) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'session-replay-ui-'));
   const secondId = randomUUID();
+  // The transcript file keeps the CLI's bare UUID; Argus lists and refreshes it as claude:<uuid>.
+  const secondSessionId = 'claude:' + secondId;
   const projectDir = path.join(os.homedir(), '.claude', 'projects', path.resolve(workspace).replace(/[^a-zA-Z0-9]/g, '-'));
   const transcript = path.join(projectDir, `${secondId}.jsonl`);
   const firstRequest = 'Inspect the first account and reply ready.';
@@ -37,12 +39,12 @@ test('refresh after choosing another idle session shows only that session', { ta
 
     await page.getByRole('button', { name: 'Session history' }).click();
     const history = page.getByRole('dialog', { name: 'Session History' });
-    const second = history.locator(`[data-session-id="${secondId}"]`);
+    const second = history.locator(`[data-session-id="${secondSessionId}"]`);
     await expect(second).toBeVisible({ timeout: 15_000 });
     await second.click();
     await expect(page.locator('[class*="messageContent"]').filter({ hasText: secondRequest })).toBeVisible();
     await page.getByRole('button', { name: 'Refresh current session' }).click();
-    await expect.poll(() => refreshIds.at(-1)).toBe(secondId);
+    await expect.poll(() => refreshIds.at(-1)).toBe(secondSessionId);
     await expect(page.locator('[class*="messageContent"]').filter({ hasText: secondRequest })).toBeVisible();
     await expect(page.locator('[class*="messageContent"]').filter({ hasText: firstRequest })).toHaveCount(0);
   } finally {

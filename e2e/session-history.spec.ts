@@ -11,12 +11,14 @@ const NOW = Date.now();
 
 test('a cold session link shows the loader until its matching replay arrives', async ({ page }) => {
   const id = '99999999-9999-4999-8999-999999999999';
+  // The link keeps the old bare form; the server answers with the canonical claude: id.
+  const canonical = 'claude:' + id;
   let socket: WebSocketRoute | undefined;
   await page.routeWebSocket(/\/agent(?:\?|$)/, route => {
     socket = route;
     route.onMessage(raw => {
       if (JSON.parse(String(raw)).type === 'webviewReady') route.send(JSON.stringify({
-        type: 'sessionList', sessions: [{ id, title: 'Delivery history', updatedAt: NOW }], currentId: id,
+        type: 'sessionList', sessions: [{ id: canonical, title: 'Delivery history', updatedAt: NOW }], currentId: canonical,
       }));
     });
   });
@@ -26,7 +28,7 @@ test('a cold session link shows the loader until its matching replay arrives', a
   socket!.send(JSON.stringify({ type: 'sessionLoaded', id: 'other-history', messages: [{ id: 'other', role: 'user', content: 'Other delivery' }] }));
   await expect(page.getByRole('status', { name: 'Loading session' })).toBeVisible();
   await expect(page.getByText('Other delivery', { exact: true })).toHaveCount(0);
-  socket!.send(JSON.stringify({ type: 'sessionLoaded', id, before: 0, messages: [{ id: 'delivery', role: 'user', content: 'Delivery ready' }] }));
+  socket!.send(JSON.stringify({ type: 'sessionLoaded', id: canonical, before: 0, messages: [{ id: 'delivery', role: 'user', content: 'Delivery ready' }] }));
   await expect(page.getByRole('status', { name: 'Loading session' })).toHaveCount(0);
   await expect(page.getByText('Delivery ready', { exact: true })).toBeVisible();
 });

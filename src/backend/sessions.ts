@@ -175,15 +175,19 @@ function parseSessionMeta(content: string, titlesOnly = false) {
 
 export async function readSessionTitles(workspaceDir: string, ids: readonly string[]) {
   const dir = resolveProjectDir(workspaceDir);
-  const titles: { id: string; title: string }[] = [];
+  const titles: { id: string; title: string; updatedAt?: number }[] = [];
   if (!dir) return titles;
   for (const raw of ids) {
     const id = nativeClaudeSessionId(raw);
     if (!UUID_RE.test(id)) continue;
-    let content: string;
-    try { content = await fs.promises.readFile(path.join(dir, `${id}.jsonl`), 'utf8'); } catch { continue; }
+    let content: string; let updatedAt: number | undefined;
+    try {
+      const file = path.join(dir, `${id}.jsonl`);
+      content = await fs.promises.readFile(file, 'utf8');
+      updatedAt = (await fs.promises.stat(file).catch(() => null))?.mtimeMs;
+    } catch { continue; }
     const { title, firstPrompt } = parseSessionMeta(content, true);
-    if (content) titles.push({ id: canonicalSessionId(id), title: title || firstPrompt || 'Untitled' });
+    if (content) titles.push({ id: canonicalSessionId(id), title: title || firstPrompt || 'Untitled', updatedAt });
   }
   return titles;
 }

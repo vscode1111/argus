@@ -21,7 +21,7 @@ export class AgentGraphService {
   private subscriptions = new Map<WebSocket, { filter: Filter; snapshot?: Snapshot; refreshTitles?: boolean }>();
   private closeHandlers = new Map<WebSocket, () => void>();
   private unsubscribe: (() => void)[];
-  private titles = new Map<string, { title: string }>();
+  private titles = new Map<string, { title: string; updatedAt?: number }>();
   private knownIds = new Set<string>();
   private refreshing?: Promise<Snapshot>;
   constructor(readonly store: AgentGraph, private states = listAgentStates,
@@ -32,7 +32,7 @@ export class AgentGraphService {
         && this.stored.edges.some(e => e.to === state.sessionId && e.forward?.awaitingReply)) store.resolveForward(state.sessionId);
       if (event?.type === 'sessionRenamed' && typeof event.id === 'string') {
         if (!this.knownIds.has(event.id)) return;
-        if (typeof event.title === 'string') this.titles.set(event.id, { title: event.title.slice(0, 200) }); else this.titles.delete(event.id);
+        if (typeof event.title === 'string') this.titles.set(event.id, { title: event.title.slice(0, 200), updatedAt: this.titles.get(event.id)?.updatedAt }); else this.titles.delete(event.id);
       }
       if (state?.sessionId && (event?.type === 'sessionId' || event?.type === 'sessionAttached')) this.titles.delete(state.sessionId);
       this.schedule();
@@ -41,10 +41,11 @@ export class AgentGraphService {
   capability() { return { version: 1, storeId: this.stored.storeId, orchestration: 1 }; }
   private async refreshTitles(nodes: GraphNode[], force?: ReadonlySet<string>) {
     const needed = nodes.filter(node => force?.has(node.id) || !this.titles.has(node.id));
-    const requested = new Map<string, { title: string }>();
+    const requested = new Map<string, { title: string; updatedAt?: number }>();
     const groups = new Map<string, { providerId: string; workspace: string; ids: string[] }>();
     for (const node of needed) {
-      const entry = { title: this.titles.get(node.id)?.title ?? node.title };
+      const previous = this.titles.get(node.id);
+      const entry = { title: previous?.title ?? node.title, updatedAt: previous?.updatedAt };
       this.titles.set(node.id, entry);
       requested.set(node.id, entry);
       const key = JSON.stringify([node.providerId, node.workspace]);
@@ -61,7 +62,10 @@ export class AgentGraphService {
         try {
           for (const session of await this.readTitles(group.providerId, group.workspace, group.ids)) {
             const entry = requested.get(session.id);
-            if (entry && this.titles.get(session.id) === entry) entry.title = session.title.slice(0, 200);
+            if (entry && this.titles.get(session.id) === entry) {
+              entry.title = session.title.slice(0, 200);
+              if (typeof session.updatedAt === 'number') entry.updatedAt = session.updatedAt;
+            }
           }
         }
         catch { /* Stored metadata is a fallback, never a reason to start execution. */ }
@@ -73,7 +77,7 @@ export class AgentGraphService {
     const stored = this.stored; const states = this.states();
     const ids = new Set(stored.nodes.map(n => n.id)); for (const id of this.titles.keys()) if (!ids.has(id)) this.titles.delete(id);
     this.knownIds = ids;
-    const nodes = stored.nodes.map(node => ({ ...node, title: this.titles.get(node.id)?.title ?? node.title, ...projectAgentState(states.find(s => s.sessionId === node.id)) }));
+    const nodes = stored.nodes.map(node => ({ ...node, title: this.titles.get(node.id)?.title ?? node.title, transcriptAt: this.titles.get(node.id)?.updatedAt ?? null, ...projectAgentState(states.find(s => s.sessionId === node.id)) }));
     const value = { ...stored, nodes };
     const signature = JSON.stringify(value); if (Buffer.byteLength(signature) > 4 * 1024 * 1024) throw Error('graph_snapshot_limit');
     if (signature !== this.signature) { this.signature = signature; this.seq++; }
@@ -82,7 +86,7 @@ export class AgentGraphService {
   private refresh(): Promise<Snapshot> {
     return this.refreshing ?? (this.refreshing = this.current().finally(() => { this.refreshing = undefined; }));
   }
-  filter(snapshot: Omit<StoredGraph, 'nodes'> & { nodes: (StoredGraph['nodes'][number] & ReturnType<typeof projectAgentState>)[]; revision: Revision }, filter: Filter = {}) {
+  filter(snapshot: Omit<StoredGraph, 'nodes'> & { nodes: (StoredGraph['nodes'][number] & ReturnType<typeof projectAgentState> & { transcriptAt?: number | null })[]; revision: Revision }, filter: Filter = {}) {
     const matches = (company: string, goal: string) => (!filter.company || company === filter.company) && (!filter.goal || goal === filter.goal);
     const scopes = snapshot.scopes.filter(s => matches(s.company, s.goal));
     const members = new Set(scopes.flatMap(s => s.data ? [...Object.values(s.data.workers).map(w => w.sessionId), s.data.coordinatorConfiguration?.sessionId] : []).filter((id): id is string => typeof id === 'string'));

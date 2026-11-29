@@ -581,7 +581,7 @@ function AppInner() {
       {showSessionBar && (
         <>
           <div className="headerLeft">
-            <div ref={setAgentToggleHost} />
+            <div ref={setAgentToggleHost} className="agentHeaderHost" />
             {editingName ? (
             <input
               className="sessionName sessionNameInput"

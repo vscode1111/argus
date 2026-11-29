@@ -23,6 +23,13 @@ export async function setup(page: Page) {
   await expect.poll(async () => (await requests(page)).filter(m => m.type === 'getAgentGraph').length).toBeGreaterThan(0);
   await emit(page, { type: 'workspaceInfo', path: 'D:/inventory' });
 }
+// The sub-session panel starts collapsed whenever a session is opened from outside it.
+export async function expandAgents(page: Page) {
+  const toggle = page.getByRole('button', { name: /^Agents, \d+ of \d+ running$/ });
+  await expect(toggle).toBeVisible();
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+}
 export async function sync(page: Page, value = snapshot()) {
   const query = (await requests(page)).filter(m => m.type === 'getAgentGraph').at(-1);
   await emit(page, { type: 'agentGraph', requestId: query.requestId, ok: true, snapshot: value });
