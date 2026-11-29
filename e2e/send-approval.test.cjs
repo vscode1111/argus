@@ -5,7 +5,7 @@ const { spawn } = require('node:child_process');
 const { createHash, createHmac, createSecretKey, generateKeyPairSync, sign, X509Certificate,
   randomBytes, randomUUID, scryptSync } = require('node:crypto');
 const { EventEmitter, once } = require('node:events');
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { request: httpsRequest } = require('node:https');
 const { request: httpRequest } = require('node:http');
 const { createServer: createHttpsServer } = require('node:https');
@@ -119,9 +119,27 @@ function http(origin, route, { method = 'POST', operatorToken, body = {}, token 
   });
 }
 
+function approvalFixture(t, prefix, stop) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  t.after(async () => {
+    try { await stop(); }
+    finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+  });
+  return root;
+}
+
 async function start(t, { ip = local, tls = false, operatorCredential = credential, duringVerify,
   hostCert, hostname = dns, verifyWorkerDaemon = async () => true } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'argus-approval-'));
+  let service;
+  async function stop() {
+    if (!service) return;
+    const { listener } = service;
+    service = undefined;
+    const stopped = new Promise(resolve => listener.close(resolve));
+    listener.closeAllConnections();
+    await stopped;
+  }
+  const root = approvalFixture(t, 'argus-approval-', stop);
   const key = createSecretKey(randomBytes(32));
   const submitToken = randomBytes(32).toString('hex');
   const credentials = operator();
@@ -130,18 +148,6 @@ async function start(t, { ip = local, tls = false, operatorCredential = credenti
   const certs = tls ? makeCerts(root, { ips: [ip], dns: [hostname] }) : undefined;
   const client = tls ? hostCert ?? operatorCert(root) : undefined;
   assert.ok(!tls || certs, 'A generated test CA is required');
-  let service;
-  async function stop() {
-    if (!service?.listener.listening) return;
-    const stopped = once(service.listener, 'close');
-    service.listener.close();
-    service.listener.closeAllConnections();
-    await stopped;
-  }
-  t.after(async () => {
-    await stop();
-    rmSync(root, { recursive: true, force: true });
-  });
   const port = await unusedPort(ip);
   const origin = `${tls ? 'https://' + hostname : 'http://localhost'}:${port}`;
   const database = tls ? join(root, 'approvals.sqlite') : ':memory:';
@@ -656,19 +662,30 @@ test('daemon pin changes during password verification or control body reads prev
 });
 
 test('approval-only entry point loads a signing key privately and uses its dedicated password verifier', { timeout: 15_000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), 'argus-approval-main-'));
+  let authority, child, exited;
+  const root = approvalFixture(t, 'argus-approval-main-', async () => {
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill();
+      await exited;
+    } finally {
+      if (authority) {
+        const stopped = new Promise(resolve => authority.close(resolve));
+        authority.closeAllConnections();
+        await stopped;
+      }
+    }
+  });
   const port = await unusedPort(local);
   const origin = `https://${dns}:${port}`;
   const certs = makeCerts(root, { dns: [dns] });
   const client = operatorCert(root);
   const authorityPort = await unusedPort(local);
-  const authority = createHttpsServer(certs, (req, res) => {
+  authority = createHttpsServer(certs, (req, res) => {
     assert.equal(req.url, '/host-worker-authority');
     res.writeHead(204, { 'argus-host-worker-certificate': new X509Certificate(client.cert).fingerprint256 });
     res.end();
   }).listen(authorityPort, local);
   await once(authority, 'listening');
-  t.after(() => new Promise(resolve => authority.close(resolve)));
   const credentials = operator();
   const salt = randomBytes(16).toString('hex');
   const key = randomBytes(32).toString('hex');
@@ -693,18 +710,15 @@ test('approval-only entry point loads a signing key privately and uses its dedic
     tls: { certificate: join(root, 'server.crt'),
       keyCommand: { file: process.execPath, args: ['-e', "process.stdout.write(require('node:fs').readFileSync(process.argv[1]))", join(root, 'server.key')] } },
   }));
-  const child = spawn(process.execPath, [join(__dirname, '..', 'out', 'backend', 'sendApprovalMain.js'), configFile], {
+  child = spawn(process.execPath, [join(__dirname, '..', 'out', 'backend', 'sendApprovalMain.js'), configFile], {
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     env: { ...process.env, ARGUS_HOST_WORKER_CERT_FILE: client.certFile },
   });
   let logs = '';
   child.stdout.on('data', chunk => { logs += chunk; });
   child.stderr.on('data', chunk => { logs += chunk; });
-  const exited = once(child, 'exit');
-  t.after(async () => {
-    if (child.exitCode === null) child.kill();
-    await exited;
-    rmSync(root, { recursive: true, force: true });
+  exited = once(child, 'exit');
+  t.after(() => {
     assert.ok(!logs.includes(key), 'key loader streams must never be forwarded to logs');
   });
   const reached = await Promise.any(Array.from({ length: 20 }, (_, index) => new Promise((resolve, reject) => {
@@ -728,6 +742,18 @@ test('approval-only entry point loads a signing key privately and uses its dedic
   assert.equal((await call('/control/decide', { body, operatorToken: login.body.token })).code, 200);
   const { grant } = (await call('/result', { token: submit.body.receipt })).body;
   assert.ok(verify(Buffer.from(key, 'hex'), grant, request.envelope.checks));
+});
+
+test('approval fixtures remove database files even when setup does not reach a listening server', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  let root;
+  await t.test('partial setup', subtest => {
+    root = approvalFixture(subtest, 'argus-approval-', async () => {});
+    const db = new DatabaseSync(join(root, 'test.sqlite'));
+    try { db.exec('CREATE TABLE fixture (id INTEGER)'); } finally { db.close(); }
+    assert.ok(existsSync(root));
+  });
+  assert.equal(existsSync(root), false);
 });
 
 test('host worker controls and approval enrollment and decisions require the same certificate', { timeout: 20_000 }, async t => {

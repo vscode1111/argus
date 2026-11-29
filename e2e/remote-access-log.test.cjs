@@ -21,6 +21,7 @@ Object.assign(process.env, {
   ARGUS_ACCESS_LOG_DB: path.join(root, 'access.sqlite'),
   ARGUS_USAGE_POLL: '0',
   ARGUS_MODEL_REFRESH: '0',
+  ARGUS_REAP_SWEEP_MS: '25',
 });
 
 const { startServer } = require('../out/backend/index');
@@ -38,9 +39,9 @@ function rows() {
   try { return db.prepare('SELECT event, address, user, user_agent, detail FROM access_log ORDER BY id').all(); } finally { db.close(); }
 }
 async function eventuallyRows(predicate, timeoutMs = 3000) {
-  const end = Date.now() + timeoutMs;
+  const end = performance.now() + timeoutMs;
   let last = [];
-  while (Date.now() < end) {
+  while (performance.now() < end) {
     last = rows();
     if (predicate(last)) return last;
     await new Promise((r) => setTimeout(r, 50));
@@ -79,7 +80,7 @@ beforeEach(() => {
   auth.resetAuthState();
 });
 
-test('every remote attempt is recorded in order, failures included', async (t) => {
+test('login and WebSocket attempts are recorded in order without refused nonce noise', async (t) => {
   if (!LAN) return t.skip('no non-loopback interface on this machine');
   const dir = encodeURIComponent(root);
   const nonce = await (await fetch(`http://127.0.0.1:${PORT}/nonce`)).text();
@@ -87,13 +88,17 @@ test('every remote attempt is recorded in order, failures included', async (t) =
   assert.equal((await login(LAN, 'scub', PW)).status, 403);          // nothing configured yet
   assert.equal(auth.setPassword('scub', PW).ok, true);
   assert.equal((await login(LAN, 'intruder', 'wrong-password')).status, 401);
-  assert.equal((await fetch(`http://${LAN}:${PORT}/nonce`)).status, 401);
+  for (let i = 0; i < 3; i++) {
+    const refused = await fetch(`http://${LAN}:${PORT}/nonce`);
+    assert.equal(refused.status, 401);
+    assert.equal(await refused.text(), 'authentication required');
+  }
   assert.equal(await connect(LAN, `nonce=${nonce}&dir=${dir}`), 'refused 401');
   const ok = await login(LAN, 'scub', PW);
   assert.equal(ok.status, 200);
   assert.equal(await connect(LAN, `nonce=${nonce}&dir=${dir}&auth=${ok.body.token}`), 'open');
 
-  const want = ['login_unconfigured', 'login_failed', 'nonce_refused', 'ws_refused', 'login_ok', 'ws_open', 'ws_close'];
+  const want = ['login_unconfigured', 'login_failed', 'ws_refused', 'login_ok', 'ws_open', 'ws_close'];
   const got = await eventuallyRows((r) => r.length >= want.length);
   assert.deepEqual(got.map((r) => r.event), want);
   assert.ok(got.every((r) => r.address === LAN), 'every row carries the remote address');
@@ -104,6 +109,34 @@ test('every remote attempt is recorded in order, failures included', async (t) =
   // Secrets never reach the log: neither password tried, nor the issued token.
   const dump = JSON.stringify(got);
   assert.ok(!dump.includes(PW) && !dump.includes('wrong-password') && !dump.includes(ok.body.token));
+});
+
+test('the running server prunes expired rows in bounded batches without audit traffic', async t => {
+  const hour = 60 * 60 * 1000;
+  const retention = 180 * 24 * hour;
+  const at = Date.now();
+  let now = at;
+  t.mock.method(Date, 'now', () => now);
+  accessLog.logAccess({ event: 'login_ok', req: { headers: {}, socket: {} } });
+  const db = new DatabaseSync(process.env.ARGUS_ACCESS_LOG_DB);
+  try {
+    db.prepare(`
+      WITH RECURSIVE entries(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM entries WHERE n < 1001)
+      INSERT INTO access_log (at, at_iso, event, address)
+      SELECT ?, ?, 'login_failed', '192.0.2.1' FROM entries
+    `).run(at, new Date(at).toISOString()); // leak-check: allow
+    assert.equal(rows().length, 1002);
+    now = at + retention;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(rows().length, 1002, 'keep rows at the retention cutoff');
+    db.prepare(`
+      INSERT INTO access_log (at, at_iso, event, address) VALUES (?, ?, 'ws_open', '192.0.2.1')
+    `).run(now, new Date(now).toISOString()); // leak-check: allow
+    now += hour + 1;
+    assert.equal((await eventuallyRows(r => r.length === 3)).length, 3);
+    now += hour;
+    assert.deepEqual((await eventuallyRows(r => r.length === 1)).map(r => r.event), ['ws_open']);
+  } finally { db.close(); }
 });
 
 test('a local peer is never recorded', async () => {

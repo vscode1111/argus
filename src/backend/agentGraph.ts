@@ -48,6 +48,8 @@ export class AgentGraph {
         CREATE TABLE IF NOT EXISTS graph_scopes (company TEXT NOT NULL, goal TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(company, goal));`);
       db.prepare('INSERT OR IGNORE INTO graph_meta VALUES (1, 1, ?, 0)').run(randomUUID());
       if ((db.prepare('SELECT schema_version FROM graph_meta').get() as { schema_version: number }).schema_version !== 1) throw Error('graph_schema_unsupported');
+      db.exec(`CREATE INDEX IF NOT EXISTS graph_edges_source_idx ON graph_edges(source);
+        CREATE INDEX IF NOT EXISTS graph_edges_target_idx ON graph_edges(target);`);
     }); fs.chmodSync(file, 0o600);
   }
   private database<T>(run: (db: Database) => T, readOnly = false): T {

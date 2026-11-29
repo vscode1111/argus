@@ -17,6 +17,41 @@ const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: st
 
 const REQUEST_TTL_MS = 600_000;
 const MAX_PENDING = 25;
+const SCHEMA_VERSION = 1;
+
+function migrate(db: Database): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const version = db.prepare('PRAGMA user_version').get()?.user_version;
+    if (version !== 0 && version !== SCHEMA_VERSION) throw Error('Unsupported send approvals schema version');
+    if (version === 0) {
+      const legacy = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'send_approvals'").get();
+      if (legacy) db.exec('ALTER TABLE send_approvals RENAME TO send_approvals_v0');
+      db.exec(`
+        CREATE TABLE send_approvals (
+          id TEXT PRIMARY KEY, preview TEXT, digest TEXT NOT NULL, receipt TEXT UNIQUE,
+          deadline INTEGER NOT NULL, decision TEXT CHECK (decision IN ('send', 'reject', 'expired')),
+          issued_at INTEGER, grant_json TEXT
+        );
+      `);
+      if (legacy) db.exec(`
+        INSERT INTO send_approvals (id, preview, digest, receipt, deadline, decision, issued_at, grant_json)
+          SELECT id, preview, digest, receipt, deadline, decision, issued_at, grant_json FROM send_approvals_v0;
+        DROP TABLE send_approvals_v0;
+      `);
+      db.exec(`
+        CREATE INDEX send_approval_pending ON send_approvals(deadline) WHERE decision IS NULL;
+        CREATE INDEX send_approval_receipt_expiry ON send_approvals(issued_at)
+          WHERE decision IN ('send', 'reject') AND receipt IS NOT NULL;
+        PRAGMA user_version = ${SCHEMA_VERSION};
+      `);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
 
 export class SendApprovalStore {
   private readonly db: Database;
@@ -25,17 +60,8 @@ export class SendApprovalStore {
     private readonly now: () => number) {
     const db = new DatabaseSync(file);
     try {
-      db.exec(`
-        PRAGMA busy_timeout = 5000;
-        PRAGMA synchronous = FULL;
-        CREATE TABLE IF NOT EXISTS send_approvals (
-          id TEXT PRIMARY KEY, preview TEXT, digest TEXT NOT NULL, receipt TEXT UNIQUE,
-          deadline INTEGER NOT NULL, decision TEXT, issued_at INTEGER, grant_json TEXT
-        );
-        CREATE INDEX IF NOT EXISTS send_approval_pending ON send_approvals(deadline) WHERE decision IS NULL;
-        CREATE INDEX IF NOT EXISTS send_approval_receipt_expiry ON send_approvals(issued_at)
-          WHERE decision IN ('send', 'reject') AND receipt IS NOT NULL;
-      `);
+      db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;');
+      migrate(db);
     } catch (error) {
       db.close();
       throw error;

@@ -11,7 +11,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import { attachClientHandlers, startGraphDelivery } from './session';
 import { getOrCreateChannel, listAgentStates, reapIdleCliProcs, reapIdleClients, hasDispatchOwnership, onDispatchOwnership } from './channel';
 import { closeClient, isLocalAddress, listClients, normalizeAddress, noteClientConnect } from './clients';
-import { logAccess, type AccessEvent } from './accessLog';
+import { logAccess, pruneAccessLog, type AccessEvent } from './accessLog';
 import { checkRateLimit, createSession, hasPassword, isValidSession, noteLoginFailure, noteLoginSuccess, verifyPassword } from './auth';
 import { findWorkspaceForSession } from './sessions';
 import { lookupGrant, serveMedia } from './media';
@@ -145,7 +145,6 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       // The nonce is what a client needs to open a WebSocket, so for a remote peer this
       // is the gate. Local peers are exempt and unchanged.
       if (!local && !isValidSession(query.get('auth'))) {
-        logAccess({ event: 'nonce_refused', req, detail: query.get('auth') ? 'unknown or expired session' : 'no session' });
         res.writeHead(401, { 'Content-Type': 'text/plain', ...corsHeaders(req) });
         res.end('authentication required');
         return;
@@ -627,7 +626,9 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       // has set a limit for either. Config is read on every sweep, so a change in
       // Settings applies immediately - unlike the daemon port/idle fields, neither of
       // these has a reason to wait for a restart.
+      pruneAccessLog();
       const reapTimer = setInterval(() => {
+        pruneAccessLog();
         const cfg = readConfig();
         if (cfg.cliIdleTimeoutSec > 0) {
           for (const r of reapIdleCliProcs(cfg.cliIdleTimeoutSec * 1000)) {
@@ -641,6 +642,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
         }
       }, reapSweepMs());
       if (typeof reapTimer.unref === 'function') reapTimer.unref();
+      httpServer.once('close', () => clearInterval(reapTimer));
       resolve({ httpServer, port: actualPort, nonce, close: () => { stopDelivery?.(); removeDispatchListener(); clearIdleTimer(); clearInterval(pingTimer); clearInterval(reapTimer); wss.close(); httpServer.close(); stopHttps(); } });
     });
   });

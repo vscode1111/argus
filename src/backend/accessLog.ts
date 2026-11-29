@@ -5,7 +5,7 @@ import { CONFIG_PATH } from './config';
 import { normalizeAddress } from './clients';
 
 /**
- * Audit log of every remote attempt to enter Argus, successful or not.
+ * Audit log of remote login attempts and WebSocket activity.
  *
  * Only peers that are not on this machine are recorded (the same line the auth gate
  * draws), so local panels and dev traffic never fill it. Stored in SQLite so it can be
@@ -21,7 +21,6 @@ export type AccessEvent =
   | 'login_locked'      // refused by the per-address rate limit
   | 'login_unconfigured'// no password set, remote access is refused
   | 'login_bad_request' // malformed body, wrong content type or oversized
-  | 'nonce_refused'     // GET /nonce without a valid session
   | 'ws_refused'        // WebSocket upgrade without a valid session
   | 'ws_open'           // authenticated remote WebSocket connected
   | 'ws_close';         // that connection ended
@@ -35,9 +34,12 @@ interface DatabaseSync {
 const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string) => DatabaseSync };
 
 const RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const PRUNE_BATCH_SIZE = 1000;
 
 let database: DatabaseSync | undefined;
 let disabled = false;
+let nextPruneAt = 0;
 
 export function accessLogPath(): string {
   // Next to the active config, like session-stats: a test server running on an e2e
@@ -69,7 +71,6 @@ function getDatabase(): DatabaseSync | undefined {
       CREATE INDEX IF NOT EXISTS access_log_at_idx ON access_log(at);
       CREATE INDEX IF NOT EXISTS access_log_address_idx ON access_log(address, at);
     `);
-    db.prepare('DELETE FROM access_log WHERE at < ?').run(Date.now() - RETENTION_MS);
     database = db;
   } catch (err) {
     // A broken log file must not take remote access down with it; say so once.
@@ -77,6 +78,20 @@ function getDatabase(): DatabaseSync | undefined {
     console.log(`[argus-server] remote access log unavailable: ${(err as Error).message}`);
   }
   return database;
+}
+
+export function pruneAccessLog(): void {
+  const now = Date.now();
+  if (now < nextPruneAt) return;
+  nextPruneAt = now + PRUNE_INTERVAL_MS;
+  try {
+    if (!database && !fs.existsSync(accessLogPath())) return;
+    getDatabase()?.prepare(`
+      DELETE FROM access_log WHERE id IN (
+        SELECT id FROM access_log WHERE at < ? ORDER BY at, id LIMIT ?
+      )
+    `).run(now - RETENTION_MS, PRUNE_BATCH_SIZE);
+  } catch { /* Maintenance must not interrupt the server. */ }
 }
 
 export interface AccessEntry {
@@ -114,4 +129,5 @@ export function closeAccessLog(): void {
   try { database?.close(); } catch { /* already closed */ }
   database = undefined;
   disabled = false;
+  nextPruneAt = 0;
 }

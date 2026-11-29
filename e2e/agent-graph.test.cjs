@@ -10,6 +10,28 @@ const node = (id, role = 'work') => ({ id, providerId: 'claude', role, workspace
 const document = () => ({ version: 1, goal: { title: 'Inventory', status: 'done', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
   reviewCycles: [{ deliverable: 'report', count: 3 }], workers: { work: { role: 'work', providerId: 'claude', workspace: 'D:/inventory', title: 'Inventory worker', profile: 'normal', model: '', effort: '', sessionId: null } } });
 
+test('reopening an existing graph indexes both foreign-key cascade lookups', t => {
+  const { file, AgentGraph } = fixture(t);
+  const { DatabaseSync } = require('node:sqlite');
+  const legacy = new DatabaseSync(file);
+  try {
+    legacy.exec(`DROP INDEX IF EXISTS graph_edges_source_idx; DROP INDEX IF EXISTS graph_edges_target_idx;
+      INSERT INTO graph_nodes VALUES ('dispatch', '{}'), ('delivery', '{}');
+      INSERT INTO graph_edges VALUES ('route', 'dispatch', 'delivery', '{}');`);
+  } finally { legacy.close(); }
+  new AgentGraph(file);
+  const db = new DatabaseSync(file);
+  try {
+    const plan = db.prepare('EXPLAIN QUERY PLAN DELETE FROM graph_nodes WHERE id = ?').all('delivery').map(row => row.detail);
+    for (const column of ['source', 'target']) {
+      assert.ok(plan.some(detail => detail.includes(`SEARCH graph_edges USING COVERING INDEX graph_edges_${column}_idx`)), plan.join('\n'));
+    }
+    assert.equal(db.prepare('SELECT id FROM graph_edges').get().id, 'route');
+    db.prepare('DELETE FROM graph_nodes WHERE id = ?').run('delivery');
+    assert.equal(db.prepare('SELECT id FROM graph_edges').get(), undefined);
+  } finally { db.close(); }
+});
+
 test('worker sandbox mode validates, binds and round-trips with legacy compatibility', t => {
   const { graph, file, AgentGraph } = fixture(t);
   const { worker } = require('../out/backend/agentGraphValidation');
