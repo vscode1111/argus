@@ -149,6 +149,18 @@ and open `http://localhost:5173` to use the separate development backend.
 - Optional "Ask Argus" code lens above functions and classes.
 - Optional inline completions (Haiku model, Copilot-style).
 
+### Dashboard obligations
+
+Open **Agent dashboard → Obligations** to view the Workday Hub's in-progress and upcoming summaries.
+The **Refresh obligations** button fetches a fresh summary. Expand a card to see its linked Work and Review sessions.
+Drag a card's move handle or use the arrow keys on the focused handle to reorder cards in their group.
+Argus saves the order in the current browser or webview and reads card content from the hub.
+
+Set `ARGUS_WORKDAY_HUB_URL` in the Argus backend's environment to the hub web inbox's loopback origin, including its listening port.
+The default is `http://127.0.0.1` (standard HTTP port). Set the variable when the hub listens on another port.
+Argus queries company names from its agent graph by default. Set `ARGUS_WORKDAY_HUB_COMPANIES` to a comma-separated
+list of exact hub company names to use a specific set, including companies with no recorded sessions yet.
+
 ## Settings
 
 | Setting | Default | Description |

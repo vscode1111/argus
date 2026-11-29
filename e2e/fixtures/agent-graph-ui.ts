@@ -14,7 +14,7 @@ export async function setup(page: Page) {
     let acquire: () => any;
     Object.defineProperty(window, 'acquireVsCodeApi', { configurable: true, get: () => acquire, set: factory => {
       acquire = () => { const api = factory(); return { ...api, postMessage(message: any) {
-        if (['getAgentGraph', 'getOrchestratorGoals', 'resumeSession'].includes(message.type)) { (window as any).graphRequests.push(message); return; }
+        if (['getAgentGraph', 'getOrchestratorGoals', 'getWorkdayObligations', 'resumeSession'].includes(message.type)) { (window as any).graphRequests.push(message); return; }
         api.postMessage(message);
       } }; };
     } });

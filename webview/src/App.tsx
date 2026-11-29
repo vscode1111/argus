@@ -711,7 +711,7 @@ function AppInner() {
       if (id !== sessionId) composerDraft.current = { ...composerDraft.current, text: '', images: [] };
       showAgents(false); resumeWorkspaceSession(workspace, id);
     };
-    return <div className="app"><AgentDashboard graph={graph} onBack={() => showAgents(false)} onGoals={() => setGoalsOpen(true)} onOpenSession={open} />
+    return <div className="app"><AgentDashboard graph={graph} connected={state.wsConnected} onBack={() => showAgents(false)} onGoals={() => setGoalsOpen(true)} onOpenSession={open} />
       {goalsOpen && <OrchestratorGoalsModal graph={graph} onOpenSession={open} onClose={() => setGoalsOpen(false)} />}
     </div>;
   }

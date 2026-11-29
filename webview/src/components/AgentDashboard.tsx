@@ -4,11 +4,13 @@ import { AgentNodeDetail } from './AgentNodeDetail';
 import { AgentEdgeDetail } from './AgentEdgeDetail';
 import styles from './AgentDashboard.module.css';
 import { AgentDiagram } from './AgentDiagram';
+import { ObligationsOverlay } from './ObligationsOverlay';
+import { useWorkdayObligations } from '../hooks/useWorkdayObligations';
 import { layoutGraph, expandedNodes, type AgentLayout } from '../utils/agentLayout';
 import { ageText, eventTime, settingsText, statusText } from '../utils/agentPresentation';
 
-interface Props { graph: GraphView; onBack(): void; onGoals(): void; onOpenSession(workspace: string, id: string): void }
-export function AgentDashboard({ graph, onBack, onGoals, onOpenSession }: Props) {
+interface Props { graph: GraphView; connected: boolean; onBack(): void; onGoals(): void; onOpenSession(workspace: string, id: string): void }
+export function AgentDashboard({ graph, connected, onBack, onGoals, onOpenSession }: Props) {
   const [, setTick] = useState(0), now = Date.now();
   useEffect(() => { const timer = window.setInterval(() => setTick(tick => tick + 1), 1000); return () => window.clearInterval(timer); }, []);
   const [company, setCompany] = useState(''), [goal, setGoal] = useState(''), [status, setStatus] = useState(''), [search, setSearch] = useState('');
@@ -17,6 +19,8 @@ export function AgentDashboard({ graph, onBack, onGoals, onOpenSession }: Props)
   useEffect(()=>{if(selectedId)setEdgeId(null);},[selectedId]);
   const [mode, setMode] = useState<'table' | 'diagram'>('table'), [collapsed, setCollapsed] = useState(new Set<string>());
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [showObligations, setShowObligations] = useState(false);
+  const obligations = useWorkdayObligations(showObligations, connected);
   const layoutMemory = useRef<AgentLayout>();
   const { snapshot, loading, error } = graph;
   const layout = useMemo(() => snapshot ? layoutGraph(snapshot.nodes, snapshot.edges, layoutMemory.current) : layoutMemory.current, [snapshot]);
@@ -48,7 +52,14 @@ export function AgentDashboard({ graph, onBack, onGoals, onOpenSession }: Props)
   useEffect(()=>{if(edgeId&&!selectedEdge)setEdgeId(null);},[edgeId,selectedEdge]);
   useEffect(() => { if (selectedId && !selected) setSelectedId(null); }, [selectedId, selected]);
   const relationNames = (id: string, incoming: boolean) => [...((incoming ? parents : children).get(id) ?? [])].map(id => byId.get(id)?.title || 'Untitled session').join(', ') || 'None';
-  const companies = [...new Set(nodes.map(n => n.company))].sort(), goals = [...new Set(nodes.map(n => n.goal))].sort();
+  const graphCompanies = new Set(nodes.map(n => n.company));
+  const summaryCompanies = obligations.reply?.ok ? obligations.reply.summaries.map(summary => summary.company) : [];
+  const companies = [...new Set([...graphCompanies, ...summaryCompanies, ...(showObligations && company ? [company] : [])])].sort();
+  const goals = [...new Set(nodes.map(n => n.goal))].sort();
+  const toggleObligations = () => {
+    if (showObligations && company && !graphCompanies.has(company)) setCompany('');
+    setShowObligations(!showObligations);
+  };
   const clear = () => { setCompany(''); setGoal(''); setStatus(''); setSearch(''); };
   const focusInDiagram = () => {
     if (!selected) return;
@@ -59,6 +70,7 @@ export function AgentDashboard({ graph, onBack, onGoals, onOpenSession }: Props)
   };
   return <main className={styles.dashboard} aria-label="Agent dashboard">
     <header className={styles.header}><h1>Agent dashboard</h1><div className={styles.actions}>
+      <button type="button" aria-expanded={showObligations} onClick={toggleObligations}>Obligations</button>
       <button type="button" onClick={onGoals}>Company goals</button><button type="button" onClick={onBack}>Back to conversation</button>
     </div></header>
     <div className={styles.filters}>
@@ -67,6 +79,7 @@ export function AgentDashboard({ graph, onBack, onGoals, onOpenSession }: Props)
       <label>Status<select value={status} onChange={e => setStatus(e.target.value)}><option value="">All statuses</option>{['running', 'needs-input', 'idle', 'error', 'stopped', 'unknown'].map(s => <option key={s} value={s}>{s === 'unknown' ? 'Unknown' : s === 'needs-input' ? 'Needs input' : s[0].toUpperCase() + s.slice(1)}</option>)}</select></label>
       <label>Search title<input type="search" value={search} onChange={e => setSearch(e.target.value)} /></label>
     </div>
+    {showObligations && <ObligationsOverlay company={company} connected={connected} snapshot={snapshot} {...obligations} onOpenSession={onOpenSession} />}
     {loading && <p role="status">Loading agents…</p>}
     {!snapshot && !loading && !error && <p role="status">Waiting for connection…</p>}
     {error && <div role="alert"><p>{error}</p><button type="button" onClick={graph.refresh} aria-label="Retry agents">Retry</button></div>}

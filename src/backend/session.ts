@@ -42,6 +42,8 @@ import { buildWorkspaceInfo } from './workspaceInfo';
 import { searchFiles, type FileSearchResult } from './fileSearch';
 import { workspaceChanges } from './workspaceChanges';
 import { listOrchestratorGoals } from './orchestratorGoals';
+import { readWorkdaySummaries } from './workdayHub';
+import type { HubObligationsReply } from '../shared/workdayObligations';
 import { beginRequest, readRequestStats, readSessionTaskKey, readSessionTaskKeys, setSessionTaskKey } from './sessionStats';
 import { loadVapid, saveSubscription, removeSubscription } from './webPush';
 import { sendInitialPage, sendEarlierPage, sendCachedEarlierPage, sendProviderEarlierPage } from './sessionPages';
@@ -347,6 +349,19 @@ export function attachClientHandlers(
       if (target) agentGraphService().store.recordForward(caller.sessionId!, target, msg.type === 'send' ? 'Parent input' : 'Parent response');
     } };
     if (await handleAgentGraphRequest(ws, msg)) return;
+    if (msg.type === 'getWorkdayObligations') {
+      const { requestId } = msg;
+      if (typeof requestId !== 'string' || !requestId || requestId.length > 128) return;
+      let reply: HubObligationsReply = { type: 'workdayObligations', requestId, ok: false };
+      if (isUiClient(ws) && !hooks.strictTarget && msg.agentToken === undefined) {
+        try {
+          const summaries = await readWorkdaySummaries(agentGraphService().store.snapshot());
+          reply = { type: 'workdayObligations', requestId, ok: true, summaries };
+        } catch { /* Graph availability must not affect the conversation. */ }
+      }
+      if (ws.readyState === 1) ws.send(JSON.stringify(reply));
+      return;
+    }
     if (await handleProviderRequest(ws, channel, msg, st => { if (!st.sendLog) initChannelSession(st, model); }, checkControl, () => controlAdmission?.admitted())) return;
     if (guarded.has(msg.type)) {
       try { checkControl(); }

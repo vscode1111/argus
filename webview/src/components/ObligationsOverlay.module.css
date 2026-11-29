@@ -1,0 +1,18 @@
+.overlay { margin-block: 12px 18px; border: 1px solid var(--border); padding: 12px; overflow-wrap: anywhere; }
+.overlay h2 { font-size: 17px; }
+.overlay h3, .overlay h4 { font-size: inherit; }
+.overlay p { margin: 6px 0; }
+.header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.company { border-top: 1px solid var(--border); margin-top: 10px; padding-block: 10px; }
+.company section { margin-top: 10px; }
+.cards, .sessions { list-style: none; padding: 0; margin: 6px 0 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 8px; }
+.card { min-width: 0; position: relative; background: var(--assistant-bg); border: 1px solid var(--border); border-radius: 4px; padding: 8px; }
+.card:has(.drag) { padding-right: 46px; }
+.card[data-dragging="true"] { outline: 2px solid var(--vscode-focusBorder); }
+.overlay button:hover { background: var(--vscode-list-hoverBackground, var(--track-bg)); }
+.overlay .cardTitle { width: 100%; text-align: left; font-weight: 600; }
+.overlay .drag { position: absolute; right: 6px; top: 8px; cursor: grab; touch-action: none; min-width: 32px; }
+.card[data-dragging="true"] .drag { cursor: grabbing; }
+.sessions li + li { margin-top: 4px; }
+.overlay a:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
