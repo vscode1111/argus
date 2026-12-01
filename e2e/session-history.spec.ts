@@ -153,6 +153,65 @@ test.describe('session history', () => {
     await expect(dialog.getByText('scub-newest-session')).toHaveCount(0);
   });
 
+  test('search matches a session id with or without its provider prefix', async ({ page }) => {
+    const codex = { id: 'codex:01a1a020-d45d-74d1-9c2e-d3305e12f87a', title: 'scub-codex-research', lastPrompt: '', updatedAt: NOW - 30_000 };
+    await openModal(page);
+    await send(page, { type: 'sessionList', sessions: [codex, ...SESSIONS] });
+    const dialog = page.getByRole('dialog', { name: 'Session History' });
+    const search = dialog.getByRole('textbox', { name: 'Search sessions' });
+    const rows = dialog.locator('[data-session-id]');
+
+    await search.fill(codex.id);
+    await expect(rows).toHaveCount(1);
+    await expect(dialog.getByText('scub-codex-research')).toBeVisible();
+
+    await search.fill('01A1A020-D45D');
+    await expect(rows).toHaveCount(1);
+
+    await search.fill('33333333-3333-3333');
+    await expect(rows).toHaveCount(1);
+    await expect(dialog.getByText('scub-oldest-session')).toBeVisible();
+
+    // Control: a short fragment is an ordinary word, not an id, so hex ids do not match it.
+    await search.fill('1111');
+    await expect(rows).toHaveCount(0);
+  });
+
+  test('a pasted id older than the global list is resolved by the server', async ({ page }) => {
+    const suppressed: string[] = [];
+    page.on('console', m => { const t = m.text(); if (t.startsWith('[mock] suppressed')) suppressed.push(t); });
+    const old = { id: 'codex:01a1a020-d45d-74d1-9c2e-d3305e12f87a', title: 'scub-old-codex', lastPrompt: '', updatedAt: NOW - 90 * 86_400_000, lines: 12, workspacePath: 'd:\\scub-old', workspaceName: 'scub-old' };
+    await openModal(page);
+    const dialog = page.getByRole('dialog', { name: 'Session History' });
+    await dialog.getByRole('tab', { name: 'All workspaces' }).click();
+    const search = dialog.getByRole('textbox', { name: 'Search all sessions' });
+
+    // Control: an id already in the loaded list needs no lookup, even when it is pasted
+    // before that list arrives. The list is a plain message event, which React renders at
+    // a lower priority than typing, so the query can briefly render against an empty list;
+    // pasting first makes that state certain. A lookup sent here would also make the count
+    // below 2 instead of 1.
+    await search.fill(SESSIONS[0].id);
+    await expect(dialog.getByText('Loading...')).toBeVisible();
+    await send(page, { type: 'allSessionList', sessions: SESSIONS.map(s => ({ ...s, workspacePath: 'd:\\scub-work', workspaceName: 'scub-work' })) });
+    await expect(dialog.locator(`[data-session-id="${SESSIONS[0].id}"]`)).toBeVisible();
+    await expect.poll(() => suppressed.filter(t => t.includes('findSession')).length).toBe(0);
+
+    await search.fill(old.id);
+    await expect(dialog.getByText('Looking up session...')).toBeVisible();
+    await expect.poll(() => suppressed.filter(t => t.includes('findSession')).length).toBe(1);
+    await send(page, { type: 'sessionFound', query: old.id, session: old });
+    await expect(dialog.locator(`[data-session-id="${old.id}"]`)).toBeVisible();
+    await expect(dialog.getByText('scub-old-codex')).toBeVisible();
+
+    // An id the server does not know ends the lookup with the ordinary empty state.
+    const unknown = 'codex:01a1a020-0000-0000-0000-000000000000';
+    await search.fill(unknown);
+    await expect(dialog.getByText('Looking up session...')).toBeVisible();
+    await send(page, { type: 'sessionFound', query: unknown, session: null });
+    await expect(dialog.getByText('No matching sessions.')).toBeVisible();
+  });
+
   test('a missing workspace match can search all workspaces with the same query', async ({ page }) => {
     await openModal(page);
     await send(page, { type: 'sessionList', sessions: SESSIONS, currentId: SESSIONS[1].id });

@@ -24,6 +24,9 @@ export async function readHistoryItems(rpc: AppServerRpc, threadId: string, curs
   const nextItems = string(result.nextCursor);
   const next = nextItems ? { turn: { id: turn.id, status: turn.status }, items: nextItems, nextTurn }
     : nextTurn ? { nextTurn } : undefined;
-  return { turn: { ...turn, status: string(continuation.items) ? undefined : turn.status, items }, cursor: next,
+  // An older slice of a turn never repeats the stopped marker, but a finished turn's
+  // older slice is still settled; only a running turn leaves its slices open.
+  const sliceStatus = !string(continuation.items) ? turn.status : turn.status && turn.status !== 'inProgress' ? 'completed' : undefined;
+  return { turn: { ...turn, status: sliceStatus, items }, cursor: next,
     previousTurnCursor: nextTurn ? { nextTurn } : undefined, anchor: string(items[0]?.id) };
 }

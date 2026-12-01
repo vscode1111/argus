@@ -39,6 +39,16 @@ type Tab = 'workspace' | 'all';
 let wsCache: { path: string; sessions: SessionSummary[]; currentId?: string } | null = null;
 let allCache: { sessions: GlobalSessionSummary[]; currentId?: string } | null = null;
 
+// A query is compared with session ids only from this length on: shorter fragments
+// are ordinary words that would hit random hex ids and flood the results.
+const MIN_ID_QUERY = 8;
+// What a pasted session id looks like: `codex:<thread>`, `claude:<uuid>`, or bare.
+const SESSION_ID_QUERY = /^(?:[a-z][\w-]*:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function matchesId(id: string, q: string): boolean {
+  return q.length >= MIN_ID_QUERY && id.toLowerCase().includes(q);
+}
+
 function sortWorkingFirst<T extends SessionSummary>(sessions: T[], activeIds: Set<string>): T[] {
   return [...sessions].sort((a, b) =>
     Number(activeIds.has(b.id)) - Number(activeIds.has(a.id)) || b.updatedAt - a.updatedAt);
@@ -77,6 +87,8 @@ export function SessionHistoryModal({ currentPath, currentId: currentIdOverride,
   const [allQuery, setAllQuery] = useState('');
   const [allRefreshing, setAllRefreshing] = useState(false);
   const allLoaded = useRef(false);
+  // A session the server resolved by id because it is older than the loaded list.
+  const [foundById, setFoundById] = useState<{ query: string; session: GlobalSessionSummary | null } | null>(null);
 
   useWebviewMessage(
     (e: MessageEvent) => {
@@ -102,6 +114,9 @@ export function SessionHistoryModal({ currentPath, currentId: currentIdOverride,
         setAllLoading(false);
         setAllRefreshing(false);
         allCache = { sessions: list, currentId: cid };
+      } else if (e.data?.type === 'sessionFound' && typeof e.data.query === 'string') {
+        const session = e.data.session && typeof e.data.session.id === 'string' ? e.data.session as GlobalSessionSummary : null;
+        setFoundById({ query: e.data.query.trim().toLowerCase(), session });
       }
     },
     () => postMessage({ type: 'listSessions' }),
@@ -227,18 +242,35 @@ export function SessionHistoryModal({ currentPath, currentId: currentIdOverride,
 
   const q = query.trim().toLowerCase();
   const filtered = useMemo(() => sortWorkingFirst(q
-    ? sessions.filter(s => s.title.toLowerCase().includes(q) || s.lastPrompt.toLowerCase().includes(q) || s.taskKey?.toLowerCase().includes(q))
+    ? sessions.filter(s => s.title.toLowerCase().includes(q) || s.lastPrompt.toLowerCase().includes(q) || s.taskKey?.toLowerCase().includes(q) || matchesId(s.id, q))
     : sessions, activeIds), [sessions, q, activeIds]);
 
   const aq = allQuery.trim().toLowerCase();
-  const filteredAll = useMemo(() => sortWorkingFirst(aq
-    ? allSessions.filter(s =>
-        s.title.toLowerCase().includes(aq) ||
-        s.lastPrompt.toLowerCase().includes(aq) ||
-        s.taskKey?.toLowerCase().includes(aq) ||
-        s.workspaceName.toLowerCase().includes(aq) ||
-        s.workspacePath.toLowerCase().includes(aq))
-    : allSessions, activeIds), [allSessions, aq, activeIds]);
+  const filteredAll = useMemo(() => {
+    const matched = aq
+      ? allSessions.filter(s =>
+          s.title.toLowerCase().includes(aq) ||
+          s.lastPrompt.toLowerCase().includes(aq) ||
+          s.taskKey?.toLowerCase().includes(aq) ||
+          s.workspaceName.toLowerCase().includes(aq) ||
+          s.workspacePath.toLowerCase().includes(aq) ||
+          matchesId(s.id, aq))
+      : allSessions;
+    const found = foundById?.query === aq ? foundById.session : null;
+    const merged = found && !matched.some(s => s.id === found.id) ? [...matched, found] : matched;
+    return sortWorkingFirst(merged, activeIds);
+  }, [allSessions, aq, activeIds, foundById]);
+
+  // The global list holds only the most recent sessions, so a pasted id that is not
+  // among them is resolved by the server. Only full ids go out, once per query, and
+  // only once the list has loaded: an id pasted while the list reply is in flight
+  // would otherwise look missing. The list arrives as a plain message event, a
+  // lower-priority update than typing, so React can render the query before the list.
+  const idLookupPending = tab === 'all' && !allLoading && SESSION_ID_QUERY.test(aq) && foundById?.query !== aq
+    && !allSessions.some(s => matchesId(s.id, aq));
+  useEffect(() => {
+    if (idLookupPending) postMessage({ type: 'findSession', id: aq });
+  }, [idLookupPending, aq]);
 
   return (
     <>
@@ -409,7 +441,7 @@ export function SessionHistoryModal({ currentPath, currentId: currentIdOverride,
               <div className={shell.placeholder}>Loading...</div>
             ) : filteredAll.length === 0 ? (
               <div className={shell.placeholder}>
-                {allSessions.length === 0 ? 'No recent sessions.' : 'No matching sessions.'}
+                {idLookupPending ? 'Looking up session...' : allSessions.length === 0 && !aq ? 'No recent sessions.' : 'No matching sessions.'}
               </div>
             ) : (
               filteredAll.map(s => (

@@ -36,7 +36,7 @@ import { type ClientInfo, type CloseClientResult, isAutomatedClient, isUiClient,
 import { withAutomaticMarker } from './automaticMarker';
 import { readAuth, setPassword, clearPassword, dropAllSessions, sessionCount, MIN_PASSWORD_LENGTH } from './auth';
 import { broadcastBgTasks } from './cliHandler';
-import { listWorkspaces, listAllSessions, listDir, sessionFilePath, readToolImage, codexSessionMeta, MAX_GLOBAL_SESSIONS } from './sessions';
+import { type GlobalSessionSummary, listWorkspaces, listAllSessions, findClaudeGlobalSession, listDir, sessionFilePath, readToolImage, codexSessionMeta, MAX_GLOBAL_SESSIONS } from './sessions';
 import { readServerVersion } from './version';
 import { buildWorkspaceInfo } from './workspaceInfo';
 import { searchFiles, type FileSearchResult } from './fileSearch';
@@ -741,6 +741,23 @@ export function attachClientHandlers(
         sessions.sort((a, b) => b.updatedAt - a.updatedAt);
         try { ws.send(JSON.stringify({ type: 'allSessionList', sessions: sessions.map(session => ({ ...session, taskKey: taskKeys[session.id] ?? null })), currentId: channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId })); } catch {}
       }).catch(() => {});
+    } else if (msg.type === 'findSession' && typeof msg.id === 'string') {
+      // Resolve one session by id for the "All workspaces" search, which otherwise
+      // only sees the MAX_GLOBAL_SESSIONS most recent. Accepts a canonical
+      // `<provider>:<id>` or a bare id, which may belong to any provider.
+      const query = msg.id;
+      const raw = query.trim();
+      let session: (GlobalSessionSummary & { taskKey?: string | null }) | null = null;
+      if (/^[\w.-]+:[\w.-]+$|^[\w.-]+$/.test(raw) && raw.length <= 200) {
+        const record = records().find(r => r.selection.providerId !== 'claude' && (r.id === raw || (!raw.includes(':') && r.id.endsWith(':' + raw))));
+        if (record) {
+          session = { id: record.id, title: record.title, lastPrompt: '', updatedAt: record.updatedAt, ...codexSessionMeta(record.id), workspacePath: record.cwd, workspaceName: path.basename(record.cwd) };
+        } else if (!raw.includes(':') || raw.startsWith('claude:')) {
+          session = findClaudeGlobalSession(raw);
+        }
+        if (session) session.taskKey = readSessionTaskKeys()[session.id] ?? null;
+      }
+      ws.send(JSON.stringify({ type: 'sessionFound', query, session }));
     } else if (msg.type === 'getActiveSessions') {
       // Initial sync for a client that just connected; later changes arrive as
       // `activeSessions` pushes from notifyActiveSessions().

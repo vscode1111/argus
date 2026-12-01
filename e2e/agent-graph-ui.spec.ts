@@ -240,10 +240,9 @@ test('children are ordered by latest activity and only the first row shows until
   const titles = list.getByRole('button');
   await expect(titles).toHaveCount(13);
   const order = await titles.evaluateAll(buttons => buttons.map(b => b.textContent?.match(/(\w+ worker(?: \d)?)/)?.[1]));
-  expect(order.slice(0, 3)).toEqual(['Live worker', 'Disk worker', 'Filler worker 7']);
-  // The fixture's own child (Stock worker, lastEventAt 1) is older than Oldest worker (1000),
-  // so it sorts between Oldest and the worker with no activity at all.
-  expect(order.slice(-3)).toEqual(['Oldest worker', 'Stock worker', 'Unknown worker']);
+  // The fixture's own child (Stock worker) needs input, so it leads despite the oldest activity.
+  expect(order.slice(0, 4)).toEqual(['Stock worker', 'Live worker', 'Disk worker', 'Filler worker 7']);
+  expect(order.slice(-3)).toEqual(['Filler worker 0', 'Oldest worker', 'Unknown worker']);
   const box = await list.evaluate(el => {
     const first = el.firstElementChild!.getBoundingClientRect();
     return { client: el.clientHeight, scroll: el.scrollHeight, first: first.height };
@@ -257,6 +256,36 @@ test('children are ordered by latest activity and only the first row shows until
   await sync(page);
   await expect(titles).toHaveCount(1);
   expect(await list.evaluate(el => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+});
+
+test('running children lead and keep their places while their events interleave', async ({ page }) => {
+  const value = snapshot();
+  const now = Date.now();
+  const running = (id: string, title: string, startedAt: number, lastEventAt: number) => ({ ...node(id, title), status: 'running',
+    lastEventAt, turn: { startedAt, endedAt: null, inputTokens: 1, outputTokens: 1 } });
+  const children = [
+    running('w-a', 'Alpha worker', now - 60000, now - 2000),
+    running('w-b', 'Beta worker', now - 30000, now - 1000),
+    // Control: an idle child with fresher activity than both still sorts after them.
+    { ...node('w-idle', 'Idle worker'), lastEventAt: now },
+  ];
+  value.nodes.push(...children as any);
+  value.edges.push(...children.map(child => ({ id: 'e-' + child.id, from: 'parent', to: child.id, kind: 'delegates' })) as any);
+  await setup(page); await sync(page, value); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  const titles = page.getByTestId('agent-children').getByRole('button');
+  const order = () => titles.evaluateAll(buttons => buttons.map(b => b.textContent?.match(/(\w+ worker)/)?.[1]));
+  const expected = ['Beta worker', 'Alpha worker', 'Stock worker', 'Idle worker'];
+  await expect.poll(order).toEqual(expected);
+  // Alpha now has the latest event; the old activity order would move it ahead of Beta.
+  await emit(page, { type: 'agentGraph', baseRevision: { epoch: 'inventory', seq: 1 }, revision: { epoch: 'inventory', seq: 2 },
+    upsert: { nodes: [running('w-a', 'Alpha worker', now - 60000, now + 500)], edges: [], scopes: [] }, remove: { nodes: [], edges: [], scopes: [] } });
+  await expect(titles.filter({ hasText: 'Alpha worker' })).toHaveCount(1);
+  await expect.poll(order).toEqual(expected);
+  // A finished turn leaves the leading group and falls back to activity order.
+  await emit(page, { type: 'agentGraph', baseRevision: { epoch: 'inventory', seq: 2 }, revision: { epoch: 'inventory', seq: 3 },
+    upsert: { nodes: [{ ...node('w-b', 'Beta worker'), status: 'idle', lastEventAt: now - 1000 }], edges: [], scopes: [] }, remove: { nodes: [], edges: [], scopes: [] } });
+  await expect.poll(order).toEqual(['Alpha worker', 'Stock worker', 'Idle worker', 'Beta worker']);
 });
 
 test('the sub-session panel opens collapsed and stays open only while moving through it', async ({ page }) => {
@@ -376,6 +405,43 @@ test('cards show the turn time and tokens as a second line, ticking only while r
   expect(new Set(tops.map(t => t.top)).size).toBe(1);
 });
 
+test('sub-session cards keep one width whatever the panel width', async ({ page }) => {
+  const value = snapshot();
+  const workers = Array.from({ length: 3 }, (_, i) => node(`w${i}`, `Worker ${i}`));
+  value.nodes.push(...workers as any);
+  value.edges.push(...workers.map(w => ({ id: 'e-' + w.id, from: 'parent', to: w.id, kind: 'delegates' })) as any);
+  await page.setViewportSize({ width: 1300, height: 600 });
+  await setup(page); await sync(page, value); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  const list = page.getByTestId('agent-children');
+  await expect(list.getByRole('button')).toHaveCount(4);
+  const width = () => list.evaluate(el => Math.round(el.firstElementChild!.getBoundingClientRect().width));
+  const wide = await width();
+  // A typical orchestrated title fits on one line beside the provider and status icons.
+  await emit(page, { type: 'agentGraph', baseRevision: value.revision, revision: { epoch: 'inventory', seq: 2 },
+    upsert: { nodes: [{ ...node('w0', 'b2badm-6264-sentry-work'), status: 'needs-input' }], edges: [], scopes: [] }, remove: { nodes: [], edges: [], scopes: [] } });
+  const title = list.getByRole('button', { name: /b2badm-6264-sentry-work/ }).getByText('b2badm-6264-sentry-work');
+  await expect(title).toBeVisible();
+  // One line, with room to spare: at 210px this title fit with 0.2px left over, so a slightly wider
+  // font rendering (the user's browser) wrapped it while this one did not.
+  const fit = await title.evaluate(el => {
+    const row = el.parentElement!, icon = row.firstElementChild!.getBoundingClientRect();
+    const slack = row.getBoundingClientRect().width - el.getBoundingClientRect().width - icon.width - parseFloat(getComputedStyle(row).columnGap);
+    return { lines: el.getClientRects().length, slack: Math.round(slack) };
+  });
+  expect(fit.lines).toBe(1);
+  expect(fit.slack).toBeGreaterThanOrEqual(24);
+  // Widths between whole columns used to stretch every card by the leftover share of the row.
+  for (const viewport of [1000, 870, 700, 560]) {
+    await page.setViewportSize({ width: viewport, height: 600 });
+    await expect.poll(width, { message: `viewport ${viewport}` }).toBe(wide);
+  }
+  // Control: a panel narrower than one card still shrinks it to the row.
+  await page.setViewportSize({ width: 200, height: 600 });
+  await expect.poll(() => list.evaluate(el => Math.abs(el.firstElementChild!.getBoundingClientRect().width - el.clientWidth) <= 1)).toBe(true);
+  expect(await width()).toBeLessThan(wide);
+});
+
 test('a lone sub-session card keeps the width of one card in a full row', async ({ page }) => {
   await page.setViewportSize({ width: 1300, height: 600 });
   await setup(page); await sync(page); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
@@ -393,7 +459,7 @@ test('a lone sub-session card keeps the width of one card in a full row', async 
   const full = await list.evaluate(el => el.firstElementChild!.getBoundingClientRect().width);
   expect(single.card).toBeLessThan(single.list / 2);
   expect(Math.abs(single.card - full)).toBeLessThanOrEqual(4);
-  // A narrow panel still gives the lone card the whole row.
-  await page.setViewportSize({ width: 360, height: 600 });
+  // A panel narrower than one card still gives the lone card the whole row.
+  await page.setViewportSize({ width: 200, height: 600 });
   await expect.poll(() => list.evaluate(el => Math.abs(el.firstElementChild!.getBoundingClientRect().width - el.clientWidth) <= 4)).toBe(true);
 });

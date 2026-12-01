@@ -135,6 +135,7 @@ export function replayThread(thread: JsonObject): ReplayMessage[] {
   for (const rawTurn of array(thread.turns)) {
     const turn = object(rawTurn);
     let assistant: ReplayMessage | undefined;
+    const replies: ReplayMessage[] = [];
     for (const rawItem of array(turn.items)) {
       const item = object(rawItem);
       if (item.type === 'userMessage') {
@@ -150,6 +151,7 @@ export function replayThread(thread: JsonObject): ReplayMessage[] {
         if (!assistant) {
           assistant = { id: `reply-${string(turn.id)}-${messages.length}`, role: 'assistant', content: '', blocks: [] };
           messages.push(assistant);
+          replies.push(assistant);
         }
         if (item.type === 'agentMessage') {
           // Live streaming separates agent messages of one turn with a blank line (emitAgentText);
@@ -164,7 +166,13 @@ export function replayThread(thread: JsonObject): ReplayMessage[] {
         } else if (item.type !== 'contextCompaction') assistant.blocks!.push({ type: 'tool', call: tool(item) });
       }
     }
-    if (assistant && turn.status === 'interrupted') assistant.outcome = 'stopped';
+    // Every reply of a finished turn carries an outcome: tools with no result of their
+    // own (webSearch) otherwise replay as pending and pulse after the turn is over. A
+    // reply cut short by a mid-turn message is settled; only the last one is stopped.
+    if (turn.status === 'completed' || turn.status === 'failed' || turn.status === 'interrupted') {
+      for (const reply of replies) reply.outcome = 'success';
+      if (assistant) assistant.outcome = turn.status === 'completed' ? 'success' : turn.status === 'failed' ? 'error' : 'stopped';
+    }
   }
   return messages;
 }

@@ -57,7 +57,7 @@ export interface ReplayMessage {
   thinking?: string;
   blocks?: ReplayBlock[];
   interaction?: import('../shared/provider').ProviderInteraction;
-  outcome?: 'success' | 'stopped';
+  outcome?: 'success' | 'stopped' | 'error';
 }
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -531,6 +531,37 @@ export function findWorkspaceForSession(sessionId: string): string | null {
     if (!stat.isFile() || stat.size === 0) continue;
     const cwd = readCwd([{ full, mtime: stat.mtimeMs }]);
     return cwd && fs.existsSync(cwd) ? cwd : null;
+  }
+  return null;
+}
+
+// One Claude session's global summary, found by id across every project folder.
+// The "All workspaces" list is capped at MAX_GLOBAL_SESSIONS, so a session older
+// than that cutoff can only be reached by id through this lookup.
+export function findClaudeGlobalSession(sessionId: string): GlobalSessionSummary | null {
+  const native = nativeClaudeSessionId(sessionId);
+  if (!UUID_RE.test(native)) return null;
+  const root = projectsRoot();
+  let names: string[];
+  try { names = fs.readdirSync(root); } catch { return null; }
+  for (const name of names) {
+    const full = path.join(root, name, native + '.jsonl');
+    let stat: fs.Stats;
+    try { stat = fs.statSync(full); } catch { continue; }
+    if (!stat.isFile() || stat.size === 0) continue;
+    const cwd = readCwd([{ full, mtime: stat.mtimeMs }]);
+    if (!cwd || !fs.existsSync(cwd)) return null;
+    const meta = readSessionMeta(full);
+    return {
+      id: canonicalSessionId(native),
+      title: meta.title || meta.firstPrompt || 'Untitled',
+      lastPrompt: meta.lastPrompt,
+      delegated: meta.delegated,
+      updatedAt: stat.mtimeMs,
+      lines: meta.lines,
+      workspacePath: cwd,
+      workspaceName: path.basename(cwd) || cwd,
+    };
   }
   return null;
 }

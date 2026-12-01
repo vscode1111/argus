@@ -22,6 +22,20 @@ function LinkedStatusIcon({ node }: { node: GraphNode }) {
 export function lastActivity(node: GraphNode): number {
   return Math.max(node.lastEventAt ?? 0, node.transcriptAt ?? 0);
 }
+// Sessions in a turn come first, ordered by when that turn started, which does not move while it
+// runs. Ordering them by their last event made two live workers swap places several times a second.
+// The rest follow by latest activity, which is still for them.
+function isActive(node: GraphNode): boolean {
+  return node.status === 'running' || node.status === 'needs-input';
+}
+export function compareChildren(a: GraphNode, b: GraphNode): number {
+  const active = Number(isActive(b)) - Number(isActive(a));
+  if (active) return active;
+  const key = isActive(a)
+    ? (b.turn?.startedAt ?? 0) - (a.turn?.startedAt ?? 0)
+    : lastActivity(b) - lastActivity(a);
+  return key || (a.title || '').localeCompare(b.title || '') || a.id.localeCompare(b.id);
+}
 // Scroll position of each session's children list. Module scope, because the list unmounts while
 // another session loads, and returning from a sub-session must land where the user left off.
 const listScroll = new Map<string, number>();
@@ -107,7 +121,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   if (snapshot && !parents.size && !children.size && own?.role !== 'coordinator') return null;
   const hasAgents = children.size > 0 || own?.role === 'coordinator';
   const childNodes = (snapshot?.nodes.filter(node => children.has(node.id)) ?? [])
-    .sort((a, b) => lastActivity(b) - lastActivity(a) || (a.title || '').localeCompare(b.title || '') || a.id.localeCompare(b.id));
+    .sort(compareChildren);
   const runningCount = childNodes.filter(node => node.status === 'running').length;
   const toggle = hasAgents && <button type="button" className={styles.toggle}
     aria-label={`Agents, ${runningCount} of ${children.size} running`} aria-expanded={expanded} aria-controls={listId}

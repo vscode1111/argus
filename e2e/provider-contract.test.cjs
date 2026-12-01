@@ -767,7 +767,33 @@ test('replay identifies an interrupted turn with an unfinished tool', () => {
     { id: 'request-two', type: 'userMessage', content: [{ type: 'text', text: 'Check the status' }] },
     { id: 'reply-two', type: 'agentMessage', text: 'All clear.' },
   ] }] });
-  assert.equal(completed.at(-1).outcome, undefined);
+  // Control for the stopped marker: a completed turn is settled, not stopped.
+  assert.equal(completed.at(-1).outcome, 'success');
+});
+
+test('a finished turn settles tools that carry no result of their own', () => {
+  // A webSearch item has neither status nor output, so without a settled outcome
+  // its replayed tool row reads as pending and pulses forever.
+  const turn = (id, status) => ({ id, status, items: [
+    { id: `${id}-request`, type: 'userMessage', content: [{ type: 'text', text: 'Find benchmarks' }] },
+    { id: `${id}-search`, type: 'webSearch', query: 'typescript backend benchmark' },
+    { id: `${id}-reply`, type: 'agentMessage', text: 'Found three.' },
+  ] });
+  const [, completed, , failed, , running] = replayThread({ turns: [turn('done', 'completed'), turn('broken', 'failed'), turn('live', 'inProgress')] });
+  assert.equal(completed.blocks.find(block => block.type === 'tool').call.result, '');
+  assert.equal(completed.outcome, 'success');
+  assert.equal(failed.outcome, 'error');
+  assert.equal(running.outcome, undefined, 'a turn still running keeps its tools live');
+});
+
+test('a reply interrupted by a mid-turn message is settled, and only the last one is stopped', () => {
+  const messages = replayThread({ turns: [{ id: 'steered', status: 'interrupted', items: [
+    { id: 'first-request', type: 'userMessage', content: [{ type: 'text', text: 'Find benchmarks' }] },
+    { id: 'early-search', type: 'webSearch', query: 'typescript backend benchmark' },
+    { id: 'steer', type: 'userMessage', content: [{ type: 'text', text: 'Only backend ones' }] },
+    { id: 'late-reply', type: 'agentMessage', text: 'Narrowing down.' },
+  ] }] });
+  assert.deepEqual(messages.filter(m => m.role === 'assistant').map(m => m.outcome), ['success', 'stopped']);
 });
 
 test('a provider process launch increments the shared count once across reused turns', async () => {
@@ -814,7 +840,9 @@ test('history fetches newest items and carries turn status across reverse pages'
   assert.equal(recent.turn.status, 'interrupted');
   const earlier = await readHistoryItems(rpc, 'history-thread', recent.cursor);
   assert.deepEqual(earlier.turn.items.map(item => item.id), ['first-item']);
-  assert.equal(earlier.turn.status, undefined, 'the stopped marker belongs only to the newest slice of a turn');
+  // The stopped marker belongs only to the newest slice of a turn, but an older
+  // slice of a finished turn is still settled, or its resultless tools pulse.
+  assert.equal(earlier.turn.status, 'completed');
   const oldest = await readHistoryItems(rpc, 'history-thread', earlier.cursor);
   assert.equal(oldest.cursor, undefined);
   assert.deepEqual(requests.map(request => request.method), ['thread/turns/list', 'thread/items/list', 'thread/items/list', 'thread/turns/list', 'thread/items/list']);
