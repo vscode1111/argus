@@ -19,9 +19,26 @@ export function OrchestratorGoalsModal({ graph, onClose, onOpenSession }: Props)
       || snapshot.edges.some(e => e.kind !== 'peer' && e.from === n.id && members.has(e.to))));
     return { ...scope, ...data.goal, workers, coordinators };
   });
+  const sessions = new Set<string>();
+  let active = 0;
+  for (const goal of goals ?? []) {
+    if (goal.status === 'active') active++;
+    for (const coordinator of goal.coordinators) sessions.add(coordinator.id);
+    for (const worker of goal.workers) {
+      if (worker.sessionId && (worker.role === 'work' || worker.role === 'review')) sessions.add(worker.sessionId);
+    }
+  }
+  const count = goals ? [
+    `${goals.length} ${goals.length === 1 ? 'goal' : 'goals'}`,
+    ...(goals.length ? [`${active} active`] : []),
+    `${sessions.size} ${sessions.size === 1 ? 'session' : 'sessions'}`,
+  ].join(' · ') : '';
   const open = (workspace: string, id: string) => { onOpenSession(workspace, id); onClose(); };
   return <Modal title="Company goals" ariaLabel="Company goals" onClose={onClose} width={640}
-    headerActions={<RefreshButton spinning={loading} onClick={refresh} label="Refresh goals" title="Refresh goals" />}>
+    headerActions={<>
+      <span className={styles.count} role="status">{count}</span>
+      <RefreshButton spinning={loading} onClick={refresh} label="Refresh goals" title="Refresh goals" />
+    </>}>
     <div className={styles.body}>
       {error && <p role="alert">{error}</p>}
       {!snapshot && !error && <p role="status">{loading ? 'Loading goals…' : 'Waiting for connection…'}</p>}

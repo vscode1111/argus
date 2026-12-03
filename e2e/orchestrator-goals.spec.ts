@@ -1,5 +1,34 @@
 import { test, expect } from '@playwright/test';
-import { setup, sync, snapshot, requests } from './fixtures/agent-graph-ui';
+import { emit, setup, sync, snapshot, requests } from './fixtures/agent-graph-ui';
+
+test('company goals header counts listed keys, active goals and unique bound sessions', async ({ page }) => {
+  await setup(page);
+  const graph = snapshot();
+  const first = graph.scopes[0];
+  graph.scopes.push({ ...first, goal: 'stock-retry', data: { ...first.data, goal: { ...first.data.goal, status: 'done' } } });
+  first.data.workers = { ...first.data.workers };
+  Object.assign(first.data.workers, {
+    review: { ...first.data.workers.work, sessionId: 'reviewer', title: 'Stock review', role: 'review' },
+    pending: { ...first.data.workers.work, sessionId: null, title: 'Pending review', role: 'review' },
+  });
+  await sync(page, graph);
+  await page.getByRole('button', { name: 'Company goals' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Company goals' });
+  const header = dialog.locator('[data-dialog-drag-handle]');
+  const count = header.getByRole('status');
+  await expect(dialog.getByRole('region', { name: 'inventory: Inventory delivery' })).toHaveCount(2);
+  for (const width of [320, 768, 1280]) {
+    await page.setViewportSize({ width, height: 700 });
+    await expect(count).toHaveText('2 goals · 1 active · 4 sessions');
+    const refresh = header.getByRole('button', { name: 'Refresh goals' });
+    expect((await count.boundingBox())!.x + (await count.boundingBox())!.width).toBeLessThan((await refresh.boundingBox())!.x);
+    await expect(header.getByRole('button', { name: 'Close', exact: true })).toBeInViewport();
+  }
+  await emit(page, { type: 'agentGraph', baseRevision: graph.revision, revision: { epoch: 'inventory', seq: 2 },
+    upsert: { nodes: [], edges: [], scopes: [] }, remove: { nodes: [], edges: [], scopes: [JSON.stringify(['inventory', 'stock'])] } });
+  await expect(count).toHaveText('1 goal · 0 active · 3 sessions');
+});
+
 test('company goals retain worker opening and pending-worker state on a narrow viewport', async ({ page }) => {
   await setup(page);
   const data = snapshot();

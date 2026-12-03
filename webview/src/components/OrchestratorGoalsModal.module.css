@@ -60,10 +60,16 @@
 }
 
 .details,
+.count,
 .status,
 .empty {
   color: var(--thinking-fg);
   font-size: 0.85em;
+}
+
+.count {
+  white-space: nowrap;
+  margin-inline-end: 6px;
 }
 
 .details {
