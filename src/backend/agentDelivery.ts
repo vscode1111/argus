@@ -19,6 +19,7 @@ let active: AgentDelivery | undefined;
 export function installAgentDelivery(value: AgentDelivery | undefined) { active = value; }
 export function deliveryMetadata(state: SessionState, event: Record<string, unknown>) { return active?.metadata(state, event) ?? event; }
 export function stopAgentDelivery(state: SessionState) { active?.stop(state); }
+export function hasQueuedAgentPush(ids: ReadonlySet<string>) { return active?.hasQueuedPush(ids) ?? false; }
 export function manualAgentInput(state: SessionState) { origins.delete(state); active?.manual(state); }
 export function scheduledRetry(state: SessionState) { return !!(agentRetryPending(state) || state.errorRetry?.pending || state.watchdog?.state.retrying); }
 
@@ -29,7 +30,7 @@ export class AgentDelivery {
   private reports = new Map<string, Report>();
   private lastAttempt = new Map<string, number>();
   private turns = new WeakMap<SessionState, { ended: boolean; question?: string }>();
-  private busy = new Set<string>();
+  private busy = new Map<string, string>();
   private owners = new Map<SessionState, ReturnType<Dependencies['acquire']>>();
   private timer?: NodeJS.Timeout;
   private timerDue?: number;
@@ -139,6 +140,10 @@ export class AgentDelivery {
     return !this.closed && this.reports.get(edge.id) === report && this.generations.get(edge.id) === report.generation
       && !this.graph.nodes.find(n => n.id === edge.from)?.userStopped && (!report.source.deref() || report.source.deref()?.sessionId === edge.to);
   }
+  hasQueuedPush(ids: ReadonlySet<string>): boolean {
+    return [...this.busy].some(([parent, child]) => ids.has(parent) || ids.has(child)) ||
+      this.graph.edges.some(edge => this.reports.has(edge.id) && (ids.has(edge.from) || ids.has(edge.to)));
+  }
   async flush(): Promise<void> {
     if (this.closed) return;
     const states = this.deps.states();
@@ -162,7 +167,7 @@ export class AgentDelivery {
     }).filter(item => item.edge.from === parent);
     if (!selected.length) return;
     selected = selected.filter(item => item.edge.to === selected[0].edge.to);
-    this.busy.add(parent); let owned: ReturnType<Dependencies['acquire']> | undefined;
+    this.busy.set(parent, selected[0].edge.to); let owned: ReturnType<Dependencies['acquire']> | undefined;
     try {
       const cached = live && this.owners.get(live);
       owned = cached && (!cached.retain || cached.retain()) ? cached : this.deps.acquire(node, () => {

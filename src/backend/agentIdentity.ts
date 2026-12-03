@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import { canonicalSessionId } from '../shared/sessionId';
 import { agentGraphService } from './agentGraphRequests';
 import { workspaceIdentity, type GraphNode, type WorkerBinding } from './agentGraphValidation';
-import type { GraphScope } from './agentGraph';
+import type { GraphScope, StoredGraph } from './agentGraph';
 import { findAgentState, listAgentStates } from './channel';
 import { isLocalAddress } from './clients';
 import { provider } from './providers/registry';
@@ -31,10 +31,9 @@ type AgentScope =
   | { status: 'verified'; sessionId: string; company: string; role: 'work' | 'review' | 'orchestrator'; goal: string };
 const unknownScope: AgentScope = { status: 'unknown' };
 
-function resolveScope(state: SessionState): AgentScope {
+export function resolveAgentScope(state: SessionState, graph: StoredGraph, isArchivedWorker: (id: string) => boolean): AgentScope {
   const id = canonicalSessionId(state.sessionId);
   if (!id) return unknownScope;
-  const graph = agentGraphService().store.snapshot({ readOnly: true });
   const nodes = new Map(graph.nodes.map(node => [node.id, node]));
   const node = nodes.get(id);
   if (!node || node.providerId !== state.selection.providerId ||
@@ -55,7 +54,8 @@ function resolveScope(state: SessionState): AgentScope {
     const { role } = worker;
     if ((role === 'work' || role === 'review') && workerNode.role === role &&
       workerNode.company === scope.company && workerNode.goal === scope.goal &&
-      workerNode.providerId === worker.providerId && workspaceIdentity(workerNode.workspace) === workspaceIdentity(worker.workspace)) {
+      workerNode.providerId === worker.providerId && workspaceIdentity(workerNode.workspace) === workspaceIdentity(worker.workspace) &&
+      !isArchivedWorker(workerNode.id)) {
       return { scope, role };
     }
   }
@@ -99,6 +99,9 @@ export function serveAgentScope(req: IncomingMessage, res: ServerResponse): void
   if (new URL(req.url ?? '/', 'http://localhost').searchParams.has('sessionId')) {
     return reply(400, { error: 'Omit sessionId when using an agent token' });
   }
-  try { reply(200, resolveScope(state)); }
+  try {
+    const store = agentGraphService().store;
+    reply(200, resolveAgentScope(state, store.snapshot({ readOnly: true }), id => store.isArchivedWorker(id)));
+  }
   catch { reply(503, { error: 'Agent scope unavailable' }); }
 }

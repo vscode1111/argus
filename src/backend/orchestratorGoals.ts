@@ -77,8 +77,8 @@ function legacyGoals(): OrchestratorGoal[] {
 }
 
 export function listOrchestratorGoals(): OrchestratorGoal[] {
-  const scopes = agentGraphService().store.snapshot().scopes, states = listAgentStates();
-  const owned = new Set(scopes.map(s => JSON.stringify([s.company, s.goal])));
+  const store = agentGraphService().store, scopes = store.snapshot().scopes, states = listAgentStates();
+  const owned = new Set([...scopes, ...store.listArchivedScopes()].map(s => JSON.stringify([s.company, s.goal])));
   const goals: OrchestratorGoal[] = scopes.flatMap(scope => scope.data ? [{ company: scope.company, goal: scope.goal,
     title: scope.data.goal.title, status: scope.data.goal.status, updatedAt: scope.data.goal.updatedAt,
     workers: Object.entries(scope.data.workers).map(([key, worker]) => ({ ...worker, key, sessionId: worker.sessionId ?? undefined,

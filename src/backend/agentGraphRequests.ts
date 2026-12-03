@@ -38,7 +38,7 @@ export class AgentGraphService {
       this.schedule();
     })];
   }
-  capability() { return { version: 1, storeId: this.stored.storeId, orchestration: 1 }; }
+  capability() { return { version: 1, storeId: this.stored.storeId, orchestration: 1, scopeArchive: 1 }; }
   private async refreshTitles(nodes: GraphNode[], force?: ReadonlySet<string>) {
     const needed = nodes.filter(node => force?.has(node.id) || !this.titles.has(node.id));
     const requested = new Map<string, { title: string; updatedAt?: number }>();

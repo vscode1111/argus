@@ -10,6 +10,65 @@ const node = (id, role = 'work') => ({ id, providerId: 'claude', role, workspace
 const document = () => ({ version: 1, goal: { title: 'Inventory', status: 'done', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
   reviewCycles: [{ deliverable: 'report', count: 3 }], workers: { work: { role: 'work', providerId: 'claude', workspace: 'D:/inventory', title: 'Inventory worker', profile: 'normal', model: '', effort: '', sessionId: null } } });
 
+test('archive migrates an existing store, moves just the scope, and restore advances the scope revision', t => {
+  const { graph, file, AgentGraph } = fixture(t);
+  const scope = graph.updateScope('inventory', 'stock', document(), 0);
+  graph.bindWorker('inventory', 'stock', 'work', node('supervisor', 'coordinator'), node('worker'), scope.revision);
+  const before = graph.snapshot();
+  const { DatabaseSync } = require('node:sqlite');
+  const old = new DatabaseSync(file);
+  old.exec('DROP TABLE graph_scope_archive');
+  old.close();
+  const upgraded = new AgentGraph(file);
+  assert.deepEqual(upgraded.snapshot(), before);
+  assert.deepEqual(upgraded.listArchivedScopes(), []);
+  const receipt = upgraded.archiveScope('inventory', 'stock', () => 'supervisor');
+  assert.equal(receipt.archivedBy, 'supervisor');
+  assert.ok(receipt.archivedAt > 0);
+  assert.deepEqual(upgraded.snapshot(), { ...before, storeRevision: before.storeRevision + 1, scopes: [] });
+  assert.deepEqual(upgraded.listArchivedScopes('inventory'), [receipt]);
+  assert.throws(() => upgraded.updateScope('inventory', 'stock', document(), 0), /graph_scope_archived_use_unarchive/);
+  assert.throws(() => upgraded.importSnapshot({ company: 'inventory', goal: 'stock', data: document(), nodes: [], receipt: '1'.repeat(64) }, () => {}), /graph_scope_archived_use_unarchive/);
+  const restored = upgraded.unarchiveScope('inventory', 'stock');
+  assert.deepEqual(restored, { ...before.scopes[0], revision: before.scopes[0].revision + 1 });
+  assert.deepEqual(upgraded.listArchivedScopes(), []);
+  assert.throws(() => upgraded.unarchiveScope('inventory', 'stock'), /graph_scope_live_conflict/);
+  assert.throws(() => upgraded.unarchiveScope('inventory', 'missing'), /graph_scope_archive_missing/);
+});
+
+test('archive frees a live slot and an over-capacity restore rolls back', t => {
+  const { graph } = fixture(t);
+  for (let i = 0; i < 128; i++) graph.updateScope('inventory', 'stock-' + i, document(), 0);
+  assert.throws(() => graph.updateScope('inventory', 'overflow', document(), 0), /graph_limit/);
+  graph.archiveScope('inventory', 'stock-0', () => null);
+  graph.updateScope('inventory', 'overflow', document(), 0);
+  const before = graph.snapshot(), archived = graph.listArchivedScopes();
+  assert.throws(() => graph.unarchiveScope('inventory', 'stock-0'), /graph_limit/);
+  assert.deepEqual(graph.snapshot(), before);
+  assert.deepEqual(graph.listArchivedScopes(), archived);
+  graph.archiveScope('inventory', 'overflow', () => null);
+  assert.equal(graph.unarchiveScope('inventory', 'stock-0').goal, 'stock-0');
+});
+
+test('archive bounds both the row count and UTF-8 payload bytes atomically', t => {
+  const { graph, file } = fixture(t);
+  graph.updateScope('inventory', 'stock', document(), 0);
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`WITH RECURSIVE entries(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM entries WHERE n < 1024)
+      INSERT INTO graph_scope_archive SELECT 'inventory', 'old-' || n, '{}', 1, NULL FROM entries`);
+    const before = graph.snapshot();
+    assert.throws(() => graph.archiveScope('inventory', 'stock', () => null), /graph_scope_archive_limit/);
+    assert.equal(graph.listArchivedScopes().length, 1024);
+    db.exec('DELETE FROM graph_scope_archive');
+    db.prepare('INSERT INTO graph_scope_archive VALUES (?, ?, ?, 1, NULL)').run('inventory', 'large', JSON.stringify('é'.repeat(4 * 1024 * 1024 - 1)));
+    assert.throws(() => graph.archiveScope('inventory', 'stock', () => null), /graph_scope_archive_limit/);
+    assert.deepEqual(graph.snapshot(), before);
+    assert.equal(graph.listArchivedScopes().length, 1);
+  } finally { db.close(); }
+});
+
 test('reopening an existing graph indexes both foreign-key cascade lookups', t => {
   const { file, AgentGraph } = fixture(t);
   const { DatabaseSync } = require('node:sqlite');

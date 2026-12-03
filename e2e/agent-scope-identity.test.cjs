@@ -228,3 +228,81 @@ test('a coordinator needs a direct supervisory edge to a worker eligible for tha
   graph.link(parent, child, 'delegates');
   assert.deepEqual((await request('', headers)).body, verified(parent, company, 'orchestrator'));
 });
+
+test('archive admission checks authority and worker activity before removing identity', async () => {
+  const { handleAgentCommand } = require('../out/backend/agentCommands');
+  const { notifyAgentGraph } = require('../out/backend/agentGraphLive');
+  const { hasQueuedAgentPush } = require('../out/backend/agentDelivery');
+  const stateFor = id => acquireSessionEntry(workspace, id, server.port).state;
+  const workState = stateFor(work), parentState = stateFor(coordinator), foreign = stateFor(review);
+  const existing = graph.readScope('inventory', goal);
+  if (!existing.data) {
+    const data = scope('work');
+    data.workers.work.sessionId = work;
+    graph.updateScope('inventory', goal, data, existing.revision);
+  }
+  const cmd = async (type, company, key, options = {}) => {
+    let response;
+    const ws = { readyState: 1, send(value) { response = JSON.parse(value); } };
+    await handleAgentCommand(ws, {}, { type, requestId: 'retire', company, goal: key, ...options }, graph, () => {});
+    return response;
+  };
+  const archive = (options, key = goal) => cmd('archiveAgentScope', 'inventory', key, options);
+  const getError = async (options, key) => (await archive(options, key)).error?.code;
+  const headers = bearer(workState.agentScopeToken);
+  assert.deepEqual((await request('', headers)).body, verified(work, 'inventory', 'work'));
+  assert.equal(await getError({ agentToken: foreign.agentToken }), 'graph_scope_archive_forbidden');
+  assert.equal(await getError({ agentToken: workState.agentToken }), 'graph_scope_archive_forbidden');
+  assert.equal(await getError({ agentToken: 'invalid' }), 'agent_forbidden');
+  assert.equal(await getError({ expectedStatus: 'done' }), 'graph_scope_archive_status_changed');
+  workState.runtime = { active: true };
+  assert.equal(await getError({ agentToken: parentState.agentToken }), 'graph_scope_archive_worker_busy');
+  workState.runtime = undefined;
+  workState.interaction = { id: 'pending', kind: 'question', title: 'Inventory question' };
+  assert.equal(await getError({}), 'graph_scope_archive_worker_busy');
+  workState.interaction = undefined;
+  notifyAgentGraph(workState, { type: 'done' });
+  assert.equal(hasQueuedAgentPush(new Set([work])), true);
+  assert.equal(await getError({}), 'graph_scope_archive_push_pending');
+  graph.setUserStopped(coordinator, true);
+  assert.equal(hasQueuedAgentPush(new Set([work])), false);
+  const retired = await archive({ agentToken: parentState.agentToken });
+  assert.equal(retired.ok, true);
+  assert.equal(retired.archived.archivedBy, coordinator);
+  assert.deepEqual((await request('?company=shipping&goal=elsewhere', headers)).body, { status: 'unknown' });
+  assert.equal(graph.snapshot().nodes.some(node => node.id === work), true);
+  assert.equal((await cmd('unarchiveAgentScope', 'inventory', goal)).ok, true);
+  assert.deepEqual((await request('', headers)).body, verified(work, 'inventory', 'work'));
+  for (const status of ['done', 'blocked']) {
+    const data = scope('work');
+    data.goal.status = status;
+    graph.updateScope('inventory', 'other-' + status, data, 0);
+  }
+  assert.equal(await getError({ agentToken: foreign.agentToken }, 'other-done'), 'graph_scope_archive_forbidden');
+  assert.equal((await archive({ agentToken: parentState.agentToken }, 'other-done')).ok, true);
+  assert.equal(await getError({ agentToken: parentState.agentToken }, 'other-blocked'), 'graph_scope_archive_forbidden');
+  assert.equal((await archive({}, 'other-blocked')).ok, true);
+});
+
+test('the pinned caller-scope client does not fall through to another live goal after archive', async t => {
+  const { makeCerts } = require('./remote-test-helpers.cjs');
+  const { getCallerScope } = require('../scripts/agent-scope.cjs');
+  const { serveAgentScope } = require('../out/backend/agentIdentity');
+  const certDir = fs.mkdtempSync(path.join(dir, 'scope-tls-'));
+  const certs = makeCerts(certDir);
+  if (!certs) return t.skip('OpenSSL unavailable');
+  const tls = require('node:https').createServer(certs, serveAgentScope);
+  tls.listen(0, '127.0.0.1');
+  await once(tls, 'listening');
+  t.after(() => new Promise(resolve => tls.close(resolve)));
+  const endpoint = { port: tls.address().port, certificate: certs.cert };
+  const headers = token(review);
+  assert.deepEqual(await getCallerScope(endpoint, headers), verified(review, 'shipping', 'review'));
+  const other = graph.readScope('shipping', goal);
+  graph.updateScope('shipping', 'retired-alias', other.data, 0);
+  assert.deepEqual(await getCallerScope(endpoint, headers), { status: 'unknown' });
+  graph.archiveScope('shipping', 'retired-alias', () => null);
+  assert.deepEqual(await getCallerScope(endpoint, headers), { status: 'unknown' });
+  assert.ok(graph.readScope('shipping', goal));
+  assert.equal(graph.snapshot().nodes.some(node => node.id === review), true);
+});

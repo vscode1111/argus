@@ -19,6 +19,14 @@ export function edgePush(value: unknown = DEFAULT_EDGE_PUSH): EdgePush {
 export interface GraphEdge { id: string; from: string; to: string; kind: EdgeKind; createdAt: number; push?: EdgePush; forward: Exchange | null; reverse: Exchange | null }
 export interface GraphScope { company: string; goal: string; owned: true; revision: number; receipt: string | null; data: ScopeDocument | null }
 export interface StoredGraph { storeId: string; storeRevision: number; nodes: GraphNode[]; edges: GraphEdge[]; scopes: GraphScope[] }
+export interface ArchivedScopeKey { company: string; goal: string; archivedAt: number; archivedBy: string | null }
+const SCOPE_LIMIT = 128;
+const ARCHIVE_ROW_LIMIT = 1024;
+const ARCHIVE_BYTE_LIMIT = 8 * 1024 * 1024;
+function checkGraphLimits(graph: StoredGraph) {
+  if (graph.nodes.length > 1000 || graph.edges.length > 4000 || graph.scopes.length > SCOPE_LIMIT ||
+    Buffer.byteLength(JSON.stringify(graph)) > 2 * 1024 * 1024) throw Error('graph_limit');
+}
 const decode = <T>(rows: unknown[]) => rows.map(row => JSON.parse((row as { payload: string }).payload) as T);
 /** Every session-ID field of a stored graph in canonical form (`claude:<uuid>`, src/shared/sessionId.ts). */
 export function canonicalGraph(graph: StoredGraph): StoredGraph {
@@ -49,7 +57,11 @@ export class AgentGraph {
       db.prepare('INSERT OR IGNORE INTO graph_meta VALUES (1, 1, ?, 0)').run(randomUUID());
       if ((db.prepare('SELECT schema_version FROM graph_meta').get() as { schema_version: number }).schema_version !== 1) throw Error('graph_schema_unsupported');
       db.exec(`CREATE INDEX IF NOT EXISTS graph_edges_source_idx ON graph_edges(source);
-        CREATE INDEX IF NOT EXISTS graph_edges_target_idx ON graph_edges(target);`);
+        CREATE INDEX IF NOT EXISTS graph_edges_target_idx ON graph_edges(target);
+        CREATE TABLE IF NOT EXISTS graph_scope_archive (
+          company TEXT NOT NULL, goal TEXT NOT NULL, payload TEXT NOT NULL, archivedAt INTEGER NOT NULL, archivedBy TEXT,
+          PRIMARY KEY(company, goal)
+        );`);
     }); fs.chmodSync(file, 0o600);
   }
   private database<T>(run: (db: Database) => T, readOnly = false): T {
@@ -64,12 +76,12 @@ export class AgentGraph {
   }
   snapshot({ readOnly = false } = {}): StoredGraph { return this.database(db => { db.exec('BEGIN'); try { const value = this.read(db); db.exec('COMMIT'); return value; } catch (e) { db.exec('ROLLBACK'); throw e; } }, readOnly); }
   onChange(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
-  private write<T>(run: (graph: StoredGraph) => T, beforeCommit?: () => void): T {
+  private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void): T {
     let changed = false;
     const value = this.database(db => {
       db.exec('BEGIN IMMEDIATE'); try {
-        const graph = this.read(db), before = JSON.stringify(graph); const result = run(graph);
-        if (graph.nodes.length > 1000 || graph.edges.length > 4000 || graph.scopes.length > 128 || Buffer.byteLength(JSON.stringify(graph)) > 2 * 1024 * 1024) throw Error('graph_limit');
+        const graph = this.read(db), before = JSON.stringify(graph); const result = run(graph, db);
+        checkGraphLimits(graph);
         changed = before !== JSON.stringify(graph); beforeCommit?.();
         if (changed) {
           db.exec('DELETE FROM graph_edges; DELETE FROM graph_nodes; DELETE FROM graph_scopes;');
@@ -143,8 +155,64 @@ export class AgentGraph {
     });
   }
   readScope(company: string, goal: string): GraphScope | undefined { name(company); name(goal); return this.snapshot().scopes.find(s => s.company === company && s.goal === goal); }
+  private archivedRow(db: Database, company: string, goal: string) {
+    return db.prepare('SELECT payload FROM graph_scope_archive WHERE company = ? AND goal = ?').get(company, goal) as { payload: string } | undefined;
+  }
+  listArchivedScopes(company?: string): ArchivedScopeKey[] {
+    return this.database(db => (company === undefined
+      ? db.prepare('SELECT company, goal, archivedAt, archivedBy FROM graph_scope_archive ORDER BY company, goal').all()
+      : db.prepare('SELECT company, goal, archivedAt, archivedBy FROM graph_scope_archive WHERE company = ? ORDER BY goal').all(name(company)))
+      .map(row => ({ ...row as ArchivedScopeKey })), true);
+  }
+  isArchivedWorker(id: string): boolean {
+    return this.database(db => !!db.prepare(`
+      SELECT 1 FROM graph_scope_archive, json_each(payload, '$.data.workers')
+      WHERE json_extract(value, '$.sessionId') = ? LIMIT 1
+    `).get(id), true);
+  }
+  private moveScope<T>(move: (db: Database, graph: StoredGraph) => T): T {
+    const result = this.database(db => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const value = move(db, this.read(db));
+        db.exec('UPDATE graph_meta SET revision = revision + 1; COMMIT');
+        return value;
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    });
+    for (const listener of this.listeners) listener();
+    return result;
+  }
+  archiveScope(company: string, goal: string, admitted: (scope: GraphScope, graph: StoredGraph) => string | null): ArchivedScopeKey {
+    name(company); name(goal);
+    return this.moveScope((db, graph) => {
+      const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
+      if (!scope) throw Error('graph_scope_missing');
+      const archivedBy = admitted(scope, graph);
+      const archivedAt = Date.now(), payload = JSON.stringify(scope);
+      const usage = db.prepare('SELECT count(*) AS rows, coalesce(sum(length(CAST(payload AS BLOB))), 0) AS bytes FROM graph_scope_archive').get() as { rows: number; bytes: number };
+      if (usage.rows >= ARCHIVE_ROW_LIMIT || usage.bytes + Buffer.byteLength(payload) > ARCHIVE_BYTE_LIMIT) throw Error('graph_scope_archive_limit');
+      db.prepare('INSERT INTO graph_scope_archive VALUES (?, ?, ?, ?, ?)').run(company, goal, payload, archivedAt, archivedBy);
+      db.prepare('DELETE FROM graph_scopes WHERE company = ? AND goal = ?').run(company, goal);
+      return { company, goal, archivedAt, archivedBy };
+    });
+  }
+  unarchiveScope(company: string, goal: string): GraphScope {
+    name(company); name(goal);
+    return this.moveScope((db, graph) => {
+      if (graph.scopes.some(s => s.company === company && s.goal === goal)) throw Error('graph_scope_live_conflict');
+      const row = this.archivedRow(db, company, goal);
+      if (!row) throw Error('graph_scope_archive_missing');
+      const scope = JSON.parse(row.payload) as GraphScope;
+      scope.revision++;
+      graph.scopes.push(scope);
+      checkGraphLimits(graph);
+      db.prepare('INSERT INTO graph_scopes VALUES (?, ?, ?)').run(company, goal, JSON.stringify(scope));
+      db.prepare('DELETE FROM graph_scope_archive WHERE company = ? AND goal = ?').run(company, goal);
+      return scope;
+    });
+  }
   bindWorker(company: string, goal: string, key: string, parent: GraphNode, child: GraphNode, expected: number): GraphScope {
-    return this.write(graph => {
+    return this.write((graph, db) => {
       const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
       const binding = scope?.data?.workers[key];
       if (!binding || binding.sessionId || graph.nodes.some(n => n.id === canonicalSessionId(child.id))) throw Error('graph_assignment_conflict');
@@ -154,7 +222,7 @@ export class AgentGraph {
       this.nodes(graph, [parentIdentity, child]);
       this.edge(graph, parent.id, child.id, child.role === 'review' ? 'reviews' : 'delegates');
       const data = { ...scope!.data!, workers: { ...scope!.data!.workers, [key]: { ...binding, sessionId: child.id } } };
-      return this.scope(graph, company, goal, data, expected);
+      return this.scope(graph, db, company, goal, data, expected);
     });
   }
   recordForward(parent: string, child: string, summary: string): void {
@@ -165,8 +233,9 @@ export class AgentGraph {
     child = canonicalSessionId(child);
     this.write(graph => { for (const edge of graph.edges) if (edge.to === child && edge.forward?.awaitingReply) edge.forward = { ...edge.forward, awaitingReply: false }; });
   }
-  private scope(graph: StoredGraph, company: string, goal: string, value: unknown, expected: number, receipt?: string): GraphScope {
+  private scope(graph: StoredGraph, db: Database, company: string, goal: string, value: unknown, expected: number, receipt?: string): GraphScope {
     name(company); name(goal); integer(expected); const previous = graph.scopes.find(s => s.company === company && s.goal === goal);
+    if (this.archivedRow(db, company, goal)) throw Error('graph_scope_archived_use_unarchive');
     if ((previous?.revision ?? 0) !== expected) throw Error('graph_revision_conflict'); const data = value === null ? null : scopeDocument(value);
     if (previous?.data && data) {
       if (data.goal.profileRevision !== previous.data.goal.profileRevision + Number(data.goal.profile !== previous.data.goal.profile)) throw Error('graph_profile_revision_conflict');
@@ -182,14 +251,14 @@ export class AgentGraph {
     graph.scopes = graph.scopes.filter(s => s !== previous); graph.scopes.push(scope); return scope;
   }
   updateScope(company: string, goal: string, value: unknown, expectedRevision: number): GraphScope {
-    return this.write(graph => this.scope(graph, company, goal, value, expectedRevision));
+    return this.write((graph, db) => this.scope(graph, db, company, goal, value, expectedRevision));
   }
   importSnapshot(input: { company: string; goal: string; data: ScopeDocument; nodes: GraphNode[]; receipt: string }, check: () => void) {
     if (!/^[a-f0-9]{64}$/.test(input.receipt)) throw Error('invalid_graph_receipt');
-    return this.write(graph => {
+    return this.write((graph, db) => {
       const existing = graph.scopes.find(s => s.company === input.company && s.goal === input.goal);
       if (existing) { if (existing.receipt === input.receipt) return { alreadyImported: true }; throw Error('graph_scope_owned'); }
-      this.nodes(graph, input.nodes); this.scope(graph, input.company, input.goal, input.data, 0, input.receipt); check(); return { alreadyImported: false };
+      this.nodes(graph, input.nodes); this.scope(graph, db, input.company, input.goal, input.data, 0, input.receipt); check(); return { alreadyImported: false };
     });
   }
 }

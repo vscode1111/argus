@@ -3,7 +3,9 @@ import type { WebSocket } from 'ws';
 import type { Channel } from './channel';
 import { findAgentState, listAgentStates, acquireSessionEntry } from './channel';
 import type { SessionState } from './sessionState';
-import type { AgentGraph, GraphNode } from './agentGraph';
+import type { AgentGraph, GraphNode, GraphScope, StoredGraph } from './agentGraph';
+import { resolveAgentScope } from './agentIdentity';
+import { hasQueuedAgentPush, scheduledRetry } from './agentDelivery';
 import { name, scopeDocument, worker, integer, type WorkerBinding } from './agentGraphValidation';
 import { onAgentGraphChange } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
@@ -63,15 +65,57 @@ function watchSettlement(r: Reservation, channel: Channel) {
 export function agentClaimAllowsConfiguration(ws: WebSocket, state: SessionState, token: unknown) {
   const r = bySocket.get(ws); return !!r && r.fresh && r.state === state && r.token === token && !state.sessionId && (!r.caller || agentCaller(token) === r.caller);
 }
-export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: Record<string, unknown>, store: AgentGraph, init: (state: SessionState) => void): Promise<boolean> {
+function archiveAdmission(store: AgentGraph, scope: GraphScope, graph: StoredGraph, caller?: SessionState): string | null {
+  const status = scope.data?.goal.status;
+  if (status !== 'done' && status !== 'active' && status !== 'blocked') throw Error('graph_scope_archive_ineligible');
+  if (caller) {
+    const identity = resolveAgentScope(caller, graph, id => store.isArchivedWorker(id));
+    if (identity.status !== 'verified' || identity.company !== scope.company ||
+        (status !== 'done' && (identity.role !== 'orchestrator' || identity.goal !== scope.goal))) throw Error('graph_scope_archive_forbidden');
+  }
+  const workers = new Set(Object.values(scope.data?.workers ?? {}).flatMap(worker => worker.sessionId ? [worker.sessionId] : []));
+  if (listAgentStates().some(state => state.sessionId && workers.has(state.sessionId) &&
+    (state.runtime?.active || state.currentProc && !state.cliDone || state.interaction || scheduledRetry(state) ||
+      state.pendingBgTasks.size))) throw Error('graph_scope_archive_worker_busy');
+  if ([...reservations.values()].some(r => r.company === scope.company && r.goal === scope.goal)) throw Error('graph_scope_archive_worker_busy');
+  if (hasQueuedAgentPush(workers)) throw Error('graph_scope_archive_push_pending');
+  return caller?.sessionId ?? null;
+}
+
+export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: Record<string, unknown>, store: AgentGraph, init: (state: SessionState) => void, strictTarget = false): Promise<boolean> {
   const type = String(msg.type);
   const freshLink = type === 'linkAgents' && msg.child === null;
-  if (!freshLink && !['getAgentScope', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn'].includes(type)) return false;
+  const lifecycle = ['archiveAgentScope', 'unarchiveAgentScope', 'listArchivedAgentScopes'].includes(type);
+  if (!freshLink && !lifecycle && !['getAgentScope', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn'].includes(type)) return false;
   const reply = (value: object) => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId: msg.requestId, ...value })); };
   try {
     if (typeof msg.requestId !== 'string' || !msg.requestId || msg.requestId.length > 128) throw Error('graph_invalid_request');
     if (type === 'releaseAgentTurn') { cancelAgentClaim(ws); reply({ ok: true }); return true; }
-    const company = name(msg.company), goal = name(msg.goal);
+    if (lifecycle) {
+      if (strictTarget) throw Error('graph_scope_archive_forbidden');
+      const caller = msg.agentToken === undefined ? undefined : agentCaller(msg.agentToken);
+      const company = type === 'listArchivedAgentScopes' && msg.company === undefined ? undefined : name(msg.company);
+      if (type === 'archiveAgentScope') {
+        if (msg.expectedStatus !== undefined && msg.expectedStatus !== 'done') throw Error('graph_invalid_request');
+        reply({ ok: true, archived: store.archiveScope(name(company), name(msg.goal), (scope, graph) => {
+          const actor = archiveAdmission(store, scope, graph, caller);
+          if (msg.expectedStatus === 'done' && scope.data?.goal.status !== 'done') throw Error('graph_scope_archive_status_changed');
+          return actor;
+        }) });
+      } else {
+        let selectedCompany = company;
+        if (caller) {
+          const identity = resolveAgentScope(caller, store.snapshot(), id => store.isArchivedWorker(id));
+          if (identity.status !== 'verified' || company !== undefined && identity.company !== company) throw Error('graph_scope_archive_forbidden');
+          selectedCompany = identity.company;
+        }
+        if (type === 'unarchiveAgentScope') reply({ ok: true, scope: store.unarchiveScope(name(selectedCompany), name(msg.goal)) });
+        else reply({ ok: true, archived: store.listArchivedScopes(selectedCompany) });
+      }
+      return true;
+    }
+    const company = name(msg.company);
+    const goal = name(msg.goal);
     if (type === 'getAgentScope') { reply({ ok: true, scope: store.readScope(company, goal) ?? null }); return true; }
     const caller = msg.agentToken === undefined ? undefined : agentCaller(msg.agentToken);
     if (type === 'updateAgentScope') {

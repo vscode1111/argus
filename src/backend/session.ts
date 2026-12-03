@@ -305,7 +305,7 @@ export function attachClientHandlers(
       return;
     }
     if (msg.type === 'watchSession') { await watchSession(ws, msg); return; }
-    if (await handleAgentCommand(ws, channel, msg as unknown as Record<string, unknown>, agentGraphService().store, st => { if (!st.sendLog) initChannelSession(st, model); })) return;
+    if (await handleAgentCommand(ws, channel, msg as unknown as Record<string, unknown>, agentGraphService().store, st => { if (!st.sendLog) initChannelSession(st, model); }, !!hooks.strictTarget)) return;
     const guarded = new Set(['send', 'steer', 'retry', 'stop', 'clear', 'forceError', 'toolAnswer', 'providerResponse', 'queueSessionConfiguration', 'configureSession', 'renameSession', 'deleteSession', 'switchModel', 'switchEffort', 'switchThinking', 'switchProvider']);
     let controlledState = s;
     const expectedTarget = channel.getViewingSessionId(ws) ?? s.sessionId;
