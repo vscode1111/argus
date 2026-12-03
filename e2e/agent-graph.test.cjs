@@ -28,12 +28,33 @@ test('archive migrates an existing store, moves just the scope, and restore adva
   assert.deepEqual(upgraded.snapshot(), { ...before, storeRevision: before.storeRevision + 1, scopes: [] });
   assert.deepEqual(upgraded.listArchivedScopes('inventory'), [receipt]);
   assert.throws(() => upgraded.updateScope('inventory', 'stock', document(), 0), /graph_scope_archived_use_unarchive/);
-  assert.throws(() => upgraded.importSnapshot({ company: 'inventory', goal: 'stock', data: document(), nodes: [], receipt: '1'.repeat(64) }, () => {}), /graph_scope_archived_use_unarchive/);
+  assert.throws(() => upgraded.importSnapshot({
+    company: 'inventory', goal: 'stock', data: document(),
+    nodes: [{ ...node('worker'), company: 'dispatch' }], receipt: '1'.repeat(64),
+  }, () => {}), /graph_scope_archived_use_unarchive/);
+  assert.equal(upgraded.snapshot().storeRevision, before.storeRevision + 1);
+  assert.deepEqual(upgraded.listArchivedScopes(), [receipt]);
   const restored = upgraded.unarchiveScope('inventory', 'stock');
   assert.deepEqual(restored, { ...before.scopes[0], revision: before.scopes[0].revision + 1 });
   assert.deepEqual(upgraded.listArchivedScopes(), []);
   assert.throws(() => upgraded.unarchiveScope('inventory', 'stock'), /graph_scope_live_conflict/);
   assert.throws(() => upgraded.unarchiveScope('inventory', 'missing'), /graph_scope_archive_missing/);
+});
+
+test('restore preserves both tables when an archived worker or coordinator node was removed', t => {
+  for (const missing of ['worker', 'supervisor']) {
+    const { graph } = fixture(t);
+    const data = document();
+    data.coordinatorConfiguration = { sessionId: 'supervisor' };
+    const scope = graph.updateScope('inventory', 'stock', data, 0);
+    graph.bindWorker('inventory', 'stock', 'work', node('supervisor', 'coordinator'), node('worker'), scope.revision);
+    graph.archiveScope('inventory', 'stock', () => null);
+    graph.removeNode(missing);
+    const before = graph.snapshot(), archive = graph.listArchivedScopes();
+    assert.throws(() => graph.unarchiveScope('inventory', 'stock'), /graph_scope_restore_missing_node/);
+    assert.deepEqual(graph.snapshot(), before);
+    assert.deepEqual(graph.listArchivedScopes(), archive);
+  }
 });
 
 test('archive frees a live slot and an over-capacity restore rolls back', t => {

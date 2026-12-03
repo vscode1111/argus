@@ -251,12 +251,12 @@ test('archive admission checks authority and worker activity before removing ide
   const getError = async (options, key) => (await archive(options, key)).error?.code;
   const headers = bearer(workState.agentScopeToken);
   assert.deepEqual((await request('', headers)).body, verified(work, 'inventory', 'work'));
-  assert.equal(await getError({ agentToken: foreign.agentToken }), 'graph_scope_archive_forbidden');
-  assert.equal(await getError({ agentToken: workState.agentToken }), 'graph_scope_archive_forbidden');
+  assert.equal(await getError({ agentToken: foreign.agentScopeToken }), 'graph_scope_archive_forbidden');
+  assert.equal(await getError({ agentToken: workState.agentScopeToken }), 'graph_scope_archive_forbidden');
   assert.equal(await getError({ agentToken: 'invalid' }), 'agent_forbidden');
   assert.equal(await getError({ expectedStatus: 'done' }), 'graph_scope_archive_status_changed');
   workState.runtime = { active: true };
-  assert.equal(await getError({ agentToken: parentState.agentToken }), 'graph_scope_archive_worker_busy');
+  assert.equal(await getError({ agentToken: parentState.agentScopeToken }), 'graph_scope_archive_worker_busy');
   workState.runtime = undefined;
   workState.interaction = { id: 'pending', kind: 'question', title: 'Inventory question' };
   assert.equal(await getError({}), 'graph_scope_archive_worker_busy');
@@ -266,22 +266,64 @@ test('archive admission checks authority and worker activity before removing ide
   assert.equal(await getError({}), 'graph_scope_archive_push_pending');
   graph.setUserStopped(coordinator, true);
   assert.equal(hasQueuedAgentPush(new Set([work])), false);
-  const retired = await archive({ agentToken: parentState.agentToken });
+  const retired = await archive({ agentToken: parentState.agentScopeToken });
   assert.equal(retired.ok, true);
   assert.equal(retired.archived.archivedBy, coordinator);
   assert.deepEqual((await request('?company=shipping&goal=elsewhere', headers)).body, { status: 'unknown' });
   assert.equal(graph.snapshot().nodes.some(node => node.id === work), true);
-  assert.equal((await cmd('unarchiveAgentScope', 'inventory', goal)).ok, true);
+  assert.equal((await cmd('unarchiveAgentScope', 'inventory', goal, { agentToken: foreign.agentScopeToken })).error.code, 'graph_scope_archive_forbidden');
+  assert.equal((await cmd('unarchiveAgentScope', 'inventory', goal, { agentToken: parentState.agentScopeToken })).ok, true);
   assert.deepEqual((await request('', headers)).body, verified(work, 'inventory', 'work'));
-  for (const status of ['done', 'blocked']) {
-    const data = scope('work');
-    data.goal.status = status;
-    graph.updateScope('inventory', 'other-' + status, data, 0);
-  }
-  assert.equal(await getError({ agentToken: foreign.agentToken }, 'other-done'), 'graph_scope_archive_forbidden');
-  assert.equal((await archive({ agentToken: parentState.agentToken }, 'other-done')).ok, true);
-  assert.equal(await getError({ agentToken: parentState.agentToken }, 'other-blocked'), 'graph_scope_archive_forbidden');
-  assert.equal((await archive({}, 'other-blocked')).ok, true);
+  const restored = graph.readScope('inventory', goal);
+  restored.data.goal.status = 'done';
+  graph.updateScope('inventory', goal, restored.data, restored.revision);
+  assert.equal(await getError({ agentToken: workState.agentScopeToken }), 'graph_scope_archive_forbidden');
+  assert.equal(await getError({ agentToken: parentState.agentScopeToken, expectedStatus: 'done' }), 'graph_scope_archive_operator_required');
+  assert.equal((await archive({ agentToken: parentState.agentScopeToken })).ok, true);
+  assert.equal((await cmd('unarchiveAgentScope', 'inventory', goal)).ok, true);
+  assert.equal((await archive({})).ok, true);
+  assert.equal((await cmd('unarchiveAgentScope', 'inventory', goal)).ok, true);
+  const active = graph.readScope('inventory', goal);
+  active.data.goal.status = 'active';
+  graph.updateScope('inventory', goal, active.data, active.revision);
+  assert.equal((await archive({})).ok, true);
+  assert.equal((await cmd('unarchiveAgentScope', 'inventory', goal)).ok, true);
+
+  const before = graph.snapshot(), retiredBefore = graph.listArchivedScopes();
+  const oldScopeCredential = parentState.agentScopeToken;
+  const controlCredential = parentState.agentToken;
+  const replacement = before.edges.find(edge => edge.to === review && edge.kind !== 'peer').from;
+  try {
+    parentState.sessionId = replacement;
+    assert.notEqual(parentState.agentScopeToken, oldScopeCredential);
+    assert.equal(parentState.agentToken, controlCredential);
+    assert.deepEqual((await request('', bearer(parentState.agentScopeToken))).body, verified(replacement, 'shipping', 'orchestrator'));
+    for (const credential of [oldScopeCredential, controlCredential]) {
+      const options = { agentToken: credential };
+      assert.equal((await cmd('archiveAgentScope', 'shipping', goal, options)).error.code, 'agent_forbidden');
+      assert.equal((await cmd('unarchiveAgentScope', 'shipping', goal, options)).error.code, 'agent_forbidden');
+      assert.equal((await cmd('listArchivedAgentScopes', 'shipping', goal, options)).error.code, 'graph_scope_archive_operator_required');
+    }
+  } finally { parentState.sessionId = coordinator; }
+  assert.deepEqual(graph.snapshot(), before);
+  assert.deepEqual(graph.listArchivedScopes(), retiredBefore);
+
+  const parent = `claude:${randomUUID()}`, first = `claude:${randomUUID()}`, second = `claude:${randomUUID()}`;
+  const retry = 'stock-retry';
+  graph.putNodes([node(parent, 'coordinator', 'inventory'), ...[[first, 'work'], [second, 'review']]
+    .map(([id, role]) => ({ ...node(id, role, 'inventory'), goal: retry }))]);
+  const data = scope('work');
+  data.workers.work.sessionId = first;
+  data.workers.review = { ...scope('review').workers.review, sessionId: second };
+  data.coordinatorConfiguration = { sessionId: parent };
+  data.goal.status = 'done';
+  graph.updateScope('inventory', retry, data, 0);
+  graph.link(parent, first, 'delegates');
+  const parentCredential = token(parent);
+  assert.equal(await getError({ agentToken: parentCredential }, retry), 'graph_scope_archive_forbidden');
+  graph.link(parent, second, 'reviews');
+  assert.equal((await archive({ agentToken: parentCredential }, retry)).ok, true);
+  assert.equal((await cmd('unarchiveAgentScope', 'inventory', retry, { agentToken: parentCredential })).ok, true);
 });
 
 test('the pinned caller-scope client does not fall through to another live goal after archive', async t => {
@@ -305,4 +347,35 @@ test('the pinned caller-scope client does not fall through to another live goal 
   assert.deepEqual(await getCallerScope(endpoint, headers), { status: 'unknown' });
   assert.ok(graph.readScope('shipping', goal));
   assert.equal(graph.snapshot().nodes.some(node => node.id === review), true);
+
+  const current = graph.readScope('inventory', goal);
+  const secondWorker = `claude:${randomUUID()}`;
+  graph.putNodes([node(secondWorker, 'review', 'inventory')]);
+  const secondBinding = scope('review').workers.review;
+  current.data.workers.review = { ...secondBinding, sessionId: secondWorker };
+  graph.updateScope('inventory', goal, current.data, current.revision);
+  graph.link(coordinator, secondWorker, 'reviews');
+  const historical = scope('work');
+  historical.workers.work.sessionId = coordinator;
+  graph.updateScope('inventory', 'historical-binding', historical, 0);
+
+  const coordinatorToken = token(coordinator);
+  assert.deepEqual((await request('', bearer(coordinatorToken))).body, { status: 'unknown' });
+  const { DatabaseSync } = require('node:sqlite');
+  const prepare = DatabaseSync.prototype.prepare;
+  let archiveReads = 0;
+  t.mock.method(DatabaseSync.prototype, 'prepare', function(sql) {
+    if (sql.includes('json_each(payload')) archiveReads++;
+    return prepare.call(this, sql);
+  });
+  graph.archiveScope('inventory', 'historical-binding', () => null);
+  assert.deepEqual((await request('', bearer(coordinatorToken))).body, { status: 'unknown' });
+  assert.deepEqual(await getCallerScope(endpoint, coordinatorToken), { status: 'unknown' });
+  assert.equal(archiveReads, 2, 'one archived-membership query per request');
+  graph.unarchiveScope('inventory', 'historical-binding');
+  const stale = graph.readScope('inventory', 'historical-binding');
+  graph.updateScope('inventory', 'historical-binding', null, stale.revision);
+  archiveReads = 0;
+  assert.deepEqual(await getCallerScope(endpoint, coordinatorToken), verified(coordinator, 'inventory', 'orchestrator'));
+  assert.equal(archiveReads, 1, 'a coordinator with two eligible children still reads the archive once');
 });

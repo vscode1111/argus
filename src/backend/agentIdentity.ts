@@ -31,9 +31,9 @@ type AgentScope =
   | { status: 'verified'; sessionId: string; company: string; role: 'work' | 'review' | 'orchestrator'; goal: string };
 const unknownScope: AgentScope = { status: 'unknown' };
 
-export function resolveAgentScope(state: SessionState, graph: StoredGraph, isArchivedWorker: (id: string) => boolean): AgentScope {
+function resolveAgentScope(state: SessionState, graph: StoredGraph, archived: ReadonlySet<string>): AgentScope {
   const id = canonicalSessionId(state.sessionId);
-  if (!id) return unknownScope;
+  if (!id || archived.has(id)) return unknownScope;
   const nodes = new Map(graph.nodes.map(node => [node.id, node]));
   const node = nodes.get(id);
   if (!node || node.providerId !== state.selection.providerId ||
@@ -55,7 +55,7 @@ export function resolveAgentScope(state: SessionState, graph: StoredGraph, isArc
     if ((role === 'work' || role === 'review') && workerNode.role === role &&
       workerNode.company === scope.company && workerNode.goal === scope.goal &&
       workerNode.providerId === worker.providerId && workspaceIdentity(workerNode.workspace) === workspaceIdentity(worker.workspace) &&
-      !isArchivedWorker(workerNode.id)) {
+      !archived.has(workerNode.id)) {
       return { scope, role };
     }
   }
@@ -79,6 +79,11 @@ export function resolveAgentScope(state: SessionState, graph: StoredGraph, isArc
   return match;
 }
 
+export function findScopeCaller(token: unknown): SessionState | undefined {
+  if (typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token)) return;
+  return listAgentStates().find(item => item.agentScopeToken === token);
+}
+
 export function serveAgentScope(req: IncomingMessage, res: ServerResponse): void {
   const reply = (status: number, value: AgentScope | { error: string }) => {
     res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -94,14 +99,14 @@ export function serveAgentScope(req: IncomingMessage, res: ServerResponse): void
     return reply(405, { error: 'Use GET for agent scope' });
   }
   const token = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
-  const state = token && listAgentStates().find(item => item.agentScopeToken === token);
+  const state = findScopeCaller(token);
   if (!state) return reply(401, { error: 'Agent scope authentication required' });
   if (new URL(req.url ?? '/', 'http://localhost').searchParams.has('sessionId')) {
     return reply(400, { error: 'Omit sessionId when using an agent token' });
   }
   try {
     const store = agentGraphService().store;
-    reply(200, resolveAgentScope(state, store.snapshot({ readOnly: true }), id => store.isArchivedWorker(id)));
+    reply(200, store.identitySnapshot((graph, archived) => resolveAgentScope(state, graph, archived)));
   }
   catch { reply(503, { error: 'Agent scope unavailable' }); }
 }

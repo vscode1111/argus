@@ -164,11 +164,20 @@ export class AgentGraph {
       : db.prepare('SELECT company, goal, archivedAt, archivedBy FROM graph_scope_archive WHERE company = ? ORDER BY goal').all(name(company)))
       .map(row => ({ ...row as ArchivedScopeKey })), true);
   }
-  isArchivedWorker(id: string): boolean {
-    return this.database(db => !!db.prepare(`
-      SELECT 1 FROM graph_scope_archive, json_each(payload, '$.data.workers')
-      WHERE json_extract(value, '$.sessionId') = ? LIMIT 1
-    `).get(id), true);
+  private archivedWorkerIds(db: Database): ReadonlySet<string> {
+    const rows = db.prepare(`
+      SELECT DISTINCT json_extract(value, '$.sessionId') AS id
+      FROM graph_scope_archive, json_each(payload, '$.data.workers')
+      WHERE json_type(value, '$.sessionId') = 'text'
+    `).all() as { id: string }[];
+    return new Set(rows.map(row => canonicalSessionId(row.id)));
+  }
+  identitySnapshot<T>(resolve: (graph: StoredGraph, archived: ReadonlySet<string>) => T): T {
+    return this.database(db => {
+      db.exec('BEGIN');
+      try { return resolve(this.read(db), this.archivedWorkerIds(db)); }
+      finally { db.exec('ROLLBACK'); }
+    }, true);
   }
   private moveScope<T>(move: (db: Database, graph: StoredGraph) => T): T {
     const result = this.database(db => {
@@ -182,12 +191,12 @@ export class AgentGraph {
     for (const listener of this.listeners) listener();
     return result;
   }
-  archiveScope(company: string, goal: string, admitted: (scope: GraphScope, graph: StoredGraph) => string | null): ArchivedScopeKey {
+  archiveScope(company: string, goal: string, admitted: (scope: GraphScope, graph: StoredGraph, archived: () => ReadonlySet<string>) => string | null): ArchivedScopeKey {
     name(company); name(goal);
     return this.moveScope((db, graph) => {
       const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
       if (!scope) throw Error('graph_scope_missing');
-      const archivedBy = admitted(scope, graph);
+      const archivedBy = admitted(scope, graph, () => this.archivedWorkerIds(db));
       const archivedAt = Date.now(), payload = JSON.stringify(scope);
       const usage = db.prepare('SELECT count(*) AS rows, coalesce(sum(length(CAST(payload AS BLOB))), 0) AS bytes FROM graph_scope_archive').get() as { rows: number; bytes: number };
       if (usage.rows >= ARCHIVE_ROW_LIMIT || usage.bytes + Buffer.byteLength(payload) > ARCHIVE_BYTE_LIMIT) throw Error('graph_scope_archive_limit');
@@ -196,13 +205,20 @@ export class AgentGraph {
       return { company, goal, archivedAt, archivedBy };
     });
   }
-  unarchiveScope(company: string, goal: string): GraphScope {
+  unarchiveScope(company: string, goal: string, admit?: (scope: GraphScope, graph: StoredGraph, archived: ReadonlySet<string>) => void): GraphScope {
     name(company); name(goal);
     return this.moveScope((db, graph) => {
       if (graph.scopes.some(s => s.company === company && s.goal === goal)) throw Error('graph_scope_live_conflict');
       const row = this.archivedRow(db, company, goal);
       if (!row) throw Error('graph_scope_archive_missing');
       const scope = JSON.parse(row.payload) as GraphScope;
+      admit?.(scope, graph, this.archivedWorkerIds(db));
+      const coordinator = scope.data?.coordinatorConfiguration?.sessionId;
+      const nodes = new Set(graph.nodes.map(node => node.id));
+      if ((typeof coordinator === 'string' && !nodes.has(canonicalSessionId(coordinator))) ||
+        Object.values(scope.data?.workers ?? {}).some(worker => worker.sessionId && !nodes.has(canonicalSessionId(worker.sessionId)))) {
+        throw Error('graph_scope_restore_missing_node');
+      }
       scope.revision++;
       graph.scopes.push(scope);
       checkGraphLimits(graph);
@@ -256,9 +272,12 @@ export class AgentGraph {
   importSnapshot(input: { company: string; goal: string; data: ScopeDocument; nodes: GraphNode[]; receipt: string }, check: () => void) {
     if (!/^[a-f0-9]{64}$/.test(input.receipt)) throw Error('invalid_graph_receipt');
     return this.write((graph, db) => {
+      if (this.archivedRow(db, input.company, input.goal)) throw Error('graph_scope_archived_use_unarchive');
       const existing = graph.scopes.find(s => s.company === input.company && s.goal === input.goal);
       if (existing) { if (existing.receipt === input.receipt) return { alreadyImported: true }; throw Error('graph_scope_owned'); }
-      this.nodes(graph, input.nodes); this.scope(graph, db, input.company, input.goal, input.data, 0, input.receipt); check(); return { alreadyImported: false };
+      this.nodes(graph, input.nodes);
+      this.scope(graph, db, input.company, input.goal, input.data, 0, input.receipt);
+      check(); return { alreadyImported: false };
     });
   }
 }
