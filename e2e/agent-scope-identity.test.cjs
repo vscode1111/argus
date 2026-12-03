@@ -324,6 +324,46 @@ test('archive admission checks authority and worker activity before removing ide
   graph.link(parent, second, 'reviews');
   assert.equal((await archive({ agentToken: parentCredential }, retry)).ok, true);
   assert.equal((await cmd('unarchiveAgentScope', 'inventory', retry, { agentToken: parentCredential })).ok, true);
+
+  const { DatabaseSync } = require('node:sqlite');
+  const archiveRows = () => {
+    const db = new DatabaseSync(graph.file, { readOnly: true });
+    try { return db.prepare('SELECT * FROM graph_scope_archive ORDER BY company, goal').all(); }
+    finally { db.close(); }
+  };
+  for (const [target, actor, child] of [[goal, parentState.agentScopeToken, work], [retry, parentCredential, first]]) {
+    const duplicate = scope('work');
+    duplicate.workers.work.sessionId = child;
+    const alias = `${target}-duplicate`;
+    graph.updateScope('inventory', alias, duplicate, 0);
+    const rejectWithoutMove = async type => {
+      const before = graph.snapshot(), archived = archiveRows();
+      const response = await cmd(type, 'inventory', target, { agentToken: actor });
+      assert.equal(response.error?.code, 'graph_scope_archive_forbidden');
+      assert.deepEqual(graph.snapshot(), before);
+      assert.deepEqual(archiveRows(), archived);
+    };
+    await rejectWithoutMove('archiveAgentScope');
+    assert.equal((await archive({}, alias)).ok, true);
+    await rejectWithoutMove('archiveAgentScope');
+    assert.equal((await archive({}, target)).ok, true);
+    await rejectWithoutMove('unarchiveAgentScope');
+    assert.equal((await cmd('unarchiveAgentScope', 'inventory', alias)).ok, true);
+    await rejectWithoutMove('unarchiveAgentScope');
+    const liveAlias = graph.readScope('inventory', alias);
+    graph.updateScope('inventory', alias, null, liveAlias.revision);
+    assert.equal((await cmd('unarchiveAgentScope', 'inventory', target, { agentToken: actor })).ok, true);
+    assert.equal((await archive({ agentToken: actor }, target)).ok, true);
+    assert.equal((await cmd('unarchiveAgentScope', 'inventory', target, { agentToken: actor })).ok, true);
+  }
+
+  const configured = scope('work');
+  configured.coordinatorConfiguration = { sessionId: `claude:${randomUUID()}` };
+  graph.updateScope('inventory', 'before-workers', configured, 0);
+  assert.equal((await archive({}, 'before-workers')).ok, true);
+  const preWorker = await cmd('unarchiveAgentScope', 'inventory', 'before-workers');
+  assert.equal(preWorker.ok, true);
+  assert.deepEqual(preWorker.scope.data, configured);
 });
 
 test('the pinned caller-scope client does not fall through to another live goal after archive', async t => {

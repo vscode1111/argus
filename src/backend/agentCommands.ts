@@ -6,7 +6,7 @@ import type { SessionState } from './sessionState';
 import type { AgentGraph, GraphNode, GraphScope, StoredGraph } from './agentGraph';
 import { findScopeCaller } from './agentIdentity';
 import { hasQueuedAgentPush, scheduledRetry } from './agentDelivery';
-import { name, scopeDocument, worker, integer, type WorkerBinding } from './agentGraphValidation';
+import { name, bounded, scopeDocument, worker, integer, type WorkerBinding } from './agentGraphValidation';
 import { onAgentGraphChange } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
 
@@ -74,13 +74,17 @@ function requireScopeCoordinator(scope: GraphScope, graph: StoredGraph, archived
   }
   const children = new Set(graph.edges.filter(edge => edge.from === id && edge.kind !== 'peer').map(edge => edge.to));
   const bound = Object.values(scope.data?.workers ?? {}).filter(worker => worker.sessionId);
+  const otherClaims = new Set(graph.scopes.filter(other => other.company !== scope.company || other.goal !== scope.goal)
+    .flatMap(other => Object.values(other.data?.workers ?? {}).map(worker => worker.sessionId)));
+  if (bound.some(worker => worker.sessionId === parent.id)) throw Error('graph_scope_archive_forbidden');
+  const provenChild = (worker: WorkerBinding) => worker.sessionId !== null && !archived.has(worker.sessionId) &&
+    !otherClaims.has(worker.sessionId) && children.has(worker.sessionId) &&
+    graph.nodes.some(node => node.id === worker.sessionId && node.role === worker.role && node.company === scope.company &&
+      node.goal === scope.goal && node.providerId === worker.providerId && sameWorkspace(node.workspace, worker.workspace));
   // Coordinator configuration is editable metadata. Require graph provenance:
   // the goal's coordinator node with a matching child, or a parent of all bindings.
-  const coordinator = parent.role === 'coordinator' && parent.goal === scope.goal && bound.some(worker =>
-    graph.nodes.some(node => node.id === worker.sessionId && children.has(node.id) && node.role === worker.role &&
-      node.company === scope.company && node.goal === scope.goal && node.providerId === worker.providerId &&
-      sameWorkspace(node.workspace, worker.workspace)));
-  const allWorkers = bound.length > 0 && bound.every(worker => worker.sessionId !== id && children.has(worker.sessionId!));
+  const coordinator = parent.role === 'coordinator' && parent.goal === scope.goal && bound.some(provenChild);
+  const allWorkers = bound.length > 0 && bound.every(provenChild);
   if (!coordinator && !allWorkers) throw Error('graph_scope_archive_forbidden');
 }
 
@@ -99,7 +103,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
   const type = String(msg.type);
   const freshLink = type === 'linkAgents' && msg.child === null;
   const lifecycle = ['archiveAgentScope', 'unarchiveAgentScope', 'listArchivedAgentScopes'].includes(type);
-  if (!freshLink && !lifecycle && !['getAgentScope', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn'].includes(type)) return false;
+  if (!freshLink && !lifecycle && !['getAgentScope', 'filterLegacyAgentGoals', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn'].includes(type)) return false;
   const reply = (value: object) => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId: msg.requestId, ...value })); };
   try {
     if (typeof msg.requestId !== 'string' || !msg.requestId || msg.requestId.length > 128) throw Error('graph_invalid_request');
@@ -129,6 +133,11 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
       return true;
     }
     const company = name(msg.company);
+    if (type === 'filterLegacyAgentGoals') {
+      if (!Array.isArray(msg.goals) || msg.goals.length > 1000) throw Error('graph_invalid_request');
+      reply({ ok: true, goals: store.filterLegacyGoals(company, [...new Set(msg.goals.map(goal => bounded(goal, 80)))]) });
+      return true;
+    }
     const goal = name(msg.goal);
     if (type === 'getAgentScope') { reply({ ok: true, scope: store.readScope(company, goal) ?? null }); return true; }
     const caller = msg.agentToken === undefined ? undefined : agentCaller(msg.agentToken);

@@ -1,7 +1,13 @@
 const { randomUUID } = require('node:crypto');
+const { homedir } = require('node:os');
+const { join } = require('node:path');
 const readline = require('node:readline');
 const { WebSocket } = require('ws');
 const rpc = process.argv[2] === 'rpc';
+const fixtureHome = process.env.IDENTITY_HISTORY_HOME;
+if (!fixtureHome || homedir() !== fixtureHome || process.env.CODEX_HOME !== join(fixtureHome, '.codex')) {
+  throw Error('Fake identity provider requires isolated history homes');
+}
 const id = randomUUID();
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
 let pending;

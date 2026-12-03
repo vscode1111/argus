@@ -20,6 +20,7 @@ export interface GraphEdge { id: string; from: string; to: string; kind: EdgeKin
 export interface GraphScope { company: string; goal: string; owned: true; revision: number; receipt: string | null; data: ScopeDocument | null }
 export interface StoredGraph { storeId: string; storeRevision: number; nodes: GraphNode[]; edges: GraphEdge[]; scopes: GraphScope[] }
 export interface ArchivedScopeKey { company: string; goal: string; archivedAt: number; archivedBy: string | null }
+type ArchivedScopePayload = GraphScope & { coordinatorUnbound?: true };
 const SCOPE_LIMIT = 128;
 const ARCHIVE_ROW_LIMIT = 1024;
 const ARCHIVE_BYTE_LIMIT = 8 * 1024 * 1024;
@@ -164,12 +165,21 @@ export class AgentGraph {
       : db.prepare('SELECT company, goal, archivedAt, archivedBy FROM graph_scope_archive WHERE company = ? ORDER BY goal').all(name(company)))
       .map(row => ({ ...row as ArchivedScopeKey })), true);
   }
-  private archivedWorkerIds(db: Database): ReadonlySet<string> {
+  filterLegacyGoals(company: string, goals: string[]): string[] {
+    return this.database(db => (db.prepare(`
+      SELECT candidate.value AS goal FROM json_each(?) AS candidate
+      WHERE NOT EXISTS (
+        SELECT 1 FROM graph_scope_archive WHERE company = ? AND goal = candidate.value
+      )
+    `).all(JSON.stringify(goals), company) as { goal: string }[]).map(row => row.goal), true);
+  }
+  private archivedWorkerIds(db: Database, target?: GraphScope): ReadonlySet<string> {
     const rows = db.prepare(`
       SELECT DISTINCT json_extract(value, '$.sessionId') AS id
       FROM graph_scope_archive, json_each(payload, '$.data.workers')
       WHERE json_type(value, '$.sessionId') = 'text'
-    `).all() as { id: string }[];
+        AND (? IS NULL OR company <> ? OR goal <> ?)
+    `).all(target?.company ?? null, target?.company ?? null, target?.goal ?? null) as { id: string }[];
     return new Set(rows.map(row => canonicalSessionId(row.id)));
   }
   identitySnapshot<T>(resolve: (graph: StoredGraph, archived: ReadonlySet<string>) => T): T {
@@ -197,7 +207,12 @@ export class AgentGraph {
       const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
       if (!scope) throw Error('graph_scope_missing');
       const archivedBy = admitted(scope, graph, () => this.archivedWorkerIds(db));
-      const archivedAt = Date.now(), payload = JSON.stringify(scope);
+      const coordinator = scope.data?.coordinatorConfiguration?.sessionId;
+      const beforeFirstWorker = Object.values(scope.data?.workers ?? {}).every(worker => worker.sessionId === null);
+      const coordinatorUnbound = typeof coordinator === 'string' && beforeFirstWorker &&
+        !graph.nodes.some(node => node.id === canonicalSessionId(coordinator));
+      const saved: ArchivedScopePayload = { ...scope, ...(coordinatorUnbound && { coordinatorUnbound: true }) };
+      const archivedAt = Date.now(), payload = JSON.stringify(saved);
       const usage = db.prepare('SELECT count(*) AS rows, coalesce(sum(length(CAST(payload AS BLOB))), 0) AS bytes FROM graph_scope_archive').get() as { rows: number; bytes: number };
       if (usage.rows >= ARCHIVE_ROW_LIMIT || usage.bytes + Buffer.byteLength(payload) > ARCHIVE_BYTE_LIMIT) throw Error('graph_scope_archive_limit');
       db.prepare('INSERT INTO graph_scope_archive VALUES (?, ?, ?, ?, ?)').run(company, goal, payload, archivedAt, archivedBy);
@@ -211,11 +226,11 @@ export class AgentGraph {
       if (graph.scopes.some(s => s.company === company && s.goal === goal)) throw Error('graph_scope_live_conflict');
       const row = this.archivedRow(db, company, goal);
       if (!row) throw Error('graph_scope_archive_missing');
-      const scope = JSON.parse(row.payload) as GraphScope;
-      admit?.(scope, graph, this.archivedWorkerIds(db));
+      const { coordinatorUnbound, ...scope } = JSON.parse(row.payload) as ArchivedScopePayload;
+      admit?.(scope, graph, this.archivedWorkerIds(db, scope));
       const coordinator = scope.data?.coordinatorConfiguration?.sessionId;
       const nodes = new Set(graph.nodes.map(node => node.id));
-      if ((typeof coordinator === 'string' && !nodes.has(canonicalSessionId(coordinator))) ||
+      if ((coordinatorUnbound !== true && typeof coordinator === 'string' && !nodes.has(canonicalSessionId(coordinator))) ||
         Object.values(scope.data?.workers ?? {}).some(worker => worker.sessionId && !nodes.has(canonicalSessionId(worker.sessionId)))) {
         throw Error('graph_scope_restore_missing_node');
       }

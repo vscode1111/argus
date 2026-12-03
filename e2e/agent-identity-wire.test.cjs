@@ -18,6 +18,12 @@ test('private checkout wire and real fake-provider children resolve pending and 
     ARGUS_DAEMON_FILE: discovery, ARGUS_AGENT_TOKEN: randomBytes(32).toString('hex'), ARGUS_DAEMON_PORT: '1',
     IDENTITY_WORKSPACE: root, ARGUS_ENTRY_GRACE_MS: '100' };
   for (const key of Object.keys(env)) if (/^(CODEX_|CLAUDE|ANTHROPIC_|VSCODE_)/.test(key)) delete env[key];
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(home);
+  Object.assign(env, {
+    HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'), IDENTITY_HISTORY_HOME: home,
+    ARGUS_GRAPH_DB: path.join(dir, 'graph.sqlite'), ARGUS_AUTH_FILE: path.join(dir, 'auth.json'),
+  });
   const preload = process.env.ARGUS_TEST_SERVER_PRELOAD;
   const server = spawn(process.execPath, [...(preload ? ['--require', preload] : []), '--require', path.join(__dirname, 'fixtures/identity-spawn.cjs'), harness, discovery],
     { env, cwd: root, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
@@ -59,6 +65,7 @@ test('private checkout wire and real fake-provider children resolve pending and 
     ws.send(JSON.stringify({ type: 'send', text: 'Check inventory totals.' }));
     await wait(f => f.type === 'done');
     const text = frames.filter(f => f.type === 'text_chunk').map(f => f.text).join('');
+    assert.ok(text, `Fake ${providerId} provider did not return its identity checks`);
     const checks = JSON.parse(text);
     assert.deepEqual(checks, { pending: true, assigned: true, workspace: true, provider: true, port: true });
     assert.equal(text.includes(env.ARGUS_AGENT_TOKEN), false);
