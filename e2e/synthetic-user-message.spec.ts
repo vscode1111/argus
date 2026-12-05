@@ -80,6 +80,11 @@ function makeState(over: Partial<Record<string, unknown>> = {}) {
 const injects = (s: { sent: Ev[] }) => s.sent.filter(m => m.type === 'user_inject').map(m => m.text);
 
 test.describe('CLI-authored user messages are not shown as things the user said', () => {
+  const tempDirs: string[] = [];
+  test.afterAll(() => {
+    for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   test('live: the image note produces no bubble, a real inject still does', () => {
     const s = makeState();
 
@@ -109,6 +114,7 @@ test.describe('CLI-authored user messages are not shown as things the user said'
 
   test('replay: the note is gone, real turns and a pasted image survive', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scub-replay-'));
+    tempDirs.push(dir);
     const id = '11111111-2222-4333-8444-555555555555';
     const workspace = path.join(dir, 'workspace');
     fs.mkdirSync(workspace, { recursive: true });
@@ -234,6 +240,7 @@ test.describe('CLI-authored user messages are not shown as things the user said'
 
   test('replay: notification prompts are not user bubbles', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scub-notif-'));
+    tempDirs.push(dir);
     const id = '99999999-8888-4777-8666-555555555555';
     const workspace = path.join(dir, 'workspace');
     fs.mkdirSync(workspace, { recursive: true });

@@ -9,8 +9,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { decideUpdateRestart, compareVersions } = require('../out/frontend/updateRestart.js');
 
+const createdDirs = [];
+test.after(() => {
+  for (const dir of createdDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
 function extensionsDir(versions) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-ext-'));
+  createdDirs.push(dir);
   for (const [folder, version] of Object.entries(versions)) {
     fs.mkdirSync(path.join(dir, folder));
     if (version) fs.writeFileSync(path.join(dir, folder, 'package.json'), JSON.stringify({ version }));
