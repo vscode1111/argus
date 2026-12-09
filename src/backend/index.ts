@@ -21,6 +21,9 @@ import { serveAgentScope } from './agentIdentity';
 import { createSuperNotify } from './superNotify';
 import { HOST_WORKER_AUTHORITY_PATH, HOST_WORKER_AUTHORITY_HEADER, loadHostWorkerAuthority } from './hostWorkerAuthority';
 import { TLSSocket } from 'node:tls';
+import { acquireGraphRuntimeLease } from './graphRuntimeLease';
+import { agentGraphPath, bindAgentGraphPath, agentGraphService } from './agentGraphRequests';
+import { createTransferHttp, validateTransferOperator, type TransferOperatorOptions } from './agentTransferHttp';
 
 export type { ArgusConfig } from './config';
 
@@ -43,6 +46,8 @@ function reapSweepMs(): number {
 }
 
 export interface StartServerOptions {
+  exclusiveGraphLease?: boolean;
+  transferOperator?: TransferOperatorOptions;
   // Programmatic authority only; no configuration enables legacy exclusion.
   superRuntimeOwnership?: import('./superRuntimeOwnership').SuperRuntimeOwnership;
   // Hub delivery is owned by the daemon entry point alone.
@@ -105,14 +110,31 @@ export interface ArgusServer {
 const TLS_RETRY_FAST_MS = 200;
 const TLS_RETRY_FAST_COUNT = 25;
 const TLS_RETRY_SLOW_MS = 2000;
+// Protected ownership outlives listener shutdown until the process exits. Native
+// children and in-flight delivery are not proven drained by socket closure.
+const protectedGraphLeases = new Set<{ close(): void }>();
 
 export function startServer(options: StartServerOptions = {}): Promise<ArgusServer> {
   const workerAuthority = loadHostWorkerAuthority();
+  const protectedMode = options.exclusiveGraphLease === true;
+  const transferOptions = options.transferOperator && Object.freeze({ ...options.transferOperator,
+    credential: Object.freeze({ ...options.transferOperator.credential }), roots: Object.freeze({ ...options.transferOperator.roots }) });
+  const requiredTls = transferOptions && options.tls ? { ...options.tls } : undefined;
   if (workerAuthority && !options.tls) throw new Error('Host worker control requires Argus HTTPS');
+  if (transferOptions && (!workerAuthority || !requiredTls || !protectedMode)) throw new Error('Transfer operator requires HTTPS, host authority and protected graph lease');
+  if (transferOptions && workerAuthority) validateTransferOperator(transferOptions, workerAuthority);
+  const graphLease = acquireGraphRuntimeLease(agentGraphPath(), protectedMode, true);
+  if (protectedMode) protectedGraphLeases.add(graphLease);
+  const releaseBeforeRuntime = () => { protectedGraphLeases.delete(graphLease); graphLease.close(); };
+  try {
+  bindAgentGraphPath(graphLease.canonical);
+  bindAgentGraphPath(agentGraphPath());
   const PORT = options.port ?? 3001;
   const MODEL = options.model ?? DEFAULT_MODEL;
   const nonce = randomBytes(16).toString('hex');
   let graphDelivery: ReturnType<typeof startGraphDelivery> | undefined;
+  let transferHttp: ReturnType<typeof createTransferHttp> | undefined;
+  let runtimeReady = !transferOptions;
   const superNotify = createSuperNotify(nonce, () => graphDelivery?.delivery);
 
   // Serve the built webview directly over HTTP so a plain browser can use Argus at
@@ -132,7 +154,13 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   };
 
   const httpServer = createServer((req, res) => {
+    if (!runtimeReady) { res.writeHead(503, { 'Cache-Control': 'no-store' }); res.end(); return; }
     const urlPath = (req.url ?? '').split('?')[0];
+    if (urlPath.startsWith('/operator/transfer/')) {
+      if (transferHttp) void transferHttp.handle(req, res);
+      else { res.writeHead(404, { 'Cache-Control': 'no-store' }); res.end(); }
+      return;
+    }
     if (urlPath === HOST_WORKER_AUTHORITY_PATH) {
       if (req.method === 'GET' && workerAuthority && req.socket instanceof TLSSocket) {
         res.writeHead(204, { 'Cache-Control': 'no-store', [HOST_WORKER_AUTHORITY_HEADER]: workerAuthority.fingerprint });
@@ -431,6 +459,8 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   // itself exits (the daemon passes onIdleShutdown = process.exit; the dev server
   // and the extension pass nothing and stay alive).
   function shutdown(): void {
+    runtimeReady = false;
+    transferHttp?.close(); transferHttp = undefined;
     graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener();
     clearIdleTimer();
     clearInterval(pingTimer);
@@ -544,12 +574,14 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
     // returns, so what the connection list shows about a client is captured here.
     noteClientConnect(ws, req, { browser: isBrowserClient });
     attachClientHandlers(ws, channel, MODEL, { onSettingsChange: enforceOrigins, getClientCount: clientCount, getClients: () => listClients(wss.clients, ws), closeClient: (id) => closeClient(wss.clients, id, ws), onAuthChange: enforceAuth, getServerPort: () => serverPort, onRestartRequest: options.onRespawn ? doRestart : undefined, onStopRequest: options.onIdleShutdown ? doStop : undefined, fresh: isBrowserClient, sessionId, panelId, strictTarget: strict ? { sessionId: sessionId!, workspace: workspaceDir, providerId: providerId! } : undefined,
-      hostWorkerControl: workerAuthority && (() => workerAuthority.admits(req.socket)) });
+      hostWorkerControl: workerAuthority && (() => workerAuthority.admits(req.socket)),
+      transferOperatorOrigin: () => transferHttp && httpsStatus.state === 'ready' ? transferOptions?.origin : undefined });
     if (strict && ws.readyState === 1) ws.send(JSON.stringify({ type: 'targetReady', sessionId, workspace: channel.getClientState(ws).workspaceDir, providerId }));
     broadcastClientCount();
   });
 
   httpServer.on('upgrade', (req: IncomingMessage, socket, head) => {
+    if (!runtimeReady) { socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
     if (!req.url?.startsWith('/agent')) return;
     if (!originAllowed(req.headers.origin ?? '')) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -624,16 +656,54 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       console.log(`[argus-server] HTTPS ready at https://localhost:${tls.port}/`);
     });
   }
+  function bindRequiredHttps(tls: NonNullable<StartServerOptions['tls']>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let server: ReturnType<typeof createHttpsServer>;
+      try {
+        server = createHttpsServer({ cert: tls.cert, key: tls.key, minVersion: 'TLSv1.2', requestCert: true, rejectUnauthorized: false },
+          (req, res) => httpServer.emit('request', req, res));
+        server.on('upgrade', (req, socket, head) => httpServer.emit('upgrade', req, socket, head));
+        server.on('tlsClientError', () => {});
+        server.once('error', reject);
+        server.listen(tls.port, () => {
+          server.removeListener('error', reject);
+          httpsServer = server; httpsStatus = { state: 'ready', port: tls.port }; resolve();
+        });
+      } catch (error) { reject(error); }
+    });
+  }
 
   return new Promise<ArgusServer>((resolve, reject) => {
-    httpServer.once('error', reject); // e.g. EADDRINUSE - let the caller retry/handle
-    httpServer.listen(PORT, () => {
-      httpServer.removeListener('error', reject);
+    const fail = (error: Error) => {
+      clearIdleTimer(); clearInterval(pingTimer); removeDispatchListener(); wss.close(); stopHttps();
+      releaseBeforeRuntime(); reject(error);
+    };
+    httpServer.once('error', fail); // e.g. EADDRINUSE - let the caller retry/handle
+    try { httpServer.listen(PORT, async () => {
+      httpServer.removeListener('error', fail);
       const addr = httpServer.address() as { port: number };
       const actualPort = addr.port;
-      graphDelivery = startGraphDelivery(MODEL, actualPort, options.dispatchSuper, options.superRuntimeOwnership, options.intakeSuper);
+      try { if (transferOptions && requiredTls) await bindRequiredHttps(requiredTls); }
+      catch (error) { httpServer.close(); fail(error as Error); return; }
+      try { if (transferOptions && workerAuthority) transferHttp = createTransferHttp(transferOptions, workerAuthority, agentGraphService().store, graphLease); }
+      catch (error) { httpServer.close(); fail(error as Error); return; }
+      try { if (protectedMode) graphLease.protect(); }
+      catch (error) { httpServer.close(); fail(error as Error); return; }
+      try {
+        graphDelivery = startGraphDelivery(MODEL, actualPort, options.dispatchSuper, options.superRuntimeOwnership, options.intakeSuper);
+        runtimeReady = true;
+      }
+      catch (error) {
+        clearIdleTimer(); clearInterval(pingTimer); removeDispatchListener();
+        graphDelivery?.stop();
+        httpServer.close(); wss.close(); stopHttps(); if (!protectedMode) graphLease.close(); reject(error); return;
+      }
+      let httpClosed = false, socketsClosed = false;
+      const release = () => { if (httpClosed && socketsClosed && !protectedMode) graphLease.close(); };
+      httpServer.once('close', () => { httpClosed = true; release(); });
+      wss.once('close', () => { socketsClosed = true; release(); });
       console.log(`[argus-server] WebSocket agent ready at ws://localhost:${actualPort}/agent`);
-      if (options.tls) startHttps(options.tls);
+      if (options.tls && !transferOptions) startHttps(options.tls);
       // Arm the idle timer at startup too, so a daemon that never gets a client still
       // exits (no-op unless idleTimeoutMs is set; the first connection clears it).
       scheduleIdleShutdown();
@@ -663,7 +733,8 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       }, reapSweepMs());
       if (typeof reapTimer.unref === 'function') reapTimer.unref();
       httpServer.once('close', () => clearInterval(reapTimer));
-      resolve({ httpServer, port: actualPort, nonce, close: () => { graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener(); clearIdleTimer(); clearInterval(pingTimer); clearInterval(reapTimer); wss.close(); httpServer.close(); stopHttps(); } });
-    });
+      resolve({ httpServer, port: actualPort, nonce, close: () => { runtimeReady = false; transferHttp?.close(); transferHttp = undefined; graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener(); clearIdleTimer(); clearInterval(pingTimer); clearInterval(reapTimer); wss.close(); httpServer.close(); stopHttps(); } });
+    }); } catch (error) { fail(error as Error); }
   });
+  } catch (error) { releaseBeforeRuntime(); throw error; }
 }

@@ -8,13 +8,45 @@ import { DiagramPreviewBoundary } from './DiagramPreviewBoundary';
 import { AgentOverview } from './AgentOverview';
 import { AgentTierHierarchy } from './AgentTierHierarchy';
 import { ObligationsOverlay } from './ObligationsOverlay';
+import { BackIcon, GoalsIcon } from './shared/icons';
 import { useWorkdayObligations } from '../hooks/useWorkdayObligations';
 import { layoutGraph, expandedNodes, BODY, connector, type AgentLayout } from '../utils/agentLayout';
 import { ageText, eventTime, settingsText, statusText } from '../utils/agentPresentation';
+import { postMessage } from '../vscode';
+import { openExternal } from '../utils/url';
 const AgentFlowPreview = lazy(() => import('./AgentFlowPreview').then(module => ({ default: module.AgentFlowPreview })));
+
+const toolbarIconPaths = {
+  search: 'M21 21l-4.5-4.5M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z',
+  filters: 'M3 4h18l-7 8v6l-4 2v-8L3 4Z',
+  overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  table: 'M3 4h18v16H3z M3 9h18M3 15h18M10 9v11',
+  diagram: 'M9 3h6v5H9z M3 16h6v5H3z M15 16h6v5h-6z M12 8v4M6 16v-4h12v4',
+  sessions: 'M3 8h14v12H3z M7 4h14v12',
+};
+
+function DashboardToolbarIcon({ kind }: { kind: keyof typeof toolbarIconPaths }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={toolbarIconPaths[kind]} />
+    </svg>
+  );
+}
 
 interface Props { graph: GraphView; connected: boolean; workspace: string; initialSessionId?: string | null; onBack(): void; onGoals(): void; onOpenSession(workspace: string, id: string): void }
 export function AgentDashboard({ graph, connected, workspace, initialSessionId, onBack, onGoals, onOpenSession }: Props) {
+  const [transferOrigin, setTransferOrigin] = useState('');
+  useEffect(() => {
+    setTransferOrigin('');
+    if (!connected) return;
+    const receive = ({ data }: MessageEvent) => {
+      if (data?.type !== 'serverInfo') return;
+      try { const origin = new URL(data.capabilities?.transferOperator?.origin); setTransferOrigin(origin.protocol === 'https:' && origin.origin === data.capabilities.transferOperator.origin ? origin.origin : ''); }
+      catch { setTransferOrigin(''); }
+    };
+    window.addEventListener('message', receive); postMessage({ type: 'getServerInfo' });
+    return () => window.removeEventListener('message', receive);
+  }, [connected]);
   const [, setTick] = useState(0), now = Date.now();
   useEffect(() => { const timer = window.setInterval(() => setTick(tick => tick + 1), 1000); return () => window.clearInterval(timer); }, []);
   const [company, setCompany] = useState(''), [goal, setGoal] = useState(''), [status, setStatus] = useState(''), [search, setSearch] = useState('');
@@ -137,19 +169,50 @@ export function AgentDashboard({ graph, connected, workspace, initialSessionId, 
   const focusBranch = (id: string) => { setBranchId(id); setFocusId(null); setSelectedId(null); setEdgeId(null); setCollapsed(new Set()); setMode('diagram'); };
   const existingDiagram = layout && snapshot ? <AgentDiagram nodes={branchId && branchNodes.length ? branchNodes : nodes} edges={branchId && branchNodes.length ? branchEdges : snapshot.edges} rows={branchId && branchNodes.length ? branchRows : view.rows} matches={view.matches} layout={branchId && compactLayout ? compactLayout : layout} collapsed={collapsed} selectedId={selectedId} onSelect={setSelectedId} onEdgeSelect={id=>{setSelectedId(null);setEdgeId(id);}} focusId={focusId} reachable={branchId && branchNodes.length ? branchReachable : reachable} childIds={children} now={now} onCollapse={id => setCollapsed(current => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; })} />: null;
   const pending = nodes.filter(node => node.status === 'needs-input' && node.pendingInteraction);
+  const sessionCountLabel = `${nodes.length} ${nodes.length === 1 ? 'session' : 'sessions'}`;
   return <main className={styles.dashboard} aria-label="Agent dashboard">
-    <header className={styles.header}><div className={styles.heading}><button type="button" onClick={onBack}>Back to conversation</button><h1>Agent dashboard</h1></div><div className={styles.actions}>
-      <button type="button" aria-expanded={showObligations} onClick={toggleObligations}>Obligations</button>
-      <button type="button" onClick={onGoals}>Company goals</button>
+    <header className={styles.header}><div className={styles.heading}>
+      <button type="button" className={styles.headerIcon} title="Back to conversation" aria-label="Back to conversation" onClick={onBack}><BackIcon size={16} /></button>
+      <h1>Agent dashboard</h1></div><div className={styles.actions}>
+      <button type="button" className={styles.headerIcon} title="Obligations" aria-label="Obligations" aria-expanded={showObligations} onClick={toggleObligations}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="m3 6 1.5 1.5L7 5m-4 7 1.5 1.5L7 11m-4 7 1.5 1.5L7 17M11 6h10m-10 6h10m-10 6h10" />
+        </svg>
+      </button>
+      <button type="button" className={styles.headerIcon} title="Company goals" aria-label="Company goals" onClick={onGoals}><GoalsIcon size={16} /></button>
+      {transferOrigin && <button type="button" onClick={() => { const url = new URL('/operator/transfer/', transferOrigin); if (company) url.searchParams.set('company', company); if (goal) url.searchParams.set('goal', goal); openExternal(url.toString()); }}>Transfer worker</button>}
     </div></header>
-    <div className={styles.primaryBar}><div className={styles.search}><label>Search title<input type="search" value={search} onChange={e => { setSearch(e.target.value); if (e.target.value) { setBranchId(null); if (mode === 'overview') setMode('table'); } }} /></label></div>
-    <details className={styles.filterPanel}><summary>Filters</summary><div className={styles.filters}>
+    <div className={styles.primaryBar}><div className={styles.search}>
+      <label title="Search title">
+        <DashboardToolbarIcon kind="search" />
+        <input type="search" aria-label="Search title" value={search} onChange={e => { setSearch(e.target.value); if (e.target.value) { setBranchId(null); if (mode === 'overview') setMode('table'); } }} />
+      </label>
+    </div>
+    <details className={styles.filterPanel}>
+      <summary className={styles.headerIcon} title="Filters" aria-label="Filters"><DashboardToolbarIcon kind="filters" /></summary>
+      <div className={styles.filters}>
       <label>Company<select value={company} onChange={e => setCompany(e.target.value)}><option value="">All companies</option>{companies.map(c => <option key={c}>{c}</option>)}</select></label>
       <label>Goal<select value={goal} onChange={e => setGoal(e.target.value)}><option value="">All goals</option>{goals.map(g => <option key={g}>{g}</option>)}</select></label>
       <label>Status<select value={status} onChange={e => setStatus(e.target.value)}><option value="">All statuses</option>{['running', 'needs-input', 'idle', 'error', 'stopped', 'unknown'].map(s => <option key={s} value={s}>{s === 'unknown' ? 'Unknown' : s === 'needs-input' ? 'Needs input' : s[0].toUpperCase() + s.slice(1)}</option>)}</select></label>
       {snapshot && <p role="status">{view.matches.size} {view.matches.size === 1 ? 'match' : 'matches'} · {view.rows.length - view.matches.size} context</p>}
     </div></details>
-    {snapshot && <div className={styles.viewBar}><div className={styles.actions} role="group" aria-label="Dashboard view"><button type="button" aria-pressed={mode === 'overview'} onClick={showOverview}>Full overview</button><button type="button" aria-pressed={mode === 'table'} onClick={() => { setBranchId(null); setMode('table'); }}>Table</button><button type="button" aria-pressed={mode === 'diagram'} onClick={() => { setBranchId(null); setFocusId(null); setMode('diagram'); }}>Diagram</button></div><span>{nodes.length} sessions</span>{pending.length > 0 && <button type="button" className={styles.needsInput} aria-expanded={showPending} onClick={() => setShowPending(!showPending)}> ? {pending.length} needs input</button>}</div>}</div>
+    {snapshot && <div className={styles.viewBar}>
+      <div className={styles.actions} role="group" aria-label="Dashboard view">
+        <button type="button" className={styles.headerIcon} title="Full overview" aria-label="Full overview" aria-pressed={mode === 'overview'} onClick={showOverview}>
+          <DashboardToolbarIcon kind="overview" />
+        </button>
+        <button type="button" className={styles.headerIcon} title="Table" aria-label="Table" aria-pressed={mode === 'table'} onClick={() => { setBranchId(null); setMode('table'); }}>
+          <DashboardToolbarIcon kind="table" />
+        </button>
+        <button type="button" className={styles.headerIcon} title="Diagram" aria-label="Diagram" aria-pressed={mode === 'diagram'} onClick={() => { setBranchId(null); setFocusId(null); setMode('diagram'); }}>
+          <DashboardToolbarIcon kind="diagram" />
+        </button>
+      </div>
+      <span className={styles.sessionCount} role="img" title={sessionCountLabel} aria-label={sessionCountLabel}>
+        {nodes.length}<DashboardToolbarIcon kind="sessions" />
+      </span>
+      {pending.length > 0 && <button type="button" className={styles.needsInput} aria-expanded={showPending} onClick={() => setShowPending(!showPending)}> ? {pending.length} needs input</button>}
+    </div>}</div>
     {showObligations && <ObligationsOverlay company={company} connected={connected} snapshot={snapshot} {...obligations} onOpenSession={onOpenSession} />}
     {loading && <p role="status">Loading agents…</p>}
     {!snapshot && !loading && !error && <p role="status">Waiting for connection…</p>}

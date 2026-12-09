@@ -3,6 +3,7 @@
 
 const { spawn } = require('child_process');
 const path = require('path');
+const { findDevelopmentDaemonPort, hasDevelopmentOverrides } = require('./dev-routing.js');
 
 const isWin = process.platform === 'win32';
 const viteBin = path.join(__dirname, '..', 'node_modules', '.bin', isWin ? 'vite.cmd' : 'vite');
@@ -23,20 +24,7 @@ function forward(stream, tag) {
   stream.on('end', () => { if (buf) process.stdout.write(tag + buf + '\n'); });
 }
 
-// Frontend (Vite) - long-lived, exit kills everything
-const fe = spawn(isWin ? `"${viteBin}"` : viteBin, ['--config', 'webview/vite.dev.config.ts'], {
-  stdio: ['ignore', 'pipe', 'pipe'],
-  shell: isWin,
-});
-forward(fe.stdout, feTag);
-forward(fe.stderr, feTag);
-fe.on('exit', (code, signal) => {
-  process.stdout.write(`${feTag}exited (${signal || code})\n`);
-  if (be && !be.killed) be.kill();
-  process.exit(code ?? 1);
-});
-
-// Backend (server) - respawnable via --watch
+let fe = null;
 let be = null;
 
 function startBackend() {
@@ -62,7 +50,25 @@ function startBackend() {
   });
 }
 
-startBackend();
+async function start() {
+  const standalone = process.argv.includes('--standalone') || hasDevelopmentOverrides();
+  const daemonPort = standalone ? undefined : await findDevelopmentDaemonPort();
+  const mode = daemonPort === undefined ? 'standalone' : 'shared-daemon';
+  fe = spawn(isWin ? `"${viteBin}"` : viteBin, ['--config', 'webview/vite.dev.config.ts', '--mode', mode], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    shell: isWin,
+  });
+  forward(fe.stdout, feTag);
+  forward(fe.stderr, feTag);
+  fe.on('exit', (code, signal) => {
+    process.stdout.write(`${feTag}exited (${signal || code})\n`);
+    if (be && !be.killed) be.kill();
+    process.exit(code ?? 1);
+  });
+
+  if (daemonPort === undefined) startBackend();
+  else process.stdout.write(`${beTag}using the running Argus daemon on port ${daemonPort}\n`);
+}
 
 const shutdown = () => {
   if (fe && !fe.killed) fe.kill();
@@ -70,3 +76,8 @@ const shutdown = () => {
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+start().catch(error => {
+  process.stderr.write(`${beTag}${error.message}\n`);
+  process.exitCode = 1;
+});

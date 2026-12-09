@@ -26,6 +26,7 @@ export function installAgentDelivery(value: AgentDelivery | undefined) { active 
 export function deliveryMetadata(state: SessionState, event: Record<string, unknown>) { return active?.metadata(state, event) ?? event; }
 export function stopAgentDelivery(state: SessionState) { active?.stop(state); }
 export function hasQueuedAgentPush(ids: ReadonlySet<string>) { return active?.hasQueuedPush(ids) ?? false; }
+export function hasAgentDeliveryFor(store: AgentGraph) { return !!active && active.store === store && !active.isClosed(); }
 export function manualAgentInput(state: SessionState) { origins.delete(state); active?.manual(state); }
 export function scheduledRetry(state: SessionState) { return !!(agentRetryPending(state) || state.errorRetry?.pending || state.watchdog?.state.retrying); }
 
@@ -50,6 +51,7 @@ export class AgentDelivery {
   private unsubscribe: () => void;
   private readonly now: () => number;
   private readonly limits;
+  isClosed() { return this.closed; }
   constructor(readonly store: AgentGraph, private deps: Dependencies, limits: Partial<typeof DELIVERY_LIMITS> = {},
     private readonly dispatchSuper = false, intakeSuper = false) {
     this.limits = { ...DELIVERY_LIMITS, ...limits }; this.now = deps.now ?? Date.now;
@@ -274,9 +276,15 @@ export class AgentDelivery {
       owned = this.acquireTarget(node, live); const state = owned.state;
       const wasActive = !!(state.runtime?.active || state.currentProc && !state.cliDone);
       let admitted = false;
-      const valid = () => state.sessionId === parent && sameWorkspace(state.workspaceDir, node.workspace) && !state.interaction && !scheduledRetry(state)
-        && selected.every(({ edge, report, version }) => this.valid(edge, report) && report.version === version
-          && (!report.question || !report.source.deref() || report.source.deref()?.interaction?.id === report.question));
+      const valid = () => {
+        try {
+          const durable = this.store.snapshot();
+          return state.sessionId === parent && sameWorkspace(state.workspaceDir, node.workspace) && !state.interaction && !scheduledRetry(state)
+            && selected.every(({ edge, report, version }) => durable.edges.some(current => current.id === edge.id && JSON.stringify(current.push) === JSON.stringify(edge.push))
+              && this.valid(edge, report) && report.version === version
+              && (!report.question || !report.source.deref() || report.source.deref()?.interaction?.id === report.question));
+        } catch { return false; }
+      };
       if (!valid()) return;
       const child = selected[0].edge.to;
       const facts = [selected.some(i => i.report.question) && 'question pending', selected.some(i => i.report.error) && 'error',

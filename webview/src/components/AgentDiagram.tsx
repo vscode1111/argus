@@ -7,6 +7,22 @@ import { ProviderIcon } from './shared/ProviderIcon';
 import { agentStatus, ageText, eventTime, settingsText, statusText, roleText, compactText } from '../utils/agentPresentation';
 import { AgentTraffic, exchangeLabel } from './AgentTraffic';
 
+const diagramIconPaths = {
+  zoomIn: 'M21 21l-5-5M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM8 11h6m-3-3v6',
+  zoomOut: 'M21 21l-5-5M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM8 11h6',
+  fit: 'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M8 8h8v8H8z',
+  focus: 'M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM12 2v5m0 10v5M2 12h5m10 0h5',
+  help: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9.5 9a2.5 2.5 0 1 1 4.1 1.9c-1 .8-1.6 1.3-1.6 2.6m0 3h.01',
+};
+
+function DiagramIcon({ kind }: { kind: keyof typeof diagramIconPaths }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={diagramIconPaths[kind]} />
+    </svg>
+  );
+}
+
 interface Props {
   nodes: GraphNode[]; edges: GraphSnapshot['edges']; rows: GraphNode[]; matches: Set<string>; layout: AgentLayout;
   collapsed: Set<string>; onCollapse(id: string): void; selectedId: string | null; onSelect(id: string): void;
@@ -81,10 +97,12 @@ export function AgentDiagram({ nodes, edges, rows, matches, layout, collapsed, o
       </g>
     </svg>
     <div className={styles.toolbar}>
-      <button type="button" onClick={() => navigation.zoom(1.25)} aria-label="Zoom in">+</button><button type="button" onClick={() => navigation.zoom(0.8)} aria-label="Zoom out">−</button>
-      <button type="button" onClick={navigation.fit}>Fit all</button><button type="button" onClick={focusSelected} disabled={!selectedId || !ids.has(selectedId)}>Focus selected</button>
+      <button type="button" className={styles.iconButton} title="Zoom in" aria-label="Zoom in" onClick={() => navigation.zoom(1.25)}><DiagramIcon kind="zoomIn" /></button>
+      <button type="button" className={styles.iconButton} title="Zoom out" aria-label="Zoom out" onClick={() => navigation.zoom(0.8)}><DiagramIcon kind="zoomOut" /></button>
+      <button type="button" className={styles.iconButton} title="Fit all" aria-label="Fit all" onClick={navigation.fit}><DiagramIcon kind="fit" /></button>
+      <button type="button" className={styles.iconButton} title="Focus selected" aria-label="Focus selected" onClick={focusSelected} disabled={!selectedId || !ids.has(selectedId)}><DiagramIcon kind="focus" /></button>
       <output aria-label="Diagram zoom">{Math.round(navigation.camera.scale * 100)}%</output>
-      <button type="button" aria-label="Diagram help and legend" aria-expanded={showHelp} onClick={() => setShowHelp(!showHelp)}>?</button>
+      <button type="button" className={styles.iconButton} title="Diagram help and legend" aria-label="Diagram help and legend" aria-expanded={showHelp} onClick={() => setShowHelp(!showHelp)}><DiagramIcon kind="help" /></button>
     </div>
     {showHelp && <div className={styles.helpPanel}><p className={styles.help}>Drag to pan. Pinch or scroll to zoom. With the diagram focused, use arrow keys to pan, + or − to zoom, and 0 to fit.</p><p role="status">{shown.filter(n => matches.has(n.id)).length} matching · {shown.filter(n => !matches.has(n.id)).length} ancestor context · {shown.length} in diagram · {rows.length - shown.length} hidden by collapse</p>
     <div className={styles.legend} aria-label="Diagram legend"><span>◎ Super: double oval</span><span>⬡ Orchestrator: hexagon</span><span>▣ Work / ✓ Review: rectangle</span><span>Solid → delegates</span><span>Dashed → reviews</span><span>Dotted: peer, no hierarchy</span></div>

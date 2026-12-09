@@ -56,7 +56,7 @@ test('hub groups, task reference, and company-goal Work and Review sessions rend
     'Work · Stock worker', 'Review · Reports check', 'Review · Registered review',
   ]);
   const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
-  await dashboard.getByText('Filters', { exact: true }).click();
+  await dashboard.getByLabel('Filters', { exact: true }).click();
   await dashboard.getByRole('combobox', { name: 'Company', exact: true }).selectOption('dispatch');
   await expect(overlay).toContainText('No hub summary for this company.');
   await dashboard.getByRole('combobox', { name: 'Company', exact: true }).selectOption('');

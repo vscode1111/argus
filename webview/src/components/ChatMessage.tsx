@@ -11,6 +11,7 @@ import { useSettings } from '../contexts/SettingsContext';
 import { postMessage } from '../vscode';
 import { isOrchestratorPrompt } from '../utils/orchestratorMarker';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { TokenCounts } from './shared/TokenCounts';
 import msg from './shared/message.module.css';
 import styles from './ChatMessage.module.css';
 
@@ -188,7 +189,8 @@ export const ChatMessage = React.memo(function ChatMessage({ message, login, com
           : message.outcome === 'background_waiting' || message.outcome === 'background_done' ? msg.responseTime
           : msg.responseTimeSuccess
         }>
-          {formatDuration(responseTime)}{message.finishedAt ? ` (${formatTime(message.finishedAt)})` : ''}{message.outcome === 'retried' && message.watchdogRetries ? ` reconnected ${message.watchdogRetries}x` : ''}{message.finalTokens && (message.finalTokens.input > 0 || message.finalTokens.output > 0) ? ` · ${message.finalTokens.input.toLocaleString()} in / ${message.finalTokens.output.toLocaleString()} out` : ''}
+          <TokenCounts tokens={message.finalTokens} showZero />
+          {formatDuration(responseTime)}{message.finishedAt ? ` (${formatTime(message.finishedAt)})` : ''}{message.outcome === 'retried' && message.watchdogRetries ? ` reconnected ${message.watchdogRetries}x` : ''}
         </div>
       )}
       {message.outcome === 'background_waiting' && (

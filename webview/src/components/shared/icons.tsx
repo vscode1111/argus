@@ -33,6 +33,15 @@ export function BackIcon({ size = 15 }: IconProps) {
   );
 }
 
+export function GoalsIcon({ size = 15 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M8 12l3 3 5-6" />
+    </svg>
+  );
+}
+
 // Feather refresh-cw - shared by the modal refresh buttons.
 export function RefreshIcon({ size = 14 }: IconProps) {
   return (

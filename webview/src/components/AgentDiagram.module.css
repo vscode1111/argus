@@ -2,6 +2,9 @@
 .surface { position: relative; }
 .toolbar, .legend, .collapse { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
 .toolbar { position: absolute; top: 8px; right: 8px; z-index: 1; margin: 0; padding: 4px; background: var(--assistant-bg); border: 1px solid var(--border); border-radius: 4px; }
+.toolbar .iconButton { display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; }
+.toolbar .iconButton:hover:not(:disabled), .toolbar .iconButton[aria-expanded="true"] { background: var(--tool-bg); }
+.toolbar .iconButton:disabled { cursor: default; opacity: 0.55; }
 .helpPanel { position: absolute; top: 56px; right: 8px; z-index: 2; width: min(460px, calc(100% - 16px)); max-height: calc(100% - 64px); overflow: auto; padding: 12px; background: var(--assistant-bg); border: 1px solid var(--border); }
 .srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .toolbar output { min-width: 4em; }

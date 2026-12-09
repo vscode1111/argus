@@ -30,11 +30,55 @@ test('agent strip resizes with keyboard and pointer while preserving transcript 
   await emit({ type: 'agentGraph', requestId: request.requestId, ok: true, snapshot: { storeId: 'inventory', storeRevision: 1, revision: { epoch: 'inventory', seq: 1 }, nodes: [node('parent', 'orchestrator'), ...Array.from({length: 12}, (_, i) => ({...node('worker'+i, 'work'), ...(i === 0 ? {status:'needs-input', pendingInteraction:{kind:'question',title:'Private question'}} : {})}))], edges: Array.from({length: 12}, (_, i) => ({id:'edge'+i, from:'parent', to:'worker'+i, kind:'delegates'})), scopes: [] } });
   await page.getByRole('button', { name: /^Agents, / }).click();
   const handle = page.getByRole('separator', { name: 'Resize agent area' }); await handle.waitFor({ timeout: 2500 });
-  const list = page.getByTestId('agent-children'), before = await list.evaluate(el => el.clientHeight);
-  await handle.focus(); await page.keyboard.press('ArrowDown'); await page.waitForFunction(v => document.querySelector('[data-testid="agent-children"]').clientHeight > v, before);
+  const composerHandle = page.getByTestId('composer-resize-handle');
+  const assertDividerMatchesComposer = async () => {
+    const composerBorder = await composerHandle.evaluate(el => getComputedStyle(el).borderTop);
+    const divider = await handle.evaluate(el => {
+      const panel = el.closest('section');
+      const panelBox = panel.getBoundingClientRect();
+      const handleBox = el.getBoundingClientRect();
+      return {
+        line: getComputedStyle(el).borderBottom,
+        panelBorder: getComputedStyle(panel).borderBottomWidth,
+        legacyGrip: getComputedStyle(el, '::after').content,
+        fillsPanelWidth: handleBox.left === panelBox.left && handleBox.right === panelBox.right,
+        atPanelBottom: handleBox.bottom === panelBox.bottom,
+      };
+    });
+    assert.match(composerBorder, /^1px solid /);
+    assert.equal(divider.line, composerBorder);
+    assert.equal(divider.panelBorder, '0px');
+    assert.equal(divider.legacyGrip, 'none');
+    assert.ok(divider.fillsPanelWidth);
+    assert.ok(divider.atPanelBottom);
+  };
+  await assertDividerMatchesComposer();
+
+  const list = page.getByTestId('agent-children');
+  const panel = page.getByRole('region', { name: 'Linked sessions' });
+  const compactHeight = await panel.evaluate(el => el.getBoundingClientRect().height);
+  assert.equal(compactHeight, 52);
+  const cardGap = await list.evaluate(el => el.getBoundingClientRect().bottom - el.firstElementChild.getBoundingClientRect().bottom);
+  assert.ok(cardGap >= 0 && cardGap <= 2, 'the first row fits without unused space below it');
+  const before = await list.evaluate(el => el.clientHeight);
+  await handle.focus();
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await handle.getAttribute('aria-valuemin'), String(before));
+  assert.equal(await panel.evaluate(el => el.getBoundingClientRect().height), compactHeight);
+  await page.keyboard.press('ArrowDown');
+  await page.waitForFunction(v => document.querySelector('[data-testid="agent-children"]').clientHeight > v, before);
   const afterKey = await list.evaluate(el => el.clientHeight); assert.ok(afterKey > before);
   await page.waitForFunction(() => Number(document.querySelector('[aria-label="Resize agent area"]').getAttribute('aria-valuenow')) === document.querySelector('[data-testid="agent-children"]').clientHeight);
-  const box = await handle.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + 60); await page.mouse.up();
+  await composerHandle.hover();
+  const composerHoverBorder = await composerHandle.evaluate(el => getComputedStyle(el).borderTopColor);
+  const box = await handle.boundingBox();
+  const dragX = box.x + 4;
+  const dragY = box.y - 2;
+  await page.mouse.move(dragX, dragY);
+  assert.equal(await handle.evaluate(el => getComputedStyle(el).borderBottomColor), composerHoverBorder);
+  await page.mouse.down();
+  await page.mouse.move(dragX, dragY + 60);
+  await page.mouse.up();
   assert.ok(await list.evaluate(el => el.clientHeight) > afterKey); assert.ok(await page.getByPlaceholder('Ask Argus').isVisible());
   await page.waitForFunction(() => Number(document.querySelector('[aria-label="Resize agent area"]').getAttribute('aria-valuenow')) === document.querySelector('[data-testid="agent-children"]').clientHeight);
   const card=page.getByRole('button',{name:/worker0/}); assert.equal(await card.getByText('Private question').count(),0); assert.equal(await card.getByRole('img',{name:'Answer a question'}).count(),1); assert.equal(await card.getByText('Totals unavailable').count(),1);
@@ -43,14 +87,32 @@ test('agent strip resizes with keyboard and pointer while preserving transcript 
   const rect=await tooltip.boundingBox(); assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= 620);
   const artifacts = path.join(repo, '!notes/tasks/orchestrator-part-d/.temp'); fs.mkdirSync(artifacts, { recursive: true });
   await page.screenshot({ path: path.join(artifacts, 'part-d-strip-checkpoint.png') });
-  await page.evaluate(()=>{window.__realDateNow=Date.now;Date.now=()=>window.__realDateNow()+60000;});
-  await emit({type:'agentGraph',baseRevision:{epoch:'inventory',seq:1},revision:{epoch:'inventory',seq:2},upsert:{nodes:[{...node('worker0','work'),status:'needs-input',pendingInteraction:{kind:'approval',title:'Private approval'},sessionTotals:{requests:2,durationMs:3500,running:true,sampledAt:Date.now()}}],edges:[],scopes:[]},remove:{nodes:[],edges:[],scopes:[]}});
-  await card.getByRole('img',{name:'Review an approval'}).waitFor(); assert.equal(await card.getByText('Private approval').count(),0); assert.equal(await card.getByText(/Recorded 2 requests/).count(),1);
-  const beforeTick=await card.getByText(/Recorded 2 requests/).textContent(); assert.match(beforeTick,/3s$/); await page.evaluate(()=>{Date.now=()=>window.__realDateNow()-60000;}); await page.waitForTimeout(1300); assert.notEqual(await card.getByText(/Recorded 2 requests/).textContent(), beforeTick); await page.evaluate(()=>{Date.now=window.__realDateNow;});
+  await page.evaluate(() => {
+    window.__realDateNow = Date.now;
+    window.__realPerformanceNow = performance.now;
+    window.__totalsClock = performance.now();
+    Date.now = () => window.__realDateNow() + 60_000;
+    performance.now = () => window.__totalsClock;
+  });
+  await emit({type:'agentGraph',baseRevision:{epoch:'inventory',seq:1},revision:{epoch:'inventory',seq:2},upsert:{nodes:[{...node('worker0','work'),status:'needs-input',pendingInteraction:{kind:'approval',title:'Private approval'},sessionTotals:{requests:2,durationMs:29_000,running:true,sampledAt:Date.now()}}],edges:[],scopes:[]},remove:{nodes:[],edges:[],scopes:[]}});
+  await card.getByRole('img', { name: 'Review an approval' }).waitFor();
+  assert.equal(await card.getByText('Private approval').count(), 0);
+  await card.getByText('2 | 0m', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    Date.now = () => window.__realDateNow() - 60_000;
+    window.__totalsClock += 1000;
+  });
+  await card.getByText('2 | 1m', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    Date.now = window.__realDateNow;
+    performance.now = window.__realPerformanceNow;
+  });
   await page.screenshot({ path: path.join(artifacts, 'part-d-recorded-totals.png') });
   await emit({type:'agentGraph',baseRevision:{epoch:'inventory',seq:2},revision:{epoch:'inventory',seq:3},upsert:{nodes:[node('worker0','work')],edges:[],scopes:[]},remove:{nodes:[],edges:[],scopes:[]}});
   await page.waitForFunction(() => !document.querySelector('[aria-label="Review an approval"]'));
   await page.setViewportSize({width:320,height:400}); await handle.scrollIntoViewIfNeeded(); assert.ok(await handle.isVisible());
+  await page.mouse.move(0, 0);
+  await assertDividerMatchesComposer();
   await page.waitForFunction(() => Number(document.querySelector('[aria-label="Resize agent area"]').getAttribute('aria-valuemax')) === 180 && Number(document.querySelector('[aria-label="Resize agent area"]').getAttribute('aria-valuenow')) === document.querySelector('[data-testid="agent-children"]').clientHeight);
   await card.click({trial:true}); await page.getByRole('button',{name:'Send',exact:true}).click({trial:true});
   const transcript = await page.getByTestId('transcript-area').first().boundingBox(); assert.ok(transcript.height >= 96); assert.ok(await page.getByPlaceholder('Ask Argus').isVisible());

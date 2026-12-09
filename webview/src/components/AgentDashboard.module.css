@@ -4,12 +4,15 @@
 .heading { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .primaryBar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
 .search { flex: 1 1 200px; min-width: 150px; }
-.search label { display: flex; align-items: center; gap: 8px; }
-.search input { flex: 1; min-width: 0; }
+.search label { display: flex; align-items: center; position: relative; }
+.search label svg { position: absolute; inset-inline-start: 8px; color: var(--input-fg); pointer-events: none; }
+.dashboard .search input { flex: 1; min-width: 0; padding-inline-start: 30px; }
 .filterPanel { position: relative; }
-.filterPanel summary { cursor: pointer; padding: 7px; border: 1px solid var(--border); border-radius: 4px; }
+.filterPanel summary { cursor: pointer; list-style: none; color: var(--input-fg); background: var(--input-bg); border: 1px solid var(--border); border-radius: 4px; }
+.filterPanel summary::-webkit-details-marker { display: none; }
 .filterPanel[open] .filters { position: absolute; top: 100%; right: 0; z-index: 3; min-width: 210px; padding: 12px; background: var(--assistant-bg); border: 1px solid var(--border); }
 .viewBar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sessionCount { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .overview { display: grid; gap: 10px; }
 .group, .goal { border: 1px solid var(--border); border-radius: 5px; background: var(--assistant-bg); }
 .group summary, .goal summary { cursor: pointer; padding: 12px; }
@@ -23,7 +26,10 @@
 .filters label { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dashboard button, .dashboard select, .dashboard input { font: inherit; color: var(--input-fg); background: var(--input-bg); border: 1px solid var(--border); border-radius: 4px; padding: 7px; max-width: 100%; }
 .dashboard button { cursor: pointer; }
-.dashboard button:focus-visible, .dashboard select:focus-visible, .dashboard input:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
+.dashboard .headerIcon { display: inline-grid; place-items: center; width: 32px; height: 32px; flex-shrink: 0; padding: 0; }
+.dashboard .headerIcon:hover, .dashboard .headerIcon[aria-expanded="true"] { background: var(--tool-bg); }
+.dashboard .headerIcon[aria-pressed="true"], .filterPanel[open] > summary { background: var(--tool-bg); border-color: var(--vscode-focusBorder); }
+.dashboard button:focus-visible, .dashboard select:focus-visible, .dashboard input:focus-visible, .filterPanel summary:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 .counts { padding: 12px 0; }
 .needsInput { border: 2px solid var(--fg) !important; font-weight: 600 !important; }
 .table { width: 100%; table-layout: fixed; border-collapse: collapse; }

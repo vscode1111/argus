@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { formatDuration } from '../utils/time';
 import type { GraphNode } from '../hooks/useAgentGraph';
 import styles from './AgentConnections.module.css';
 
@@ -15,7 +14,8 @@ export function SessionTotals({ totals }: { totals: GraphNode['sessionTotals'] }
   }, [totals?.running, totals?.sampledAt]);
   if (!totals) return <span className={styles.sessionTotals} title="Earlier session statistics may be unavailable">Totals unavailable</span>;
   const elapsed = totals.durationMs + (totals.running ? Math.max(0, performance.now() - anchor.current.received) : 0);
-  return <span className={styles.sessionTotals} title="Recorded requests and active time; earlier session statistics may be unavailable">
-    Recorded {totals.requests} {totals.requests === 1 ? 'request' : 'requests'} · {formatDuration(elapsed)}
+  const minutes = Math.round(elapsed / 60_000);
+  return <span className={styles.sessionTotals} data-testid="session-totals" title="Recorded requests and active time in minutes. Earlier session statistics may be unavailable.">
+    {totals.requests} | {minutes}m
   </span>;
 }

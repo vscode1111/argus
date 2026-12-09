@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Transfer a worker</title>
+  <link rel="stylesheet" href="/operator/transfer/style.css">
+  <script defer src="/operator/transfer/app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Transfer a worker</h1>
+    <p>Move one idle worker and future reports to another orchestrator. Goal ownership stays unchanged.</p>
+    <form id="login">
+      <h2>Operator sign in</h2>
+      <label>Username<input name="user" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button>Sign in</button>
+    </form>
+    <section id="controls" hidden>
+      <h2>Select the transfer</h2>
+      <button id="refresh" type="button">Refresh goals</button>
+      <label>Goal<select id="scope"></select></label>
+      <label>Worker<select id="worker"></select></label>
+      <label>Destination session ID<input id="destination" required></label>
+      <label>Destination provider<select id="provider">
+        <option value="claude">Claude</option>
+        <option value="codex">Codex</option>
+      </select></label>
+      <label>Destination workspace<input id="workspace" required></label>
+      <button id="prepare" type="button">Preview transfer</button>
+      <section id="previewSection" hidden>
+        <h2>Review server preview</h2>
+        <dl>
+          <dt>Source orchestrator</dt><dd id="reviewSource"></dd>
+          <dt>Destination orchestrator</dt><dd id="reviewDestination"></dd>
+          <dt>Selected worker</dt><dd id="reviewWorker"></dd>
+          <dt>Future reports</dt><dd id="reviewReports"></dd>
+          <dt>Goal owner after transfer</dt><dd id="reviewOwner"></dd>
+        </dl>
+        <details><summary>Technical details</summary><pre id="preview"></pre></details>
+        <button id="confirm" type="button">Confirm with passkey</button>
+      </section>
+      <h2>Recover a receipt</h2>
+      <label>Operation ID<input id="operation"></label>
+      <button id="lookup" type="button">Find receipt with passkey</button>
+      <pre id="receipt"></pre>
+    </section>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

@@ -1,14 +1,14 @@
 import { createHash } from 'crypto';
 import type { GraphEdge, StoredGraph } from './agentGraph';
 import { canonicalSessionId } from '../shared/sessionId';
-import { integer, name, sessionId, workspace, workspaceIdentity } from './agentGraphValidation';
+import { integer, name, sessionId, workspace, workspaceIdentity, record, fields } from './agentGraphValidation';
 
 interface Identity { id: string; providerId: string; workspace: string }
 export interface TransferSnapshot { graph: StoredGraph; archivedIds: string[]; registrations: { company: string; sessionId: string }[] }
-export interface TransferPreviewRequest { company: string; goal: string; source: Identity; target: Identity; selection: 'all' | string; storeId: string; storeRevision: number; scopeRevision: number }
+export interface TransferPreviewRequest { company: string; goal: string; source: Identity; target: Identity; selection: string | { key: string }; storeId: string; storeRevision: number; scopeRevision: number }
 
 /** Internal structural preview only. It does not establish operator authority or native target existence. */
-export function previewTransfer(snapshot: TransferSnapshot, input: TransferPreviewRequest) {
+export function previewTransfer(snapshot: TransferSnapshot, input: TransferPreviewRequest, enrollment?: { fingerprint: string }) {
   const company = name(input.company), goal = name(input.goal), graph = snapshot.graph;
   if (typeof input.storeId !== 'string' || !input.storeId || input.storeId !== graph.storeId || integer(input.storeRevision) !== graph.storeRevision) throw Error('graph_transfer_revision_conflict');
   const scopes = graph.scopes.filter(value => value.company === company && value.goal === goal);
@@ -19,15 +19,25 @@ export function previewTransfer(snapshot: TransferSnapshot, input: TransferPrevi
   const source = identity(input.source), target = identity(input.target);
   if (source.id === target.id || scope.data.orchestratorConfiguration?.sessionId !== source.id) throw Error('graph_transfer_owner_conflict');
   const archived = new Set(snapshot.archivedIds.map(canonicalSessionId));
+  let targetEnrollment: { id: string; providerId: string; workspace: string; fingerprint: string } | undefined;
   for (const item of [source, target]) {
     const matches = graph.nodes.filter(candidate => candidate.id === item.id), node = matches[0];
+    if (item === target && matches.length === 0 && enrollment && /^[a-f0-9]{64}$/.test(enrollment.fingerprint)) {
+      if (archived.has(item.id) || snapshot.registrations.some(registration => registration.sessionId === item.id)
+        || graph.scopes.some(other => other.data?.orchestratorConfiguration?.sessionId === item.id || Object.values(other.data?.workers ?? {}).some(worker => worker.sessionId === item.id))) throw Error('graph_transfer_identity_conflict');
+      targetEnrollment = { ...item, fingerprint: enrollment.fingerprint };
+      continue;
+    }
     if (matches.length !== 1 || node.role !== 'orchestrator' || node.company !== company || node.goal !== goal || node.providerId !== item.providerId || workspaceIdentity(node.workspace) !== item.workspace || archived.has(item.id) || snapshot.registrations.some(registration => registration.sessionId === item.id)) throw Error('graph_transfer_identity_conflict');
     if (graph.scopes.some(other => (other !== scope && other.data?.orchestratorConfiguration?.sessionId === item.id) || Object.values(other.data?.workers ?? {}).some(worker => worker.sessionId === item.id))) throw Error('graph_transfer_identity_conflict');
   }
   const entries = Object.entries(scope.data.workers).filter(([, worker]) => worker.role === 'work' || worker.role === 'review');
-  if (!entries.length || entries.some(([, worker]) => !worker.sessionId)) throw Error('graph_transfer_binding_conflict');
-  const selected = input.selection === 'all' ? entries : entries.filter(([key]) => key === name(input.selection));
-  if (!selected.length) throw Error('graph_transfer_binding_conflict');
+  const batch = input.selection === 'all';
+  const selectedKey = input.selection && typeof input.selection === 'object' ? record(input.selection) : undefined;
+  if (selectedKey) fields(selectedKey, ['key']);
+  const selection = batch ? undefined : name(selectedKey ? selectedKey.key : input.selection);
+  const selected = batch ? entries : entries.filter(([key]) => key === selection);
+  if (!selected.length || selected.some(([, worker]) => !worker.sessionId)) throw Error('graph_transfer_binding_conflict');
   const workers = selected.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, worker]) => {
     const id = worker.sessionId!;
     const matches = graph.nodes.filter(candidate => candidate.id === id), node = matches[0];
@@ -50,6 +60,6 @@ export function previewTransfer(snapshot: TransferSnapshot, input: TransferPrevi
     proposed.push({ from: target.id, to: edge.to, kind: edge.kind });
   }
   const remainingSourceEdges = graph.edges.filter(edge => edge.from === source.id && edge.kind !== 'peer' && !moved.has(edge.id)).map(edge => edge.id).sort();
-  const result = { version: 1 as const, company, goal, storeId: graph.storeId, storeRevision: graph.storeRevision, scopeRevision: scope.revision, source, target, selection: input.selection, workers, remainingSourceEdges, primaryOwnerBefore: source.id, primaryOwnerAfter: input.selection === 'all' ? target.id : source.id, nativeTargetProof: 'unverified' as const };
+  const result = { version: 1 as const, company, goal, storeId: graph.storeId, storeRevision: graph.storeRevision, scopeRevision: scope.revision, source, target, selection: input.selection, workers, remainingSourceEdges, primaryOwnerBefore: source.id, primaryOwnerAfter: input.selection === 'all' ? target.id : source.id, nativeTargetProof: 'unverified' as const, ...(targetEnrollment && { targetEnrollment }) };
   return { ...result, digest: createHash('sha256').update(JSON.stringify(result)).digest('hex') };
 }

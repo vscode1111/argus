@@ -3,6 +3,7 @@ const SESSION_ID_MESSAGES = new Set(['resumeSession', 'refreshSession', 'loadEar
 import { getCliLaunchCount, resetCliLaunchCount } from './providers/claudeExecution';
 import { runtime, providerForSession, restoreSelection, selectionMessage, installRuntimeOwnership } from './providers/registry';
 import { agentIdentity } from './agentIdentity';
+import { beginPendingInput } from './agentPendingInputs';
 import { handleAgentCommand, authorizeAgent, agentClaimAllowsConfiguration, cancelAgentClaim, agentCaller, disposeAgentCommands, borrowSessionEntry } from './agentCommands';
 import { watchSession } from './sessionWatch';
 import { agentGraphService, handleAgentGraphRequest } from './agentGraphRequests';
@@ -91,6 +92,7 @@ export function buildAskFollowUp(rawQuestions: unknown, answers: Record<string, 
 export interface ConnectionHooks {
   strictTarget?: { sessionId: string; workspace: string; providerId: string };
   hostWorkerControl?: () => boolean;
+  transferOperatorOrigin?: () => string | undefined;
   onSettingsChange?: () => void;
   getClientCount?: () => number;
   /** One row per connection the count above describes - see clients.ts. */
@@ -268,7 +270,12 @@ export function attachClientHandlers(
   let mutations = Promise.resolve();
   let selectionBlocked = false;
   const ordered = new Set(['send', 'steer', 'retry', 'stop', 'forceError', 'newSession', 'resumeSession', 'refreshSession', 'reserveAgentTurn', 'releaseAgentTurn', 'linkAgents', 'updateAgentScope', 'switchProvider', 'configureSession', 'queueSessionConfiguration', 'switchModel', 'switchEffort', 'switchThinking', 'saveProviderDefault', 'providerResponse', 'toolAnswer']);
+  const workerMutations = new Set([...ordered, 'deleteSession']);
   ws.on('message', (data: Buffer) => {
+    let type = '';
+    try { type = JSON.parse(data.toString()).type; } catch {}
+    const queuedState = workerMutations.has(type) ? channel.getClientState(ws) : undefined;
+    const finishQueued = queuedState && beginPendingInput(queuedState);
     const handle = async () => {
     // Resolve the session state fresh on every message so that after moveToNewSession
     // we automatically use the new entry's state without re-registering handlers.
@@ -570,7 +577,7 @@ export function attachClientHandlers(
       const currentSessionId = channel.getViewingSessionId(ws) ?? s.sessionId;
       ws.send(JSON.stringify({
         type: 'serverInfo',
-        capabilities: { agentGraph: agentGraphService().capability() },
+        capabilities: { agentGraph: agentGraphService().capability(), ...(hooks.transferOperatorOrigin?.() && { transferOperator: { origin: hooks.transferOperatorOrigin() } }) },
         port: hooks.getServerPort?.() ?? 0,
         cliLaunchCount: getCliLaunchCount(),
         sessionId: currentSessionId,
@@ -843,12 +850,10 @@ export function attachClientHandlers(
       ws.send(JSON.stringify({ type: 'fileList', ...result }));
     }
     };
-    let type = '';
-    try { type = JSON.parse(data.toString()).type; } catch {}
     const operation = ordered.has(type) ? mutations.then(handle) : handle();
     const settled = operation.catch(error => {
       if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Request failed' }));
-    });
+    }).finally(() => finishQueued?.());
     if (ordered.has(type)) mutations = settled;
     if (ordered.has(type) || type === 'deleteSession') void settled.then(() => notifyAgentGraph());
   });
@@ -860,10 +865,13 @@ function handleSend(s: SessionState, msg: TurnInput, manual = false, admission?:
   void sendSession(s, msg, inputAdmission).catch(error => s.broadcast(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Provider failed' })));
 }
 async function sendSession(s: SessionState, msg: TurnInput, admission?: SendAdmission): Promise<void> {
-  if (admission && !admission.valid()) throw Error('Input is no longer eligible for this session');
-  if (!msg._silent) s.errorRetry?.cancel(true);
-  s.errorRetry?.beginTurn();
-  await runtime(s).send(msg, admission);
+  const finish = beginPendingInput(s);
+  try {
+    if (admission && !admission.valid()) throw Error('Input is no longer eligible for this session');
+    if (!msg._silent) s.errorRetry?.cancel(true);
+    s.errorRetry?.beginTurn();
+    await runtime(s).send(msg, admission);
+  } finally { finish(); }
 }
 
 const sessionLoadGeneration = new WeakMap<WebSocket, number>();

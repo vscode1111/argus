@@ -1,9 +1,23 @@
 .panel { display: flex; flex-direction: column; flex-shrink: 1; min-height: 0; border-bottom: 1px solid var(--border); padding: 6px 12px; font-size: 12px; max-height: 50vh; overflow: hidden; }
-.resizablePanel { min-height: 72px; }
+.resizablePanel { min-height: 52px; padding-block: 3px 0; border-bottom: 0; }
 .listContainer { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .panel[hidden], .listContainer[hidden] { display: none; }
-.resizeHandle { height: 12px; flex-shrink: 0; cursor: ns-resize; touch-action: none; display: flex; align-items: center; justify-content: center; }
-.resizeHandle::after { content: ''; width: 40px; height: 3px; border-radius: 2px; background: var(--vscode-descriptionForeground); }
+.resizeHandle {
+  height: 5px;
+  margin: auto -12px 0;
+  flex-shrink: 0;
+  cursor: ns-resize;
+  touch-action: none;
+  position: relative;
+  border-bottom: 1px solid var(--border);
+}
+.resizeHandle::before {
+  content: '';
+  position: absolute;
+  inset: -4px 0 0;
+}
+.resizeHandle:hover,
+.resizeHandle:active { border-bottom-color: var(--vscode-focusBorder); }
 .resizeHandle:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
 .parents { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .error { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -13,7 +27,7 @@
 .runningCount { color: var(--vscode-charts-green); }
 /* Fixed-width tracks: a card keeps one width whatever the panel width, and auto-fill keeps empty tracks so a lone card does not stretch either. Only a panel narrower than one card shrinks it. */
 .list { display: grid; align-content: start; min-height: 0; grid-template-columns: repeat(auto-fill, min(100%, 260px)); gap: 4px; }
-.list:has(> .session) { min-height: 48px; }
+.list:has(> .session) { min-height: 44px; }
 /* One row of children stays visible; the rest scroll. The cap is measured from the first row (see useFirstRowCap). */
 .list[data-capped] { overflow-y: auto; overscroll-behavior: contain; scroll-snap-type: y mandatory; }
 .list[data-capped] > .session { scroll-snap-align: start; }
@@ -54,8 +68,8 @@
 .lastEvent svg { width: 13px; height: 13px; display: block; }
 .lastEvent[data-event="error"] { color: var(--error-fg); opacity: 1; }
 /* Second line of a card: turn time and tokens, styled like the timer under a reply. */
-.turnStats { margin-left: auto; min-width: 0; font-size: 11px; font-style: italic; opacity: 0.75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
-/* Second line: last event on the left, turn time and tokens on the right. */
+.turnStats { min-width: 0; font-size: 11px; font-style: italic; opacity: 0.75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+/* Second line: event and turn stats on the left, session totals on the right. */
 .metaRow { width: 100%; display: flex; align-items: center; gap: 8px; min-width: 0; }
 .metaRow .lastEvent { margin-left: 0; }
-.sessionTotals { width: 100%; font-size: 11px; opacity: 0.75; font-variant-numeric: tabular-nums; }
+.sessionTotals { margin-inline-start: auto; flex-shrink: 0; max-width: 45%; font-size: 11px; opacity: 0.75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }

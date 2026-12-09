@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { formatDuration } from '../utils/time';
+import { TokenCounts } from './shared/TokenCounts';
 import msg from './shared/message.module.css';
 
 interface Props {
@@ -7,10 +8,6 @@ interface Props {
   lastEventTime: number;
   hideIdle?: boolean;
   liveTokens?: { input: number; output: number };
-}
-
-function fmtTok(n: number): string {
-  return n.toLocaleString();
 }
 
 export function StreamingTimer({ startTime, lastEventTime, hideIdle, liveTokens }: Props) {
@@ -23,19 +20,10 @@ export function StreamingTimer({ startTime, lastEventTime, hideIdle, liveTokens 
 
   const total = formatDuration(now - startTime);
   const idle = Math.floor((now - lastEventTime) / 1000);
-  const hasTokens = liveTokens && (liveTokens.input > 0 || liveTokens.output > 0);
-
   return (
     <div className={msg.responseTime}>
+      <TokenCounts tokens={liveTokens} />
       {total}{!hideIdle && idle > 0 ? ` (${idle}s)` : ''}
-      {hasTokens && (
-        <>
-          {' · '}
-          {liveTokens!.input > 0 && fmtTok(liveTokens!.input) + ' in'}
-          {liveTokens!.input > 0 && liveTokens!.output > 0 && ' / '}
-          {liveTokens!.output > 0 && fmtTok(liveTokens!.output) + ' out'}
-        </>
-      )}
     </div>
   );
 }

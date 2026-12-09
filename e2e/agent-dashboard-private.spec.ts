@@ -21,7 +21,7 @@ test('built dashboard preserves view and exact cross-workspace session identity 
     expect(hash(bytes)).toBe(hash(fs.readFileSync(path.join(__dirname, '../media/webview.js')))); server.verifySpawn();
     await page.goto(base + '/?' + new URLSearchParams({ view: 'agents', session: parentId, dir: path.join(server.dir, 'wrong'), panel: 'unrelated-panel' }));
     const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
-    await expect(dashboard).toBeVisible(); await expect(dashboard.getByText('2 sessions', { exact: true })).toBeVisible();
+    await expect(dashboard).toBeVisible(); await expect(dashboard.getByRole('img', { name: '2 sessions', exact: true })).toBeVisible();
     await expect.poll(() => loadedIds.includes(parentId)).toBe(true);
     await dashboard.getByRole('button', { name: 'Diagram', exact: true }).click();
     await expect(page.locator('[data-node-id]')).toHaveCount(2); await expect(page.locator('[data-edge-length]')).toHaveCount(1);
@@ -29,8 +29,8 @@ test('built dashboard preserves view and exact cross-workspace session identity 
     expect(diagramCheck.positive).toBe(true); expect(diagramCheck.stroke).toBe(diagramCheck.foreground);
     await page.screenshot({ path: test.info().outputPath('built-dashboard-diagram.png') });
     await dashboard.getByRole('button', { name: 'Table', exact: true }).click();
-    await page.reload(); await expect(dashboard.getByText('2 sessions', { exact: true })).toBeVisible(); expect(new URL(page.url()).searchParams.get('view')).toBe('agents');
-    await page.evaluate(() => (window as any).argusReconnect?.()); await expect(dashboard.getByText('2 sessions', { exact: true })).toBeVisible();
+    await page.reload(); await expect(dashboard.getByRole('img', { name: '2 sessions', exact: true })).toBeVisible(); expect(new URL(page.url()).searchParams.get('view')).toBe('agents');
+    await page.evaluate(() => (window as any).argusReconnect?.()); await expect(dashboard.getByRole('img', { name: '2 sessions', exact: true })).toBeVisible();
     await dashboard.getByRole('button', { name: 'Table', exact: true }).click();
     // Native fixture metadata owns both titles; distinguish the actual child by its parent relation.
     await dashboard.getByRole('row').filter({ hasText: 'Parents: Synthetic inventory' }).getByRole('button', { name: 'Open Synthetic inventory', exact: true }).click();
@@ -38,10 +38,10 @@ test('built dashboard preserves view and exact cross-workspace session identity 
     expect(new URL(page.url()).searchParams.has('view')).toBe(false);
     await expect(page.getByRole('group', { name: 'Parent sessions' })).toContainText('Synthetic inventory');
     await expect.poll(() => loadedIds.includes(childId)).toBe(true);
-    await page.goBack(); await expect(dashboard.getByText('2 sessions', { exact: true })).toBeVisible();
+    await page.goBack(); await expect(dashboard.getByRole('img', { name: '2 sessions', exact: true })).toBeVisible();
     expect(new URL(page.url()).searchParams.get('session')).toBe(childId);
     expect(new URL(page.url()).searchParams.get('dir')?.toLowerCase()).toBe(path.join(server.dir, 'dispatch').toLowerCase());
-    await page.reload(); await expect(dashboard.getByText('2 sessions', { exact: true })).toBeVisible();
+    await page.reload(); await expect(dashboard.getByRole('img', { name: '2 sessions', exact: true })).toBeVisible();
     await dashboard.getByRole('button', { name: 'Back to conversation' }).click();
     await expect(page.getByRole('group', { name: 'Parent sessions' })).toContainText('Synthetic inventory');
     expect(sockets.every(url => new URL(url).port === String(server.info.port))).toBe(true);

@@ -115,6 +115,30 @@ test('steer reaching an idle child refuses explicitly and cannot start a cold tu
   await tick(); assert.equal(effects.length, 0); assert.ok(ws.frames.some(f => f.type === 'providerNotice' && f.error), 'explicit admission refusal');
 });
 
+test('pending input is tracked before provider admission finishes', async t => {
+  const { states: [parent, child], sockets: [, ws] } = fixture(t);
+  let finish;
+  const waiting = new Promise(resolve => { finish = resolve; });
+  child.runtime = { active: false, async send() { await waiting; }, dispose() {} };
+  ws.emit('message', Buffer.from(JSON.stringify({ type: 'send', text: 'Inventory input', agentToken: parent.agentToken })));
+  assert.equal(child.pendingInputs, 1, 'socket receipt is counted before the ordered handler runs');
+  await tick();
+  assert.ok(child.pendingInputs >= 1);
+  finish(); await tick();
+  assert.equal(child.pendingInputs, 0);
+});
+
+test('pending stop is tracked until the provider stop settles', async t => {
+  const { states: [parent, child], sockets: [, ws] } = fixture(t);
+  let finish;
+  const waiting = new Promise(resolve => { finish = resolve; });
+  child.runtime = { active: false, async stop() { await waiting; }, dispose() {} };
+  ws.emit('message', Buffer.from(JSON.stringify({ type: 'stop', agentToken: parent.agentToken })));
+  assert.equal(child.pendingInputs, 1);
+  await tick(); assert.equal(child.pendingInputs, 1);
+  finish(); await tick(); assert.equal(child.pendingInputs, 0);
+});
+
 test('authorized selection metadata uses the child binding rather than the caller provider', async t => {
   const { states: [parent, child], sockets: [ws], store, workspace } = fixture(t);
   const id = 'codex:' + randomUUID();
@@ -142,6 +166,112 @@ test('both configuration names retain the same owner authorization', async t => 
     await handleAgentCommand(ws, { getClientState: () => parent }, request, store, () => {});
     assert.equal(ws.frames.at(-1).ok, true); revision++;
   }
+});
+
+test('secondary supervisor updates only the directly linked worker metadata', async t => {
+  const { channel, states: [supervisor, child, primary], sockets: [otherSocket, ws], store, workspace, effects } = fixture(t);
+  const goal = 'secondary-' + randomUUID();
+  const review = 'review-' + randomUUID();
+  store.link(primary.sessionId, review, 'reviews', [{ id: review, providerId: 'claude', role: 'review', title: 'Review', workspace, company: 'inventory', goal, createdAt: 1, updatedAt: 1 }]);
+  const data = { version: 1, goal: { title: 'Inventory', status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 }, reviewCycles: [],
+    orchestratorConfiguration: { sessionId: primary.sessionId },
+    workers: { work: { sessionId: child.sessionId, providerId: 'claude', role: 'work', title: 'Inventory', workspace, model: '', effort: '', profile: 'normal' },
+      review: { sessionId: review, providerId: 'claude', role: 'review', title: 'Review', workspace, model: '', effort: '', profile: 'normal' } } };
+  store.updateScope('inventory', goal, data, 0);
+  await handleAgentCommand(ws, channel, { type: 'reserveAgentTurn', requestId: 'reserve', company: 'inventory', goal, key: 'work', agentToken: supervisor.agentToken }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, true);
+  child.runtime.active = false;
+  child.cliDone = true;
+  ws.emit('message', Buffer.from(JSON.stringify({ type: 'configureSession', requestId: 'configure', providerId: 'claude', model: 'inventory-model', effort: '', agentToken: supervisor.agentToken })));
+  await tick(); await tick();
+  assert.ok(ws.frames.some(frame => frame.type === 'sessionConfigured' && frame.requestId === 'configure'));
+  const update = { type: 'updateAgentScope', requestId: 'metadata', company: 'inventory', goal, agentToken: supervisor.agentToken, expectedRevision: 1,
+    data: { ...data, workers: { ...data.workers, work: { ...data.workers.work, model: 'inventory-model' } } } };
+  await handleAgentCommand(ws, channel, update, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, true);
+  assert.equal(store.readScope('inventory', goal).data.workers.work.model, 'inventory-model');
+  const unchanged = store.readScope('inventory', goal);
+  let publications = 0;
+  const unsubscribe = store.onChange(() => publications++);
+  await handleAgentCommand(ws, channel, { ...update, expectedRevision: unchanged.revision, data: unchanged.data }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, true, 'unchanged repeated metadata is accepted');
+  assert.deepEqual(store.readScope('inventory', goal), unchanged);
+  assert.equal(publications, 0);
+  await handleAgentCommand(otherSocket, channel, { ...update, expectedRevision: unchanged.revision, data: unchanged.data }, store, () => {});
+  assert.equal(otherSocket.frames.at(-1).ok, false, 'another socket cannot use the reservation');
+  await handleAgentCommand(ws, channel, { ...update, expectedRevision: unchanged.revision - 1, data: unchanged.data }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, false, 'no-op still checks the scope revision');
+  channel.setBrowsing(ws, true, review);
+  await handleAgentCommand(ws, channel, { ...update, expectedRevision: unchanged.revision, data: unchanged.data }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, false, 'browsing a different session cannot use the reservation');
+  channel.setBrowsing(ws, false);
+  assert.deepEqual(store.readScope('inventory', goal), unchanged);
+  assert.equal(publications, 0);
+  unsubscribe();
+  child.runtime = { active: true, async send(_input, admission) { if (admission.valid()) { admission.admitted(); effects.push('send'); } }, dispose() {} };
+  ws.emit('message', Buffer.from(JSON.stringify({ type: 'send', text: 'Inventory update', agentToken: supervisor.agentToken })));
+  await tick();
+  assert.equal(effects.filter(effect => effect === 'send').length, 1);
+  const repeated = store.readScope('inventory', goal);
+  let repeatedPublications = 0;
+  const off = store.onChange(() => repeatedPublications++);
+  await handleAgentCommand(ws, channel, { ...update, expectedRevision: repeated.revision, data: repeated.data }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, true);
+  assert.deepEqual(store.readScope('inventory', goal), repeated);
+  assert.equal(repeatedPublications, 0);
+  off();
+  ws.emit('message', Buffer.from(JSON.stringify({ type: 'send', text: 'Second inventory update', agentToken: supervisor.agentToken })));
+  await tick();
+  assert.equal(effects.filter(effect => effect === 'send').length, 2);
+  const before = store.readScope('inventory', goal);
+  for (const changed of [
+    { ...before.data, goal: { ...before.data.goal, title: 'Other' } },
+    { ...before.data, orchestratorConfiguration: { sessionId: supervisor.sessionId } },
+    { ...before.data, workers: { ...before.data.workers, work: { ...before.data.workers.work, sessionId: primary.sessionId } } },
+    { ...before.data, workers: { ...before.data.workers, review: { ...before.data.workers.review, title: 'Other' } } },
+  ]) {
+    await handleAgentCommand(ws, channel, { ...update, expectedRevision: before.revision, data: changed }, store, () => {});
+    assert.equal(ws.frames.at(-1).ok, false);
+    assert.deepEqual(store.readScope('inventory', goal), before);
+  }
+  await handleAgentCommand(ws, channel, { ...update, agentToken: child.agentToken, expectedRevision: before.revision, data: { ...before.data, workers: { ...before.data.workers, work: { ...before.data.workers.work, title: 'Foreign change' } } } }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, false);
+  assert.deepEqual(store.readScope('inventory', goal), before);
+  store.link(supervisor.sessionId, review, 'reviews');
+  await handleAgentCommand(ws, channel, { ...update, expectedRevision: before.revision, data: { ...before.data, workers: { ...before.data.workers, review: { ...before.data.workers.review, title: 'Review change' } } } }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, false, 'Work reservation does not authorize Review metadata');
+  assert.deepEqual(store.readScope('inventory', goal), before);
+  await handleAgentCommand(ws, channel, { ...update, expectedRevision: before.revision, data: { ...before.data, workers: { work: { ...before.data.workers.work, title: 'Work change' }, review: { ...before.data.workers.review, title: 'Review change' } } } }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, false);
+  assert.deepEqual(store.readScope('inventory', goal), before);
+  store.unlink(supervisor.sessionId, review, 'reviews');
+  store.unlink(supervisor.sessionId, child.sessionId, 'delegates');
+  await handleAgentCommand(ws, channel, { ...update, expectedRevision: before.revision, data: before.data }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, false, 'no-op requires a current direct link');
+  await handleAgentCommand(ws, channel, { ...update, expectedRevision: before.revision, data: { ...before.data, workers: { ...before.data.workers, work: { ...before.data.workers.work, title: 'Changed' } } } }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, false);
+  assert.deepEqual(store.readScope('inventory', goal), before);
+  await handleAgentCommand(ws, channel, { ...update, agentToken: primary.agentToken, expectedRevision: before.revision, data: { ...before.data, goal: { ...before.data.goal, title: 'Primary update' } } }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, true);
+  const updated = store.readScope('inventory', goal);
+  await handleAgentCommand(ws, channel, { ...update, agentToken: undefined, expectedRevision: updated.revision, data: { ...updated.data, goal: { ...updated.data.goal, title: 'Operator update' } } }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, true);
+});
+
+test('secondary metadata cannot change a different directly linked worker than its reservation', async t => {
+  const { channel, states: [supervisor, child, primary], sockets: [, ws], store, workspace } = fixture(t);
+  const goal = 'reserved-' + randomUUID(), review = 'review-' + randomUUID();
+  store.link(supervisor.sessionId, review, 'reviews', [{ id: review, providerId: 'claude', role: 'review', title: 'Review', workspace, company: 'inventory', goal, createdAt: 1, updatedAt: 1 }]);
+  const binding = (sessionId, role) => ({ sessionId, providerId: 'claude', role, title: role, workspace, model: '', effort: '', profile: 'normal' });
+  const data = { version: 1, goal: { title: 'Inventory', status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 }, reviewCycles: [], orchestratorConfiguration: { sessionId: primary.sessionId }, workers: { work: binding(child.sessionId, 'work'), review: binding(review, 'review') } };
+  store.updateScope('inventory', goal, data, 0);
+  await handleAgentCommand(ws, channel, { type: 'reserveAgentTurn', requestId: 'reserve', company: 'inventory', goal, key: 'work', agentToken: supervisor.agentToken }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, true);
+  const before = store.readScope('inventory', goal);
+  const altered = { ...before.data, workers: { ...before.data.workers, review: { ...before.data.workers.review, title: 'Changed' } } };
+  await handleAgentCommand(ws, channel, { type: 'updateAgentScope', requestId: 'metadata', company: 'inventory', goal, agentToken: supervisor.agentToken, expectedRevision: before.revision, data: altered }, store, () => {});
+  assert.equal(ws.frames.at(-1).ok, false);
+  assert.deepEqual(store.readScope('inventory', goal), before);
 });
 test('native admission rechecks authority after an awaited validation/unlink', async t => {
   const { states: [parent, child], store } = fixture(t), { CodexSession } = require('../out/backend/providers/codex');

@@ -19,7 +19,7 @@ test('dashboard group heading preserves UTF-8 punctuation', async ({ page }) => 
   await openPreview(page);
   await page.getByRole('button', { name: 'Table', exact: true }).click();
   await expect.poll(() => page.locator('td[data-label="Scope and parents"]').first().evaluate(element => [...element.childNodes].filter(child => child.nodeType === Node.TEXT_NODE).map(child => child.textContent).join(''))).toBe('inventory · stock');
-  await page.getByText('Filters', { exact: true }).click();
+  await page.getByLabel('Filters', { exact: true }).click();
   await expect(page.getByText('3 matches · 0 context', { exact: true })).toBeVisible();
 });
 
@@ -80,7 +80,7 @@ test('frame counts follow filters and scope', async ({ page }) => {
   const region = page.getByRole('region', { name: 'Experimental agent flow' });
   await expect(region.getByLabel('1 active, 2 needs input')).toHaveCount(2);
   await expect(region.getByLabel('1 active, 1 needs input')).toHaveCount(2);
-  await page.getByText('Filters', { exact: true }).click(); await page.getByLabel('Status').selectOption('running');
+  await page.getByLabel('Filters', { exact: true }).click(); await page.getByLabel('Status').selectOption('running');
   await expect(region.getByLabel('1 active, 0 needs input')).toHaveCount(4);
 });
 

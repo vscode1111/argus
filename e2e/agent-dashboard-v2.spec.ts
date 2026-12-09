@@ -34,10 +34,10 @@ test('a bridge reconnect attempt keeps the mocked dashboard', async ({ page }) =
   page.on('console', message => { if (message.text().startsWith('[argus-ws] reconnecting')) reconnects++; });
   await page.goto('/?mock=1&view=agents'); await expect.poll(async () => (await requests(page)).filter(m => m.type === 'getAgentGraph').length).toBeGreaterThan(0); await sync(page, largeGraph());
   const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
-  await expect(dashboard).toContainText('208 sessions');
+  await expect(dashboard.getByRole('img', { name: '208 sessions', exact: true })).toBeVisible();
   const before = reconnects;
   await expect.poll(() => reconnects, { timeout: 12000 }).toBeGreaterThan(before);
-  await expect(dashboard).toContainText('208 sessions');
+  await expect(dashboard.getByRole('img', { name: '208 sessions', exact: true })).toBeVisible();
   expect((await requests(page)).filter(m => m.type === 'getAgentGraph')).toHaveLength(1);
 });
 
@@ -45,12 +45,12 @@ test('direct tablet entry groups the large graph and exposes controls', async ({
   await page.goto('/?mock=1&view=agents'); await expect.poll(async () => (await requests(page)).filter(m => m.type === 'getAgentGraph').length).toBeGreaterThan(0); await sync(page, largeGraph());
   const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
   await expect(dashboard.getByRole('region', { name: 'Grouped overview' })).toBeVisible();
-  await expect(dashboard).toContainText('208 sessions');
+  await expect(dashboard.getByRole('img', { name: '208 sessions', exact: true })).toBeVisible();
   await expect(dashboard.getByRole('button', { name: /needs input/i })).toBeVisible();
   if (process.env.ARGUS_DASHBOARD_CAPTURE) await page.screenshot({ path: path.join(process.env.ARGUS_DASHBOARD_CAPTURE, 'tablet-overview.png') });
   await dashboard.getByRole('region', { name: 'Grouped overview' }).getByText('inventory', { exact: true }).click();
   await expect(dashboard.getByRole('region', { name: 'Grouped overview' }).getByText('stock', { exact: true })).toBeVisible();
-  await dashboard.getByText('Filters', { exact: true }).click();
+  await dashboard.getByLabel('Filters', { exact: true }).click();
   await expect(dashboard.getByRole('combobox', { name: 'Company' })).toBeVisible();
   await dashboard.getByRole('button', { name: 'Table', exact: true }).click();
   await expect(dashboard.getByRole('table')).toBeVisible();
@@ -67,7 +67,7 @@ test('conversation entry focuses its branch and input indicator opens an actiona
   await expect(dashboard.locator('[data-node-id]')).toHaveCount(3);
   expect(parseInt((await dashboard.getByLabel('Diagram zoom').textContent()) || '0', 10)).toBeGreaterThanOrEqual(70);
   if (process.env.ARGUS_DASHBOARD_CAPTURE) await page.screenshot({ path: path.join(process.env.ARGUS_DASHBOARD_CAPTURE, 'tablet-focused.png') });
-  await dashboard.getByText('Filters', { exact: true }).click();
+  await dashboard.getByLabel('Filters', { exact: true }).click();
   await dashboard.getByRole('combobox', { name: 'Status' }).selectOption('needs-input');
   await expect(dashboard.locator('[data-node-id="child"]')).toBeVisible();
   await expect(dashboard.locator('[data-node-id="item-0"]')).toHaveCount(0);
@@ -75,7 +75,7 @@ test('conversation entry focuses its branch and input indicator opens an actiona
   await expect(dashboard.locator('[data-node-id="child"]')).toHaveCount(0);
   await expect(dashboard.locator('[data-node-id="parent"]')).toBeVisible();
   await dashboard.getByRole('combobox', { name: 'Status' }).selectOption('');
-  await dashboard.getByText('Filters', { exact: true }).click();
+  await dashboard.getByLabel('Filters', { exact: true }).click();
   const transform = await dashboard.locator('[data-node-id="child"]').getAttribute('transform');
   await emit(page, { type: 'agentGraph', baseRevision: { epoch: 'inventory', seq: 1 }, revision: { epoch: 'inventory', seq: 2 }, upsert: { nodes: [{ ...largeGraph().nodes.find(n => n.id === 'child'), title: 'Stock worker revised' }], edges: [], scopes: [] }, remove: { nodes: [], edges: [], scopes: [] } });
   await expect(dashboard.locator('[data-node-id="child"]')).toHaveAttribute('transform', transform!);
@@ -115,10 +115,17 @@ test('tablet toolbar leaves a larger usable canvas and wraps on narrow screens',
   const dashboard = page.getByRole('main', { name: 'Agent dashboard' }), canvas = dashboard.getByRole('application', { name: 'Agent diagram' });
   await expect(canvas).toBeVisible();
   for (const name of ['Back to conversation', 'Obligations', 'Company goals', 'Full overview', 'Table', 'Diagram', 'Zoom in', 'Zoom out', 'Fit all', 'Focus selected']) await expect(dashboard.getByRole('button', { name, exact: true })).toBeVisible();
+  for (const name of ['Zoom in', 'Zoom out', 'Fit all', 'Focus selected', 'Diagram help and legend']) {
+    const button = dashboard.getByRole('button', { name, exact: true });
+    await expect(button).toHaveAttribute('title', name);
+    await expect(button).toHaveText('');
+    await expect(button.locator('svg[aria-hidden="true"]')).toBeVisible();
+  }
+  await expect(dashboard.getByLabel('Diagram zoom')).toHaveText(/^\d+%$/);
   const height = await canvas.evaluate(el => el.getBoundingClientRect().height);
   console.log(JSON.stringify({ case: 'tablet-canvas', baselineHeight: 460.796875, height, gained: height - 460.796875 }));
   expect(height).toBeGreaterThanOrEqual(541);
-  const [searchBox, filtersBox, viewBox, pendingBox] = await Promise.all([dashboard.getByLabel('Search title').boundingBox(), dashboard.getByText('Filters', { exact: true }).boundingBox(), dashboard.getByRole('button', { name: 'Table', exact: true }).boundingBox(), dashboard.getByRole('button', { name: /^\? \d+ needs input$/ }).boundingBox()]);
+  const [searchBox, filtersBox, viewBox, pendingBox] = await Promise.all([dashboard.getByLabel('Search title').boundingBox(), dashboard.getByLabel('Filters', { exact: true }).boundingBox(), dashboard.getByRole('button', { name: 'Table', exact: true }).boundingBox(), dashboard.getByRole('button', { name: /^\? \d+ needs input$/ }).boundingBox()]);
   expect(Math.max(searchBox!.y, filtersBox!.y, viewBox!.y, pendingBox!.y) - Math.min(searchBox!.y, filtersBox!.y, viewBox!.y, pendingBox!.y)).toBeLessThan(8);
   const zoom = dashboard.getByRole('button', { name: 'Zoom in' });
   const [canvasBox, zoomBox] = await Promise.all([canvas.boundingBox(), zoom.boundingBox()]);

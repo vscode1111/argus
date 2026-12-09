@@ -7,6 +7,7 @@ import { SessionHistoryModal } from './components/SessionHistoryModal';
 import { OrchestratorGoalsModal } from './components/OrchestratorGoalsModal';
 import { AgentConnections } from './components/AgentConnections';
 import { AgentDashboard } from './components/AgentDashboard';
+import { GoalsIcon } from './components/shared/icons';
 import { useAgentGraph } from './hooks/useAgentGraph';
 import { TranscriptTarget } from './contexts/TranscriptTarget';
 import { AccountUsageModal } from './components/AccountUsageModal';
@@ -727,9 +728,7 @@ function AppInner() {
             </svg>
           </button>}
           <button className="btn-icon" title="Company goals" aria-label="Company goals" onClick={() => setGoalsOpen(true)}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="9" /><path d="M8 12l3 3 5-6" />
-            </svg>
+            <GoalsIcon />
           </button>
         </>
       )}

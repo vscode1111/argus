@@ -6,7 +6,7 @@ test('dashboard filters locally, retains all parents and closes hidden selection
   value.nodes.push({ ...node('dispatch', 'Dispatch verification with a complete descriptive title'), company: 'dispatch', goal: 'routes', live: false, status: null } as any);
   await sync(page, value); await page.getByRole('button', { name: 'Agent dashboard', exact: true }).click();
   const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
-  await dashboard.getByRole('button', { name: 'Table', exact: true }).click(); await dashboard.getByText('Filters', { exact: true }).click();
+  await dashboard.getByRole('button', { name: 'Table', exact: true }).click(); await dashboard.getByLabel('Filters', { exact: true }).click();
   await expect(dashboard).toContainText('4 matches'); await expect(dashboard).toContainText('Unknown');
   await dashboard.getByRole('combobox', { name: 'Company', exact: true }).selectOption('dispatch');
   await dashboard.getByRole('combobox', { name: 'Goal', exact: true }).selectOption('routes');
@@ -36,7 +36,39 @@ test('browser view entry, exit and history preserve session opening and shared g
   await setup(page); await sync(page);
   await page.getByRole('button', { name: 'Agent dashboard', exact: true }).click();
   await expect(page).toHaveURL(/view=agents/);
-  await page.getByRole('button', { name: 'Company goals', exact: true }).click();
+  const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
+  for (const name of ['Back to conversation', 'Obligations', 'Company goals']) {
+    const button = dashboard.getByRole('button', { name, exact: true });
+    await expect(button).toHaveAttribute('title', name);
+    await expect(button).toHaveText('');
+    await expect(button.locator('svg[aria-hidden="true"]')).toBeVisible();
+  }
+  for (const name of ['Full overview', 'Table', 'Diagram']) {
+    const button = dashboard.getByRole('button', { name, exact: true });
+    await expect(button).toHaveAttribute('title', name);
+    await expect(button).toHaveText('');
+    await expect(button.locator('svg[aria-hidden="true"]')).toBeVisible();
+  }
+  const filters = dashboard.getByLabel('Filters', { exact: true });
+  await expect(filters).toHaveAttribute('title', 'Filters');
+  await expect(filters).toHaveText('');
+  await filters.press('Enter');
+  await expect(dashboard.getByRole('combobox', { name: 'Company', exact: true })).toBeVisible();
+  await filters.press('Space');
+  await expect(dashboard.getByRole('combobox', { name: 'Company', exact: true })).toBeHidden();
+  const search = dashboard.getByRole('searchbox', { name: 'Search title' });
+  await expect(search.locator('..').locator('svg[aria-hidden="true"]')).toBeVisible();
+  await expect(search.locator('..')).toHaveText('');
+  const count = dashboard.getByRole('img', { name: '3 sessions' });
+  await expect(count).toHaveAttribute('title', '3 sessions');
+  await expect(count).toHaveText('3');
+  await expect(count.locator('svg[aria-hidden="true"]')).toBeVisible();
+  const obligations = dashboard.getByRole('button', { name: 'Obligations', exact: true });
+  await obligations.press('Enter');
+  await expect(obligations).toHaveAttribute('aria-expanded', 'true');
+  await obligations.press('Space');
+  await expect(obligations).toHaveAttribute('aria-expanded', 'false');
+  await dashboard.getByRole('button', { name: 'Company goals', exact: true }).press('Enter');
   await expect(page.getByRole('dialog', { name: 'Company goals' })).toContainText('Inventory delivery');
   await page.getByRole('button', { name: 'Close', exact: true }).click();
   await page.getByRole('button', { name: 'Table', exact: true }).click();

@@ -139,7 +139,7 @@ test.describe('browse past session during active streaming (integration)', () =>
   test('token counts are non-zero after returning to a live session', { tag: ["@claude", "@claude-live"] }, async ({ page }) => {
     // Regression for: replaySnapshot sent thinking_start which reset liveTokens to
     // undefined, but no token_update followed to restore the accumulated counts.
-    // Returning to a streaming session showed "0 in / 0 out" (or nothing) in the
+    // Returning to a streaming session showed zero counts (or nothing) in the
     // StreamingTimer even though the turn had been running for tens of seconds.
     // Fix: handleResumeSession sends token_update with stored liveInputTokens and
     // the current completedOutputTokens + liveOutputChars/4 estimate immediately
@@ -160,13 +160,13 @@ test.describe('browse past session during active streaming (integration)', () =>
     const sessionBId = new URL(page.url()).searchParams.get('session')!;
 
     // 3. Wait until the live timer shows both token counts. StreamingTimer renders
-    //    "<n> in / <m> out" only when input AND output are non-zero, so this waits on
+    //    "<n> ↓ <m> ↑" only when input AND output are non-zero, so this waits on
     //    exactly the precondition the test needs: s.liveInputTokens > 0 and
     //    s.liveOutputChars > 0 on the server before we browse away. (Waiting for a
     //    ThinkingBlock instead was model-dependent - whether the model emits thinking
     //    text at all is its choice, so the block sometimes never appeared.)
     const liveTimer = page.locator('[class*="responseTime"]').last();
-    await expect(liveTimer).toContainText(/\d\s+in\s*\/\s*[\d,\s]+out/, { timeout: 30_000 });
+    await expect(liveTimer).toContainText(/\d\s+↓\s+\d[\d,\s]*↑/, { timeout: 30_000 });
 
     // 4. Browse to session A while session B is still streaming.
     const hist1 = await openHistoryModal(page);
@@ -194,10 +194,9 @@ test.describe('browse past session during active streaming (integration)', () =>
     expect(isLive, 'the foreground command must keep the turn live through the browse').toBe(true);
 
     const timer = page.locator('[class*="responseTime"]').last();
-    await expect(timer).toContainText('in /', { timeout: 15_000 });
-    await expect(timer).toContainText('out');
+    await expect(timer).toContainText(/\d\s+↓\s+\d[\d,\s]*↑/, { timeout: 15_000 });
     const timerText = await timer.textContent() ?? '';
-    const m = timerText.match(/(\d[\d\s,]*)\s+in\s*\/\s*(\d[\d\s,]*)\s+out/);
+    const m = timerText.match(/(\d[\d\s,]*)\s+↓\s+(\d[\d\s,]*)\s+↑/);
     expect(m).not.toBeNull();
     const inVal  = parseInt((m![1] ?? '0').replace(/[\s,]/g, ''), 10);
     const outVal = parseInt((m![2] ?? '0').replace(/[\s,]/g, ''), 10);

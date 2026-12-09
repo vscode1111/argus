@@ -2,11 +2,13 @@ import { canonicalSessionId } from '../shared/sessionId';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
-import { graphNode, graphRole, scopeDocument, sessionId, name, integer, kinds, choice, workspaceIdentity, record, fields, bounded, type GraphNode, type ScopeDocument, type EdgeKind } from './agentGraphValidation';
+import { graphNode, graphRole, scopeDocument, sessionId, name, integer, kinds, choice, workspaceIdentity, record, fields, bounded, type GraphNode, type ScopeDocument, type EdgeKind, type WorkerBinding } from './agentGraphValidation';
 import { previewTransfer, type TransferPreviewRequest, type TransferSnapshot } from './agentTransferPreview';
+import { TransferRefusal } from './agentTransferOperator';
 import { transferReceiptInTransaction, type TransferReceiptRequest } from './agentTransferReceipt';
 import { transferAuthorityInTransaction } from './agentTransferAuthority';
 import { transferLedgerInTransaction } from './agentTransferLedger';
+import { verifyTargetObservation, type TargetObservation } from './agentTransferTargetProof';
 export type { GraphNode, ScopeDocument, EdgeKind } from './agentGraphValidation';
 type SQL = string | number | null;
 export interface Database { exec(sql: string): void; close(): void; prepare(sql: string): { run(...args: SQL[]): unknown; get(...args: SQL[]): unknown; all(...args: SQL[]): unknown[] } }
@@ -67,6 +69,8 @@ export function canonicalGraph(graph: StoredGraph): StoredGraph {
 }
 export class AgentGraph {
   private listeners = new Set<() => void>();
+  private runtimeGuard?: () => void;
+  setRuntimeGuard(guard: () => void): void { this.runtimeGuard = guard; }
   constructor(readonly file: string, private readonly options: { experimentalDisposableWriterGate?: boolean } = {}) {
     if (options.experimentalDisposableWriterGate && !fs.statSync(file).isFile()) throw Error('experimental_writer_gate_unavailable');
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -87,6 +91,9 @@ export class AgentGraph {
         );
         CREATE TABLE IF NOT EXISTS graph_super_registration (
           company TEXT PRIMARY KEY, sessionId TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE IF NOT EXISTS graph_transfer_enrollment (
+          sessionId TEXT PRIMARY KEY
         );`);
       if (this.options.experimentalDisposableWriterGate) { this.experimentalGate(db, false); db.exec('COMMIT'); }
       } catch (error) { if (this.options.experimentalDisposableWriterGate) db.exec('ROLLBACK'); throw error; }
@@ -104,6 +111,7 @@ export class AgentGraph {
     if (Number(changed.changes) !== 1) throw Error('experimental_writer_gate_unavailable');
   }
   private database<T>(run: (db: Database) => T, readOnly = false): T {
+    this.runtimeGuard?.();
     const db = new DatabaseSync(this.file, { readOnly }); try { db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;'); return run(db); } finally { db.close(); }
   }
   private read(db: Database): StoredGraph {
@@ -135,10 +143,20 @@ export class AgentGraph {
     return graph;
   }
   onChange(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
-  private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void, afterPersist?: () => void): T {
+  private publishChange(): void {
+    let failure: unknown;
+    let failed = false;
+    for (const listener of this.listeners) {
+      try { listener(); } catch (error) { if (!failed) { failed = true; failure = error; } }
+    }
+    if (failed) throw failure;
+  }
+  private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void, afterPersist?: () => void, wrapRollback?: (error: unknown) => Error): T {
     let changed = false;
     const value = this.database(db => {
-      db.exec('BEGIN IMMEDIATE'); try {
+      db.exec('BEGIN IMMEDIATE');
+      let committing = false;
+      try {
         this.experimentalGate(db, true);
         const graph = this.read(db), before = JSON.stringify(graph); const result = run(graph, db);
         checkGraphLimits(graph);
@@ -150,17 +168,37 @@ export class AgentGraph {
           for (const scope of graph.scopes) db.prepare('INSERT INTO graph_scopes VALUES (?,?,?)').run(scope.company, scope.goal, JSON.stringify(scope));
           db.exec('UPDATE graph_meta SET revision=revision+1');
         }
-        afterPersist?.(); this.experimentalGate(db, false); db.exec('COMMIT'); return result;
-      } catch (error) { db.exec('ROLLBACK'); throw error; }
+        afterPersist?.();
+        this.experimentalGate(db, false);
+        committing = true;
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw !committing && wrapRollback ? wrapRollback(error) : error;
+      }
     });
-    if (changed) for (const listener of this.listeners) listener(); return value;
+    if (changed) this.publishChange();
+    return value;
+  }
+  readTransferReceipt(storeId: string, operationId: string): unknown | null {
+    bounded(storeId, 128); bounded(operationId, 128);
+    if (!/^[A-Za-z0-9_-]+$/.test(operationId)) throw Error('graph_transfer_invalid_operation');
+    return this.database(db => {
+      const meta = db.prepare('SELECT store_id FROM graph_meta WHERE singleton=1').get() as { store_id: string } | undefined;
+      if (!meta || meta.store_id !== storeId) throw Error('graph_transfer_store_conflict');
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='graph_transfer_receipts'").get()) return null;
+      const row = db.prepare('SELECT result FROM graph_transfer_receipts WHERE operation_id=?').get(operationId) as { result: string } | undefined;
+      return row ? JSON.parse(row.result) : null;
+    }, true);
   }
   /** Internal proof only: responsibilities must match the revalidated worker set; no public route uses this. */
-  transferTransaction(input: TransferPreviewRequest, digest: string, receipt: TransferReceiptRequest, responsibilities: { workerId: string; generation: number }[], fault?: 'after-persist'): { replayed: boolean; result: unknown } {
+  transferTransaction(input: TransferPreviewRequest, digest: string, receipt: TransferReceiptRequest, responsibilities: { workerId: string; generation: number }[], fault?: 'after-persist', admit?: () => void): { replayed: boolean; result: unknown } {
     if (!Array.isArray(responsibilities) || responsibilities.some(item => !item || typeof item !== 'object' || Object.keys(item).sort().join(',') !== 'generation,workerId' || typeof item.workerId !== 'string' || !Number.isSafeInteger(item.generation) || item.generation < 1)) throw Error('graph_transfer_invalid_responsibilities');
     if (fault !== undefined && fault !== 'after-persist') throw Error('graph_transfer_invalid_fault');
     if (receipt.storeId !== input.storeId || receipt.storeRevision !== input.storeRevision || receipt.company !== input.company || receipt.goal !== input.goal || receipt.scopeRevision !== input.scopeRevision || receipt.requestJson !== JSON.stringify({ input, digest, responsibilities })) throw Error('graph_transfer_receipt_mismatch');
     return this.write((graph, db) => transferReceiptInTransaction(db, receipt, () => {
+      admit?.();
       const preview = previewTransfer(this.transferSnapshotInTransaction(db, graph), input);
       if (preview.digest !== digest) throw Error('graph_transfer_preview_mismatch');
       const selected = new Set(preview.workers.map(worker => worker.binding.sessionId!));
@@ -193,6 +231,39 @@ export class AgentGraph {
       return { digest, selection: input.selection };
     }), undefined, fault === 'after-persist' ? () => { throw Error('graph_transfer_injected_failure'); } : undefined);
   }
+  /** Local idle-only composition; callers must supply a synchronous runtime admission check. */
+  transferIdleTransaction(input: TransferPreviewRequest, digest: string, receipt: TransferReceiptRequest, admit: (binding: WorkerBinding) => void, enrollment?: TargetObservation): { replayed: boolean; result: unknown } {
+    if (input.selection === 'all' || typeof admit !== 'function') throw Error('graph_transfer_selection_required');
+    if (receipt.storeId !== input.storeId || receipt.storeRevision !== input.storeRevision || receipt.company !== input.company || receipt.goal !== input.goal || receipt.scopeRevision !== input.scopeRevision || receipt.requestJson !== JSON.stringify({ input, digest, ...(enrollment && { enrollmentFingerprint: enrollment.fingerprint }) })) throw Error('graph_transfer_receipt_mismatch');
+    let selected: WorkerBinding | undefined;
+    return this.write((graph, db) => transferReceiptInTransaction(db, receipt, () => {
+      if (enrollment) {
+        verifyTargetObservation(enrollment, enrollment.roots);
+        if (enrollment.identity.id !== input.target.id || enrollment.identity.providerId !== input.target.providerId || workspaceIdentity(enrollment.identity.workspace) !== workspaceIdentity(input.target.workspace)) throw Error('graph_transfer_identity_conflict');
+      }
+      const preview = previewTransfer(this.transferSnapshotInTransaction(db, graph), input, enrollment);
+      if (preview.digest !== digest || preview.workers.length !== 1) throw Error('graph_transfer_preview_mismatch');
+      selected = preview.workers[0].binding;
+      admit(selected);
+      const authorityTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='graph_transfer_authority'").get();
+      const routeTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='transfer_report_routes'").get();
+      if (authorityTable && db.prepare('SELECT 1 FROM graph_transfer_authority WHERE company=? AND goal=? AND responsibility=?').get(input.company, input.goal, selected.sessionId!)
+        || routeTable && db.prepare('SELECT 1 FROM transfer_report_routes WHERE scope=? AND worker=?').get(`${input.company}/${input.goal}`, selected.sessionId!)) throw Error('graph_transfer_ledger_conflict');
+      if (preview.targetEnrollment) {
+        this.nodes(graph, [{ id: preview.target.id, providerId: preview.target.providerId, role: 'orchestrator', title: '', company: preview.company, goal: preview.goal, workspace: preview.target.workspace, createdAt: 0, updatedAt: 0 }]);
+        db.prepare('INSERT OR IGNORE INTO graph_transfer_enrollment VALUES (?)').run(preview.target.id);
+      }
+      for (const old of preview.workers[0].edges) {
+        const index = graph.edges.findIndex(edge => edge.id === old.id);
+        if (index < 0) throw Error('graph_transfer_edge_conflict');
+        const [removed] = graph.edges.splice(index, 1);
+        const replacement = this.edge(graph, input.target.id, removed.to, removed.kind);
+        Object.assign(replacement, { createdAt: removed.createdAt, push: removed.push, forward: removed.forward, reverse: removed.reverse });
+      }
+      return { digest, selection: input.selection };
+    }), () => { if (selected) { admit(selected); if (enrollment) verifyTargetObservation(enrollment, enrollment.roots); } },
+    undefined, error => new TransferRefusal(error));
+  }
   private nodes(graph: StoredGraph, values: unknown[]) {
     if (values.length > 1000) throw Error('graph_limit');
     for (const value of values) {
@@ -212,7 +283,7 @@ export class AgentGraph {
     this.write((graph, db) => {
       const node = graph.nodes.find(candidate => candidate.id === id);
       const registered = this.superRegistrations(db).some(row => row.company === company && row.sessionId === id);
-      if (!node || (node.role !== 'orchestrator' && !registered) ||
+      if (!node || (!registered && !!db.prepare('SELECT 1 FROM graph_transfer_enrollment WHERE sessionId=?').get(id)) || (node.role !== 'orchestrator' && !registered) ||
         !isCompanyCoordinator(graph, node, company) || this.archivedWorkerIds(db).has(id) ||
         node.providerId !== providerId || workspaceIdentity(node.workspace) !== workspaceIdentity(workspace)) {
         throw Error('graph_super_registration_forbidden');
@@ -224,6 +295,10 @@ export class AgentGraph {
   isRegisteredSuper(id: string): boolean {
     id = sessionId(id);
     return this.database(db => !!db.prepare('SELECT 1 FROM graph_super_registration WHERE sessionId=?').get(id), true);
+  }
+  isTransferEnrolled(id: string): boolean {
+    id = sessionId(id);
+    return this.database(db => !!db.prepare('SELECT 1 FROM graph_transfer_enrollment WHERE sessionId=?').get(id), true);
   }
   superTargets(): Map<string, GraphNode> {
     return this.database(db => {
@@ -352,7 +427,7 @@ export class AgentGraph {
         return value;
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     });
-    for (const listener of this.listeners) listener();
+    this.publishChange();
     return result;
   }
   archiveScope(company: string, goal: string, admitted: (scope: GraphScope, graph: StoredGraph, archived: () => ReadonlySet<string>) => string | null): ArchivedScopeKey {
@@ -436,8 +511,15 @@ export class AgentGraph {
     const scope: GraphScope = { company, goal, owned: true, revision: expected + 1, receipt: receipt ?? previous?.receipt ?? null, data };
     graph.scopes = graph.scopes.filter(s => s !== previous); graph.scopes.push(scope); return scope;
   }
-  updateScope(company: string, goal: string, value: unknown, expectedRevision: number): GraphScope {
-    return this.write((graph, db) => this.scope(graph, db, company, goal, value, expectedRevision));
+  updateScope(company: string, goal: string, value: unknown, expectedRevision: number, admit?: (graph: StoredGraph) => boolean | void): GraphScope {
+    return this.write((graph, db) => {
+      if (admit?.(graph)) {
+        const current = graph.scopes.find(scope => scope.company === company && scope.goal === goal);
+        if (!current || current.revision !== integer(expectedRevision)) throw Error('graph_revision_conflict');
+        return current;
+      }
+      return this.scope(graph, db, company, goal, value, expectedRevision);
+    });
   }
   importSnapshot(input: { company: string; goal: string; data: ScopeDocument; nodes: GraphNode[]; receipt: string }, check: () => void) {
     if (!/^[a-f0-9]{64}$/.test(input.receipt)) throw Error('invalid_graph_receipt');

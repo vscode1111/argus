@@ -25,7 +25,7 @@ function stablePrefix(file: string) {
     const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
     const after = fs.fstatSync(fd, { bigint: true }), current = regular(file);
     if (JSON.stringify(stamp(opened)) !== JSON.stringify(stamp(after)) || JSON.stringify(stamp(after)) !== JSON.stringify(stamp(current)) || read !== buffer.length) throw Error('target_proof_changed');
-    return { stamp: stamp(after), bytes: buffer };
+    return { identity: [after.dev, after.ino, after.birthtimeNs].map(String), bytes: buffer };
   } finally { fs.closeSync(fd); }
 }
 function candidates(root: string, matches: (name: string) => boolean, optional: boolean): string[] {
@@ -45,8 +45,8 @@ function candidates(root: string, matches: (name: string) => boolean, optional: 
   return found;
 }
 function metadata(bytes: Buffer, provider: TargetIdentity['providerId'], nativeId: string, workspace: string) {
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes), lines = text.split(/\r?\n/);
-  if (bytes.length === HEADER_LIMIT && !text.endsWith('\n')) lines.pop();
+  const complete = bytes.length === HEADER_LIMIT ? bytes.subarray(0, bytes.lastIndexOf(10) + 1) : bytes;
+  const lines = new TextDecoder('utf-8', { fatal: true }).decode(complete).split(/\r?\n/);
   for (const line of lines) {
     if (!line) continue;
     let value: Record<string, unknown>; try { value = JSON.parse(line) as Record<string, unknown>; } catch { throw Error('target_proof_malformed'); }
@@ -57,7 +57,7 @@ function metadata(bytes: Buffer, provider: TargetIdentity['providerId'], nativeI
     if (provider === 'claude' && payload.sessionId !== undefined && (typeof payload.sessionId !== 'string' || payload.sessionId.toLowerCase() !== nativeId)) throw Error('target_proof_identity_mismatch');
     if (typeof payload.cwd === 'string' && path.isAbsolute(payload.cwd)) {
       if (normalized(payload.cwd) !== normalized(workspace)) throw Error('target_proof_identity_mismatch');
-      return;
+      return createHash('sha256').update(line).digest('hex');
     }
     if (provider === 'codex') throw Error('target_proof_malformed');
   }
@@ -74,8 +74,8 @@ export function captureTargetObservation(value: TargetIdentity, roots: Roots): T
   const matches = value.providerId === 'claude' ? (name: string) => name.toLowerCase() === `${nativeId}.jsonl` : (name: string) => name.toLowerCase().startsWith('rollout-') && name.toLowerCase().endsWith(`-${nativeId}.jsonl`);
   const files = value.providerId === 'claude' ? candidates(paths.projectsRoot, matches, false) : [...candidates(path.join(paths.codexHome, 'sessions'), matches, true), ...candidates(path.join(paths.codexHome, 'archived_sessions'), matches, true)];
   if (files.length !== 1) throw Error('target_proof_ambiguous');
-  const native = stablePrefix(files[0]); metadata(native.bytes, value.providerId, nativeId, workspace);
-  let recordStamp: unknown = null;
+  const native = stablePrefix(files[0]);
+  const header = metadata(native.bytes, value.providerId, nativeId, workspace);
   if (value.providerId === 'codex') {
     const records = stablePrefix(paths.recordsFile);
     if (records.bytes.length === HEADER_LIMIT) throw Error('target_proof_records_limit');
@@ -83,10 +83,11 @@ export function captureTargetObservation(value: TargetIdentity, roots: Roots): T
     if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== 'object' || typeof row.id !== 'string')) throw Error('target_proof_malformed');
     const matches = rows.filter(row => row.id.toLowerCase() === `codex:${nativeId}`);
     if (matches.length !== 1 || matches[0].selection?.providerId !== 'codex' || typeof matches[0].cwd !== 'string' || !path.isAbsolute(matches[0].cwd) || normalized(matches[0].cwd) !== normalized(workspace)) throw Error('target_proof_identity_mismatch');
-    recordStamp = { stamp: records.stamp, hash: createHash('sha256').update(records.bytes).digest('hex') };
   }
   const identity = { id: `${value.providerId}:${nativeId}`, providerId: value.providerId, workspace: normalized(workspace) };
-  const fingerprint = createHash('sha256').update(JSON.stringify({ identity, paths, workspaceIdentity, file: files[0], stamp: native.stamp, header: createHash('sha256').update(native.bytes).digest('hex'), recordStamp })).digest('hex');
+  const fingerprint = createHash('sha256').update(JSON.stringify({
+    identity, paths, workspaceIdentity, file: files[0], fileIdentity: native.identity, header,
+  })).digest('hex');
   return { identity, roots: paths, fingerprint };
 }
 export function verifyTargetObservation(proof: TargetObservation, roots: Roots): true {

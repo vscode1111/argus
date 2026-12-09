@@ -1,5 +1,6 @@
 import { canonicalSessionId } from '../shared/sessionId';
 import * as path from 'path';
+import * as fs from 'fs';
 import { randomUUID } from 'crypto';
 import type { WebSocket } from 'ws';
 import { CONFIG_PATH } from './config';
@@ -166,8 +167,26 @@ export class AgentGraphService {
   dispose() { this.closed = true; if (this.timer) clearTimeout(this.timer); for (const remove of this.unsubscribe) remove(); for (const ws of this.subscriptions.keys()) this.detach(ws); }
 }
 let service: AgentGraphService | undefined;
+let graphBinding: { path: string; dev: bigint; ino: bigint } | undefined;
+export function agentGraphPath(): string {
+  return process.env.ARGUS_GRAPH_DB || path.join(path.dirname(CONFIG_PATH), 'agent-graph.sqlite');
+}
+export function bindAgentGraphPath(file: string): void {
+  const canonical = fs.realpathSync(file), stat = fs.statSync(canonical, { bigint: true });
+  if (stat.nlink !== 1n) throw Error('graph_runtime_hardlinks_unsupported');
+  if (stat.dev === 0n || stat.ino === 0n) throw Error('graph_runtime_identity_unavailable');
+  if (graphBinding && (graphBinding.path !== canonical || graphBinding.dev !== stat.dev || graphBinding.ino !== stat.ino)) throw Error('graph_runtime_store_mismatch');
+  graphBinding ??= { path: canonical, dev: stat.dev, ino: stat.ino };
+}
 export function agentGraphService(): AgentGraphService {
-  return service ??= new AgentGraphService(new AgentGraph(process.env.ARGUS_GRAPH_DB || path.join(path.dirname(CONFIG_PATH), 'agent-graph.sqlite')));
+  const file = agentGraphPath();
+  if (service) { bindAgentGraphPath(file); return service; }
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.closeSync(fs.openSync(file, 'a'));
+  bindAgentGraphPath(file);
+  const graph = new AgentGraph(graphBinding!.path);
+  graph.setRuntimeGuard(() => { bindAgentGraphPath(file); bindAgentGraphPath(agentGraphPath()); });
+  return service = new AgentGraphService(graph);
 }
 export async function handleAgentGraphRequest(ws: WebSocket, message: Record<string, unknown>): Promise<boolean> {
   if (!['linkAgents', 'unlinkAgents', 'getAgentGraph', 'setAgentEdgePush'].includes(String(message.type))) return false;

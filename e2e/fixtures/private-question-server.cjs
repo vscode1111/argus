@@ -16,7 +16,7 @@ async function privateQuestionServer(options = {}) {
   if (options.controllerScript) env.ARGUS_TEST_CONTROLLER = options.controllerScript;
   for (const key of Object.keys(env)) if (/^(CODEX_|CLAUDE|ANTHROPIC_|VSCODE_|ARGUS_AGENT_TOKEN$|ARGUS_DAEMON_PORT$)/.test(key)) delete env[key];
   const preload = process.env.ARGUS_TEST_SERVER_PRELOAD;
-  const server = spawn(process.execPath, [...(preload ? ['--require', preload] : []), '--require', options.providerPreload || path.join(__dirname, 'question-spawn.cjs'),
+  const server = spawn(process.execPath, ['--require', path.join(__dirname, 'private-runtime-home.cjs'), ...(preload ? ['--require', preload] : []), '--require', options.providerPreload || path.join(__dirname, 'question-spawn.cjs'),
     path.join(__dirname, 'identity-server.cjs'), discovery], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
   const spawns = [], sockets = []; server.on('message', message => spawns.push(message));
   const alive = () => { try { process.kill(server.pid, 0); return true; } catch (error) { if (error.code === 'ESRCH') return false; throw error; } };

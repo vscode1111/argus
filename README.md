@@ -118,9 +118,11 @@ protection of its files and processes.
 
 ## Commands
 
-Run `yarn dev:daemon` and open `http://localhost:5174` to share live sessions
-and agent statuses with the running Argus daemon from VS Code. Run `yarn dev`
-and open `http://localhost:5173` to use the separate development backend.
+Run `yarn dev` and open `http://localhost:5173`. When the Argus daemon is running,
+the browser shares live sessions with VS Code. A launch without a registered
+daemon starts the watched development backend. Use `yarn dev --standalone` for
+isolated backend development, or `yarn dev:daemon` for a daemon-only frontend on
+`http://localhost:5174`.
 
 | Command | Shortcut | Description |
 |---------|----------|-------------|

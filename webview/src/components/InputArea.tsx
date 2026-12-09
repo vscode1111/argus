@@ -727,7 +727,7 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
           <button className={styles.pasteErrorClose} aria-label="Dismiss" onClick={() => setPasteError(null)}>×</button>
         </div>
       )}
-      <div className={styles.inputResizeHandle} onMouseDown={onDragStart} />
+      <div className={styles.inputResizeHandle} data-testid="composer-resize-handle" onMouseDown={onDragStart} />
       {atMenuOpen && (
         <div
           className={styles.slashMenu}

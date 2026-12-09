@@ -9,9 +9,13 @@ const { EventEmitter, once } = require('node:events');
 const { lanAddress } = require('./remote-test-helpers.cjs');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-scope-'));
+const originalUserInfo = os.userInfo;
+os.userInfo = () => ({ ...originalUserInfo(), homedir: dir });
 Object.assign(process.env, {
   ARGUS_CONFIG: path.join(dir, 'config.json'),
   ARGUS_GRAPH_DB: path.join(dir, 'graph.sqlite'),
+  ARGUS_AUTH_FILE: path.join(dir, 'auth.json'),
+  ARGUS_STATS_DB: path.join(dir, 'stats.sqlite'),
   ARGUS_USAGE_POLL: '0',
 });
 const { startServer } = require('../out/backend/index');
@@ -53,9 +57,13 @@ before(async () => {
   graph.updateScope('catalog', goal, { ...scope('work'), coordinatorConfiguration: { sessionId: metadataOnly } }, 0);
 });
 
-after(() => {
+after(async () => {
+  const closed = server && once(server.httpServer, 'close');
   server?.close();
   destroyChannel(workspace);
+  if (closed) await closed;
+  require('../out/backend/sessionStats').closeStatsDatabase();
+  os.userInfo = originalUserInfo;
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -325,13 +333,21 @@ test('archive admission checks authority and worker activity before removing ide
   assert.equal((await archive({ agentToken: parentCredential }, retry)).ok, true);
   assert.equal((await cmd('unarchiveAgentScope', 'inventory', retry, { agentToken: parentCredential })).ok, true);
 
+  const exactGoal = 'stock-exact-primary', exactParent = `claude:${randomUUID()}`, exactWorker = `claude:${randomUUID()}`;
+  graph.putNodes([{ ...node(exactParent, 'coordinator', 'inventory'), goal: exactGoal }, { ...node(exactWorker, 'work', 'inventory'), goal: exactGoal }]);
+  const exactData = scope('work');
+  exactData.workers.work.sessionId = exactWorker;
+  exactData.coordinatorConfiguration = { sessionId: exactParent };
+  graph.updateScope('inventory', exactGoal, exactData, 0);
+  graph.link(exactParent, exactWorker, 'delegates');
+
   const { DatabaseSync } = require('node:sqlite');
   const archiveRows = () => {
     const db = new DatabaseSync(graph.file, { readOnly: true });
     try { return db.prepare('SELECT * FROM graph_scope_archive ORDER BY company, goal').all(); }
     finally { db.close(); }
   };
-  for (const [target, actor, child] of [[goal, parentState.agentScopeToken, work], [retry, parentCredential, first]]) {
+  for (const [target, actor, child] of [[goal, parentState.agentScopeToken, work], [retry, parentCredential, first], [exactGoal, token(exactParent), exactWorker]]) {
     const duplicate = scope('work');
     duplicate.workers.work.sessionId = child;
     const alias = `${target}-duplicate`;

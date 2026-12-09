@@ -23,6 +23,7 @@ export interface SessionState {
   sessionId: string | undefined;
   currentProc: ReturnType<typeof spawn> | undefined;
   currentProcKey: string | undefined;
+  pendingInputs: number;
   toolMap: Map<string, { name: string; input: unknown }>;
   answeredTools: Set<string>;
   pendingAskTools: Set<string>;
@@ -101,6 +102,7 @@ export function createSessionState(workspaceDir: string): SessionState {
     },
     currentProc: undefined,
     currentProcKey: undefined,
+    pendingInputs: 0,
     toolMap: new Map(),
     answeredTools: new Set(),
     pendingAskTools: new Set(),

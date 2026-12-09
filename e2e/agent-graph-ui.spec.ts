@@ -365,7 +365,8 @@ test('cards show the turn time and tokens as a second line, ticking only while r
   Object.assign(value.nodes[2], { status: 'running', pendingInteraction: null, lastEventAt: now - 4000,
     turn: { startedAt: now - 13000, endedAt: null, inputTokens: 442730, outputTokens: 191 } });
   value.nodes.push({ ...node('done-worker', 'Finished worker'), lastEventAt: now - 5000,
-    turn: { startedAt: now - 200000, endedAt: now - 5000, inputTokens: 1200, outputTokens: 80 } } as any);
+    turn: { startedAt: now - 200000, endedAt: now - 5000, inputTokens: 1200, outputTokens: 80 },
+    sessionTotals: { requests: 1, durationMs: 10000, running: false, sampledAt: now } } as any);
   value.nodes.push({ ...node('no-turn', 'Restarted worker'), turn: null, lastEventSummary: null } as any);
   value.edges.push(...['done-worker', 'no-turn'].map(id => ({ id: 'e-' + id, from: 'parent', to: id, kind: 'delegates' })) as any);
   await setup(page); await sync(page, value); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
@@ -373,23 +374,33 @@ test('cards show the turn time and tokens as a second line, ticking only while r
   const panel = page.getByRole('region', { name: 'Linked sessions' });
   const running = panel.getByRole('button', { name: /Stock worker/ }).getByTestId('turn-stats');
   const finished = panel.getByRole('button', { name: /Finished worker/ }).getByTestId('turn-stats');
-  await expect(running).toHaveText(/^1\d+s \(\d+s\) · 442.730 in \/ 191 out$/);
-  await expect(finished).toHaveText(/^3m 15s · 1.200 in \/ 80 out$/);
+  await expect(running).toHaveText(/^442\.730 ↓ 191 ↑ 1\d+s \(\d+s\)$/);
+  const finishedStats = '1.200 ↓ 80 ↑ 3m 15s';
+  await expect(finished).toHaveText(finishedStats);
   const first = await running.textContent();
   await expect.poll(() => running.textContent(), { timeout: 3000 }).not.toBe(first);
-  await expect(finished).toHaveText(/^3m 15s/); // a finished turn does not tick
+  await expect(finished).toHaveText(finishedStats); // a finished turn does not tick
   await expect(panel.getByRole('button', { name: /Restarted worker/ }).getByTestId('turn-stats')).toHaveCount(0);
-  // Second line: last-event icon at the left under the title, stats against the right edge, one row.
-  const layout = await panel.getByRole('button', { name: /Finished worker/ }).evaluate(card => {
+  const finishedCard = panel.getByRole('button', { name: /Finished worker/ });
+  await expect(finishedCard.getByText('1 | 0m', { exact: true })).toBeVisible();
+  const layout = await finishedCard.evaluate(card => {
     const box = card.getBoundingClientRect(), title = card.firstElementChild!.getBoundingClientRect();
     const icon = card.querySelector('[aria-label^="Last:"]')!.getBoundingClientRect();
     const stats = card.querySelector('[data-testid="turn-stats"]')!.getBoundingClientRect();
-    return { iconLeft: Math.round(icon.left - title.left), belowTitle: icon.top >= title.bottom - 1,
-      sameRow: Math.abs((icon.top + icon.height / 2) - (stats.top + stats.height / 2)) <= 2, rightGap: Math.round(box.right - stats.right) };
+    const totals = card.querySelector('[data-testid="session-totals"]')!.getBoundingClientRect();
+    const centerY = (rect: DOMRect) => rect.top + rect.height / 2;
+    return {
+      iconLeft: Math.round(icon.left - title.left),
+      belowTitle: icon.top >= title.bottom - 1,
+      sameRow: Math.abs(centerY(icon) - centerY(stats)) <= 2 && Math.abs(centerY(stats) - centerY(totals)) <= 2,
+      statsGap: Math.round(stats.left - icon.right),
+      rightGap: Math.round(box.right - totals.right),
+    };
   });
   expect(layout.iconLeft).toBe(0);
   expect(layout.belowTitle).toBe(true);
   expect(layout.sameRow).toBe(true);
+  expect(layout.statsGap).toBeLessThanOrEqual(8);
   expect(layout.rightGap).toBeLessThanOrEqual(12);
   // Cards with and without a second line share a row; their titles start at the same height.
   const tops = await page.getByTestId('agent-children').evaluate(list => {

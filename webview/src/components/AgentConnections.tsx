@@ -115,15 +115,17 @@ function useChildList(sessionId: string | null, height: number | null) {
   }, [sessionId]);
   return ref;
 }
+const MIN_LIST_HEIGHT = 44;
+
 interface Props { graph: GraphView; sessionId: string | null; visible: boolean; toggleHost: HTMLElement | null; onOpenSession(workspace: string, id: string): void }
 export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpenSession }: Props) {
   const [listHeight, setListHeight] = useState<number | null>(null);
   const listElement = useRef<HTMLDivElement | null>(null);
   const measurement = useRef<ResizeObserver | null>(null);
-  const [actualHeight, setActualHeight] = useState(48);
+  const [actualHeight, setActualHeight] = useState(MIN_LIST_HEIGHT);
   const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
   const gesture = useRef<{ y: number; height: number } | null>(null);
-  const clampHeight = (value: number) => Math.max(48, Math.min(Math.max(48, Math.floor(window.innerHeight * 0.45)), value));
+  const clampHeight = (value: number) => Math.max(MIN_LIST_HEIGHT, Math.min(Math.floor(window.innerHeight * 0.45), value));
   useLayoutEffect(() => {
     const resize = () => { setViewportHeight(window.innerHeight); setListHeight(current => current === null ? null : clampHeight(current)); };
     window.addEventListener('resize', resize);
@@ -174,11 +176,11 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     </span>
     <LinkedStatusIcon node={node} />
     <PendingActionIcon node={node} />
-    {(node.lastEventSummary || node.turn) && <span className={styles.metaRow}>
+    <span className={styles.metaRow}>
       {node.lastEventSummary && <LastEventIcon summary={node.lastEventSummary} />}
       {node.turn && <TurnStats turn={node.turn} lastEventAt={node.lastEventAt} />}
-    </span>}
-    <SessionTotals totals={node.sessionTotals} />
+      <SessionTotals totals={node.sessionTotals} />
+    </span>
   </button>;
   // Parents are one compact line, so they sit in the header beside the agents toggle instead of
   // taking a row of their own. Details that do not fit one line move to the tooltip.
@@ -215,11 +217,11 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
       {!children.size && <p>No children assigned yet.</p>}
       <div ref={bindList} className={styles.list} data-capped="" data-testid="agent-children">{childNodes.map(link)}</div>
     </div>}
-    {hasAgents && expanded && children.size > 0 && <div className={styles.resizeHandle} role="separator" aria-label="Resize agent area" aria-orientation="horizontal" aria-valuemin={48} aria-valuemax={Math.max(48, Math.floor(viewportHeight * 0.45))} aria-valuenow={actualHeight} tabIndex={0}
-      onPointerDown={event => { if (event.button !== 0) return; gesture.current = { y: event.clientY, height: listElement.current?.clientHeight ?? 48 }; event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); }}
+    {hasAgents && expanded && children.size > 0 && <div className={styles.resizeHandle} role="separator" aria-label="Resize agent area" aria-orientation="horizontal" aria-valuemin={MIN_LIST_HEIGHT} aria-valuemax={Math.max(MIN_LIST_HEIGHT, Math.floor(viewportHeight * 0.45))} aria-valuenow={actualHeight} tabIndex={0}
+      onPointerDown={event => { if (event.button !== 0) return; gesture.current = { y: event.clientY, height: listElement.current?.clientHeight ?? MIN_LIST_HEIGHT }; event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); }}
       onPointerMove={event => { if (gesture.current) setListHeight(clampHeight(gesture.current.height + event.clientY - gesture.current.y)); }}
       onPointerUp={() => { gesture.current = null; }} onPointerCancel={() => { gesture.current = null; }}
-      onKeyDown={event => { if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return; event.preventDefault(); setListHeight(clampHeight((listElement.current?.clientHeight ?? 48) + (event.key === 'ArrowDown' ? 24 : -24))); }} />}
+      onKeyDown={event => { if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return; event.preventDefault(); setListHeight(clampHeight((listElement.current?.clientHeight ?? MIN_LIST_HEIGHT) + (event.key === 'ArrowDown' ? 24 : -24))); }} />}
     </section>
   </>;
 }

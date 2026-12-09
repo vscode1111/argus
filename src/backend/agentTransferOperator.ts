@@ -9,6 +9,13 @@ interface ConnectionState { principal: string; generation: string }
 interface Ticket { connection: Connection; generation: string; principal: string; purpose: 'confirm' | 'lookup'; binding: string; challenge: string; deadline: number }
 interface Options { verify: Verification; now?: () => number; ttlMs?: number }
 
+/** A confirmation rejected before committing any effect. */
+export class TransferRefusal extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'graph_transfer_refused');
+  }
+}
+
 /** Internal capability lifecycle. connect() must only receive an independently authenticated principal. */
 export class TransferOperatorCapabilities {
   private readonly connections = new Map<Connection, ConnectionState>();
@@ -75,7 +82,7 @@ export class TransferOperatorCapabilities {
     try { return await action(); }
     catch (error) {
       // Once confirmation starts, arbitrary callback failures cannot prove whether a commit occurred.
-      if (purpose === 'confirm') throw Error('transfer_capability_outcome_unknown');
+      if (purpose === 'confirm' && !(error instanceof TransferRefusal)) throw Error('transfer_capability_outcome_unknown');
       throw error;
     }
   }

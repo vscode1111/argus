@@ -1,5 +1,10 @@
 import { spawn } from 'child_process';
+import { createPublicKey } from 'crypto';
+import { readFileSync } from 'fs';
+import { isAbsolute } from 'path';
 import { startServer } from './index';
+import { verifyPasswordAsync } from './auth';
+import type { TransferOperatorOptions } from './agentTransferHttp';
 import { broadcastToAllChannels } from './channel';
 import { readConfig } from './config';
 import { loadTlsSettings } from './tls';
@@ -32,6 +37,17 @@ const PORT = process.env.ARGUS_DAEMON_PORT
 const MODEL = process.env.ARGUS_MODEL ?? '';
 // Explicit maintenance mode retains Hub intake while disabling super dispatch.
 const QUEUE_ONLY_SUPER = process.env.ARGUS_SUPER_NOTIFY_MODE === 'queue-only';
+function transferOperatorOptions(): TransferOperatorOptions | undefined {
+  const configFile = process.env.ARGUS_TRANSFER_OPERATOR_CONFIG;
+  if (configFile === undefined) return;
+  if (!isAbsolute(configFile)) throw Error('Transfer operator configuration path must be absolute');
+  const config = JSON.parse(readFileSync(configFile, 'utf8')) as Record<string, unknown>;
+  if (typeof config.origin !== 'string' || typeof config.credentialId !== 'string' ||
+    typeof config.publicKeyFile !== 'string' || !isAbsolute(config.publicKeyFile) || typeof config.enrollmentSignature !== 'string' ||
+    !config.roots || typeof config.roots !== 'object') throw Error('Invalid transfer operator configuration');
+  return { origin: config.origin, credential: { id: config.credentialId, publicKey: createPublicKey(readFileSync(config.publicKeyFile)) },
+    enrollmentSignature: config.enrollmentSignature, roots: config.roots as TransferOperatorOptions['roots'], verifyOperator: verifyPasswordAsync };
+}
 // A force-start replacement (spawned by an in-browser "restart daemon" request) must
 // skip the single-instance guard - the old daemon is still alive while it hands off.
 const FORCE_START = process.env.ARGUS_DAEMON_FORCE_START === '1';
@@ -182,6 +198,8 @@ async function listen(attempt = 0): Promise<void> {
   try {
     const server = await startServer({
       port: PORT,
+      exclusiveGraphLease: process.env.ARGUS_TRANSFER_EXCLUSIVE === '1',
+      transferOperator: transferOperatorOptions(),
       dispatchSuper: !QUEUE_ONLY_SUPER,
       intakeSuper: QUEUE_ONLY_SUPER,
       model: MODEL,
@@ -208,7 +226,7 @@ async function listen(attempt = 0): Promise<void> {
     scheduleModelDataRefresh((msg) => console.log(`[argus-daemon] ${msg}`));
   } catch (err) {
     const e = err as NodeJS.ErrnoException;
-    if (e.code === 'EADDRINUSE' && FORCE_START && attempt < 25) {
+    if ((e.code === 'EADDRINUSE' || e.message === 'graph_runtime_busy') && FORCE_START && attempt < 25) {
       // Outgoing daemon hasn't released the port yet - wait and retry.
       await new Promise((r) => setTimeout(r, 200));
       return listen(attempt + 1);

@@ -125,15 +125,14 @@ test.describe('ui tests', () => {
   test('completed message timer shows final token counts', { tag: ["@shared"] }, async ({ page }) => {
     await sendAndWaitForOutput(page, PROMPT);
 
-    // The success timer on the completed message should include "in /" and "out"
     const timer = page.locator('[class*="responseTimeSuccess"]');
     await expect(timer).toBeVisible({ timeout: 5_000 });
-    await expect(timer).toContainText('in /');
-    await expect(timer).toContainText('out');
+    await expect(timer.getByRole('img', { name: 'Input tokens' })).toHaveText('↓');
+    await expect(timer.getByRole('img', { name: 'Output tokens' })).toHaveText('↑');
 
     // Sanity: values should be parseable positive numbers
     const text = await timer.textContent() ?? '';
-    const match = text.match(/(\d[\d\s,]*)\s+in\s*\/\s*(\d[\d\s,]*)\s+out/);
+    const match = text.match(/(\d[\d\s,]*)\s+↓\s+(\d[\d\s,]*)\s+↑/);
     expect(match).not.toBeNull();
     const inVal  = parseInt((match![1] ?? '').replace(/[\s,]/g, ''), 10);
     const outVal = parseInt((match![2] ?? '').replace(/[\s,]/g, ''), 10);
@@ -159,7 +158,7 @@ test.describe('ui tests', () => {
     const timer = page.locator('[class*="responseTimeSuccess"]');
     await expect(timer).toBeVisible({ timeout: 5_000 });
     const timerText = await timer.textContent() ?? '';
-    const timerMatch = timerText.match(/(\d[\d\s,]*)\s+in\s*\/\s*(\d[\d\s,]*)\s+out/);
+    const timerMatch = timerText.match(/(\d[\d\s,]*)\s+↓\s+(\d[\d\s,]*)\s+↑/);
 
     const thinkingBlock = page.locator('[class*="thinkingBlock"]');
     if (await thinkingBlock.count() === 0) {
