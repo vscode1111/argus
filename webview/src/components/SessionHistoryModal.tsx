@@ -24,6 +24,7 @@ interface Props {
   // moment a turn starts or finishes behind a closed modal.
   activeIds: Set<string>;
   onResumeWorkspaceSession: (workspacePath: string, sessionId: string, lines?: number) => void;
+  onDeleteSession: (workspacePath: string, sessionId: string) => void;
   onClose: () => void;
 }
 
@@ -54,7 +55,7 @@ function sortWorkingFirst<T extends SessionSummary>(sessions: T[], activeIds: Se
     Number(activeIds.has(b.id)) - Number(activeIds.has(a.id)) || b.updatedAt - a.updatedAt);
 }
 
-export function SessionHistoryModal({ currentPath, currentId: currentIdOverride, activeIds, onResumeWorkspaceSession, onClose }: Props) {
+export function SessionHistoryModal({ currentPath, currentId: currentIdOverride, activeIds, onResumeWorkspaceSession, onDeleteSession, onClose }: Props) {
   // Remember the selected tab in-memory (reset on page refresh).
   const [tab, setTabState] = useState<Tab>(() => (getDialogState('sessionHistory')?.tab as Tab) || 'workspace');
   const setTab = (t: Tab) => { setTabState(t); patchDialogState('sessionHistory', { tab: t }); };
@@ -78,6 +79,7 @@ export function SessionHistoryModal({ currentPath, currentId: currentIdOverride,
   // spins the refresh icon instead of blanking the list.
   const [refreshing, setRefreshing] = useState(() => !!cached);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const workspaceLoaded = useRef(false);
   const [statsSession, setStatsSession] = useState<{ id: string; title: string } | null>(null);
 
   // All-workspaces tab state (global, lazy-loaded on first visit)
@@ -119,14 +121,21 @@ export function SessionHistoryModal({ currentPath, currentId: currentIdOverride,
         setFoundById({ query: e.data.query.trim().toLowerCase(), session });
       }
     },
-    () => postMessage({ type: 'listSessions' }),
+    () => { if (tab === 'workspace') loadWorkspaceOnce(); },
   );
 
-  // If the restored tab is "All workspaces", lazy-load its list on mount.
+  // Only refresh the visible tab; cached rows remain visible during revalidation.
   useEffect(() => {
-    if (tab === 'all') loadAllOnce();
+    if (tab === 'all') loadAllOnce(); else loadWorkspaceOnce();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [tab]);
+
+  function loadWorkspaceOnce() {
+    if (workspaceLoaded.current) return;
+    workspaceLoaded.current = true;
+    if (cached) setRefreshing(true);
+    postMessage({ type: 'listSessions' });
+  }
 
   // Fetch the global list once per open. Cached rows stay on screen while the
   // reply is in flight, so the wait shows on the refresh icon, not as a blank list.
@@ -191,6 +200,7 @@ export function SessionHistoryModal({ currentPath, currentId: currentIdOverride,
 
   function remove(e: React.MouseEvent, id: string) {
     e.stopPropagation();
+    onDeleteSession(currentPath, id);
     postMessage({ type: 'deleteSession', id });
     // Optimistic removal; the server also replies with a fresh sessionList.
     applySessions(sessions.filter(s => s.id !== id));

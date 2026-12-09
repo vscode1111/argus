@@ -3,7 +3,7 @@ import { sessionRecord, sameWorkspace, selectionFor } from './providers/store';
 import { createServer } from 'http';
 import { createServer as createHttpsServer } from 'https';
 import { randomBytes } from 'crypto';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, lstatSync, readFileSync } from 'fs';
 import { resolve, isAbsolute, join } from 'path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage, ServerResponse } from 'http';
@@ -18,6 +18,7 @@ import { lookupGrant, serveMedia } from './media';
 import { readConfig, CONFIG_PATH } from './config';
 import { startUsagePoller } from './usagePoller';
 import { serveAgentScope } from './agentIdentity';
+import { createSuperNotify } from './superNotify';
 import { HOST_WORKER_AUTHORITY_PATH, HOST_WORKER_AUTHORITY_HEADER, loadHostWorkerAuthority } from './hostWorkerAuthority';
 import { TLSSocket } from 'node:tls';
 
@@ -42,6 +43,12 @@ function reapSweepMs(): number {
 }
 
 export interface StartServerOptions {
+  // Programmatic authority only; no configuration enables legacy exclusion.
+  superRuntimeOwnership?: import('./superRuntimeOwnership').SuperRuntimeOwnership;
+  // Hub delivery is owned by the daemon entry point alone.
+  dispatchSuper?: boolean;
+  // Accept durable Hub notices without permitting a native super dispatch.
+  intakeSuper?: boolean;
   port?: number;
   model?: string;
   allowedOrigins?: string;
@@ -105,6 +112,8 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   const PORT = options.port ?? 3001;
   const MODEL = options.model ?? DEFAULT_MODEL;
   const nonce = randomBytes(16).toString('hex');
+  let graphDelivery: ReturnType<typeof startGraphDelivery> | undefined;
+  const superNotify = createSuperNotify(nonce, () => graphDelivery?.delivery);
 
   // Serve the built webview directly over HTTP so a plain browser can use Argus at
   // http://localhost:<port>/ without Vite (the daemon hosts the same bundle the VS
@@ -134,6 +143,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       return;
     }
     if (urlPath === '/agent/scope') { serveAgentScope(req, res); return; }
+    if (urlPath === '/hub/super-notify') { void superNotify(req, res); return; }
     const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
     // Peer address, not the Origin header: Origin is client-supplied, and a request that
     // omits it was treated as local from anywhere (measured - see auth.ts).
@@ -198,6 +208,17 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       return;
     }
 
+    if (urlPath === '/agent-flow.js') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(404); res.end(); return; }
+      try {
+        const file = join(MEDIA_DIR, 'agent-flow.js');
+        if (!lstatSync(file).isFile()) throw new Error('Not a regular asset');
+        const buf = readFileSync(file);
+        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
+        res.end(req.method === 'HEAD' ? undefined : buf);
+      } catch { res.writeHead(404); res.end(); }
+      return;
+    }
     const asset = STATIC[urlPath];
     if (asset) {
       try {
@@ -389,7 +410,6 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   // count based (not activity based): an open panel keeps its socket open, so a long
   // agent turn is never killed mid-task; closing the last panel starts the countdown.
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  let stopDelivery: (() => void) | undefined;
   const removeDispatchListener = onDispatchOwnership(() => { if (hasDispatchOwnership()) clearIdleTimer(); else scheduleIdleShutdown(); });
   function clearIdleTimer(): void {
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
@@ -411,7 +431,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   // itself exits (the daemon passes onIdleShutdown = process.exit; the dev server
   // and the extension pass nothing and stay alive).
   function shutdown(): void {
-    stopDelivery?.(); removeDispatchListener();
+    graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener();
     clearIdleTimer();
     clearInterval(pingTimer);
     wss.close();
@@ -611,7 +631,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       httpServer.removeListener('error', reject);
       const addr = httpServer.address() as { port: number };
       const actualPort = addr.port;
-      stopDelivery = startGraphDelivery(MODEL, actualPort);
+      graphDelivery = startGraphDelivery(MODEL, actualPort, options.dispatchSuper, options.superRuntimeOwnership, options.intakeSuper);
       console.log(`[argus-server] WebSocket agent ready at ws://localhost:${actualPort}/agent`);
       if (options.tls) startHttps(options.tls);
       // Arm the idle timer at startup too, so a daemon that never gets a client still
@@ -643,7 +663,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       }, reapSweepMs());
       if (typeof reapTimer.unref === 'function') reapTimer.unref();
       httpServer.once('close', () => clearInterval(reapTimer));
-      resolve({ httpServer, port: actualPort, nonce, close: () => { stopDelivery?.(); removeDispatchListener(); clearIdleTimer(); clearInterval(pingTimer); clearInterval(reapTimer); wss.close(); httpServer.close(); stopHttps(); } });
+      resolve({ httpServer, port: actualPort, nonce, close: () => { graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener(); clearIdleTimer(); clearInterval(pingTimer); clearInterval(reapTimer); wss.close(); httpServer.close(); stopHttps(); } });
     });
   });
 }

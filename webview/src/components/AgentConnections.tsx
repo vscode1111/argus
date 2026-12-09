@@ -8,6 +8,7 @@ import action from './shared/actionButton.module.css';
 import { ProviderIcon } from './shared/ProviderIcon';
 import { LastEventIcon, lastEventLabel } from './LastEventIcon';
 import { TurnStats } from './TurnStats';
+import { SessionTotals } from './SessionTotals';
 function LinkedStatusIcon({ node }: { node: GraphNode }) {
   const label = agentStatus(node);
   return <span className={styles.status} role="img" aria-label={label} title={label}>
@@ -17,6 +18,25 @@ function LinkedStatusIcon({ node }: { node: GraphNode }) {
         <path d="M5 5.5a3 3 0 1 1 4.8 2.4C8.6 8.8 8 9.3 8 10.5m0 2.5h.01" />
       </svg> : statusIcon(node)}
   </span>;
+}
+function PendingActionIcon({ node }: { node: GraphNode }) {
+  const icon = useRef<HTMLSpanElement>(null);
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const label = node.pendingInteraction?.kind === 'question' ? 'Answer a question' : 'Review an approval';
+  useLayoutEffect(() => {
+    const button = icon.current?.closest('button'); if (!button) return;
+    const show = () => { const rect = icon.current?.getBoundingClientRect(); if (rect) setPosition({ left: Math.max(4, Math.min(rect.left, window.innerWidth - 180)), top: Math.max(4, rect.top - 30) }); };
+    const hide = () => setPosition(null);
+    const blur = () => { if (!button.matches(':hover')) hide(); }, leave = () => { if (document.activeElement !== button) hide(); };
+    const reposition = () => { if (document.activeElement === button || button.matches(':hover')) show(); else hide(); };
+    button.addEventListener('focus', show); button.addEventListener('blur', blur); button.addEventListener('mouseenter', show); button.addEventListener('mouseleave', leave);
+    window.addEventListener('scroll', reposition, true); window.addEventListener('resize', reposition); if (document.activeElement === button) show();
+    return () => { button.removeEventListener('focus', show); button.removeEventListener('blur', blur); button.removeEventListener('mouseenter', show); button.removeEventListener('mouseleave', leave); window.removeEventListener('scroll', reposition, true); window.removeEventListener('resize', reposition); };
+  }, [node.pendingInteraction]);
+  if (!node.pendingInteraction) return null;
+  return <><span ref={icon} className={styles.pendingAction} role="img" aria-label={label} title={label}>
+    <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" /><path d="M8 4v5m0 2v1" stroke="currentColor" strokeWidth="1.5" /></svg>
+  </span>{position && createPortal(<span className={styles.pendingTooltip} role="tooltip" style={position}>{label}</span>, document.body)}</>;
 }
 // Most recently active first: the live event clock when this server saw one, else the transcript mtime.
 export function lastActivity(node: GraphNode): number {
@@ -49,7 +69,7 @@ function rememberScroll(id: string, top: number) {
 // Caps a grid to the height of its first row, whatever the content makes that row, and keeps its
 // scroll position per session. A callback ref, because the list mounts conditionally and its first
 // child changes as the order does.
-function useChildList(sessionId: string | null) {
+function useChildList(sessionId: string | null, height: number | null) {
   const cleanup = useRef<(() => void) | null>(null);
   const session = useRef(sessionId);
   const restore = useRef<() => void>(() => {});
@@ -74,7 +94,8 @@ function useChildList(sessionId: string | null) {
         first = next;
         if (first) resize.observe(first);
       }
-      list.style.maxHeight = first ? `${first.getBoundingClientRect().height}px` : '';
+      list.style.height = height === null ? '' : `${height}px`;
+      list.style.maxHeight = first ? `${height ?? first.getBoundingClientRect().height}px` : '';
       tryRestore();
     };
     const onScroll = () => { if (!pending && session.current) rememberScroll(session.current, list.scrollTop); };
@@ -85,7 +106,7 @@ function useChildList(sessionId: string | null) {
     list.addEventListener('scroll', onScroll, { passive: true });
     apply();
     cleanup.current = () => { resize.disconnect(); mutations.disconnect(); list.removeEventListener('scroll', onScroll); restore.current = () => {}; };
-  }, []);
+  }, [height]);
   // The same list element can be reused for another session's children.
   useLayoutEffect(() => {
     if (session.current === sessionId) return;
@@ -96,6 +117,18 @@ function useChildList(sessionId: string | null) {
 }
 interface Props { graph: GraphView; sessionId: string | null; visible: boolean; toggleHost: HTMLElement | null; onOpenSession(workspace: string, id: string): void }
 export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpenSession }: Props) {
+  const [listHeight, setListHeight] = useState<number | null>(null);
+  const listElement = useRef<HTMLDivElement | null>(null);
+  const measurement = useRef<ResizeObserver | null>(null);
+  const [actualHeight, setActualHeight] = useState(48);
+  const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
+  const gesture = useRef<{ y: number; height: number } | null>(null);
+  const clampHeight = (value: number) => Math.max(48, Math.min(Math.max(48, Math.floor(window.innerHeight * 0.45)), value));
+  useLayoutEffect(() => {
+    const resize = () => { setViewportHeight(window.innerHeight); setListHeight(current => current === null ? null : clampHeight(current)); };
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
   // Collapsed whenever a session is opened from elsewhere. Expanding pins the open state to this
   // session, and moving through the panel's own links (or Escape to a parent) carries it along.
   const [openFor, setOpenFor] = useState<string | null>(null);
@@ -106,7 +139,11 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     if (expanded) setOpenFor(id);
     onOpenSession(workspace, id);
   };
-  const listRef = useChildList(sessionId);
+  const listRef = useChildList(sessionId, listHeight);
+  const bindList = useCallback((element: HTMLDivElement | null) => {
+    measurement.current?.disconnect(); measurement.current = null; listElement.current = element; listRef(element);
+    if (element) { const update = () => setActualHeight(element.clientHeight); measurement.current = new ResizeObserver(update); measurement.current.observe(element); update(); }
+  }, [listRef]);
   const listId = useId();
   const { snapshot, error, loading } = graph;
   const parents = new Set(snapshot?.edges.filter(e => e.kind !== 'peer' && e.to === sessionId).map(e => e.from));
@@ -118,8 +155,8 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   if (!sessionId || !visible) return null;
   const children = new Set(snapshot?.edges.filter(e => e.kind !== 'peer' && e.from === sessionId).map(e => e.to));
   const own = snapshot?.nodes.find(n => n.id === sessionId);
-  if (snapshot && !parents.size && !children.size && own?.role !== 'coordinator') return null;
-  const hasAgents = children.size > 0 || own?.role === 'coordinator';
+  if (snapshot && !parents.size && !children.size && own?.role !== 'orchestrator') return null;
+  const hasAgents = children.size > 0 || own?.role === 'orchestrator';
   const childNodes = (snapshot?.nodes.filter(node => children.has(node.id)) ?? [])
     .sort(compareChildren);
   const runningCount = childNodes.filter(node => node.status === 'running').length;
@@ -136,24 +173,25 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
       <span>{node.title || 'Untitled session'}</span>
     </span>
     <LinkedStatusIcon node={node} />
+    <PendingActionIcon node={node} />
     {(node.lastEventSummary || node.turn) && <span className={styles.metaRow}>
       {node.lastEventSummary && <LastEventIcon summary={node.lastEventSummary} />}
       {node.turn && <TurnStats turn={node.turn} lastEventAt={node.lastEventAt} />}
     </span>}
-    {node.pendingInteraction && <span className={`${styles.detail} ${styles.caption}`}>{node.pendingInteraction.questions?.[0]?.question || node.pendingInteraction.title || 'Waiting for input'}</span>}
+    <SessionTotals totals={node.sessionTotals} />
   </button>;
   // Parents are one compact line, so they sit in the header beside the agents toggle instead of
   // taking a row of their own. Details that do not fit one line move to the tooltip.
   const parentChip = (node: GraphNode) => {
-    const waiting = node.pendingInteraction && (node.pendingInteraction.questions?.[0]?.question || node.pendingInteraction.title || 'Waiting for input');
     const last = node.lastEventSummary && lastEventLabel(node.lastEventSummary);
     return <button type="button" key={node.id} className={`${styles.session} ${styles.parentChip}`} data-status={node.status ?? 'unknown'}
-      title={[node.title || 'Untitled session', waiting, last].filter(Boolean).join('\n')} onClick={() => go(node.workspace, node.id)}>
+      title={[node.title || 'Untitled session', last].filter(Boolean).join('\n')} onClick={() => go(node.workspace, node.id)}>
       <ProviderIcon providerId={node.providerId} label size={13} className={styles.provider}
         title={(node.activeSelection ?? node.selected)?.model || 'Model unknown'} />
       <span className={styles.parentTitle}>{node.title || 'Untitled session'}</span>
       {node.lastEventSummary && <LastEventIcon summary={node.lastEventSummary} />}
       <LinkedStatusIcon node={node} />
+      <PendingActionIcon node={node} />
     </button>;
   };
   const parentsIcon = <svg role="img" aria-label="Parents" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -166,17 +204,22 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   </>;
   return <>
     {toggleHost && createPortal(headerItems, toggleHost)}
-    <section className={styles.panel} aria-label="Linked sessions" aria-live="polite"
+    <section className={`${styles.panel} ${hasAgents && expanded && children.size > 0 ? styles.resizablePanel : ''}`} aria-label="Linked sessions" aria-live="polite"
       hidden={!!toggleHost && !!snapshot && (!hasAgents || !expanded) && !loading && !error}>
     {loading && <span role="status">Loading linked sessions…</span>}
     {!snapshot && !loading && !error && <span role="status">Waiting for connection…</span>}
     {error && <div className={styles.error}><span role="alert">{error}</span><button className={`${action.button} ${action.secondary}`} type="button" aria-label="Retry linked sessions" onClick={graph.refresh}>Retry</button></div>}
     {!toggleHost && parents.size > 0 && <div className={styles.parents}>{parentsIcon}{parentNodes.map(link)}</div>}
     {!toggleHost && toggle}
-    {hasAgents && <div id={listId} hidden={!expanded}>
+    {hasAgents && <div id={listId} className={styles.listContainer} hidden={!expanded}>
       {!children.size && <p>No children assigned yet.</p>}
-      <div ref={listRef} className={styles.list} data-capped="" data-testid="agent-children">{childNodes.map(link)}</div>
+      <div ref={bindList} className={styles.list} data-capped="" data-testid="agent-children">{childNodes.map(link)}</div>
     </div>}
+    {hasAgents && expanded && children.size > 0 && <div className={styles.resizeHandle} role="separator" aria-label="Resize agent area" aria-orientation="horizontal" aria-valuemin={48} aria-valuemax={Math.max(48, Math.floor(viewportHeight * 0.45))} aria-valuenow={actualHeight} tabIndex={0}
+      onPointerDown={event => { if (event.button !== 0) return; gesture.current = { y: event.clientY, height: listElement.current?.clientHeight ?? 48 }; event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); }}
+      onPointerMove={event => { if (gesture.current) setListHeight(clampHeight(gesture.current.height + event.clientY - gesture.current.y)); }}
+      onPointerUp={() => { gesture.current = null; }} onPointerCancel={() => { gesture.current = null; }}
+      onKeyDown={event => { if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return; event.preventDefault(); setListHeight(clampHeight((listElement.current?.clientHeight ?? 48) + (event.key === 'ArrowDown' ? 24 : -24))); }} />}
     </section>
   </>;
 }

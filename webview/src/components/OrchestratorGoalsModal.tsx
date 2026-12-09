@@ -15,7 +15,7 @@ export function OrchestratorGoalsModal({ graph, onClose, onOpenSession }: Props)
     const data = scope.data!;
     const workers = Object.entries(data.workers).map(([key, worker]) => ({ ...worker, key, node: snapshot.nodes.find(n => n.id === worker.sessionId) }));
     const members = new Set(workers.map(w => w.sessionId));
-    const coordinators = snapshot.nodes.filter(n => n.role === 'coordinator' && (n.company === scope.company && n.goal === scope.goal
+    const coordinators = snapshot.nodes.filter(n => (n.role === 'orchestrator' || n.role === 'super') && (n.company === scope.company && n.goal === scope.goal
       || snapshot.edges.some(e => e.kind !== 'peer' && e.from === n.id && members.has(e.to))));
     return { ...scope, ...data.goal, workers, coordinators };
   });
@@ -50,10 +50,10 @@ export function OrchestratorGoalsModal({ graph, onClose, onOpenSession }: Props)
         </div>
         {goal.coordinators.map(coordinator => <button key={coordinator.id} type="button" className={styles.worker}
           onClick={() => open(coordinator.workspace, coordinator.id)}>
-          <strong className={styles.workerName}>Coordinator · {coordinator.title || 'Untitled session'}</strong>
+          <strong className={styles.workerName}>Orchestrator · {coordinator.title || 'Untitled session'}</strong>
           <span className={styles.status}>{agentStatus(coordinator)}</span>
         </button>)}
-        {!goal.coordinators.length && <p className={styles.empty}>No coordinator assigned.</p>}
+        {!goal.coordinators.length && <p className={styles.empty}>No orchestrator assigned.</p>}
         {goal.workers.length === 0 && <p className={styles.empty}>No sessions assigned yet.</p>}
         {goal.workers.map(worker => <button key={worker.key} type="button" className={styles.worker}
           disabled={!worker.sessionId} title={worker.sessionId ? `Open ${worker.title}` : 'Session has not started yet'}

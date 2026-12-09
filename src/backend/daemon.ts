@@ -30,6 +30,8 @@ const PORT = process.env.ARGUS_DAEMON_PORT
   ? parseInt(process.env.ARGUS_DAEMON_PORT, 10)
   : (cfg.daemonPort || DEFAULT_DAEMON_PORT);
 const MODEL = process.env.ARGUS_MODEL ?? '';
+// Explicit maintenance mode retains Hub intake while disabling super dispatch.
+const QUEUE_ONLY_SUPER = process.env.ARGUS_SUPER_NOTIFY_MODE === 'queue-only';
 // A force-start replacement (spawned by an in-browser "restart daemon" request) must
 // skip the single-instance guard - the old daemon is still alive while it hands off.
 const FORCE_START = process.env.ARGUS_DAEMON_FORCE_START === '1';
@@ -180,6 +182,8 @@ async function listen(attempt = 0): Promise<void> {
   try {
     const server = await startServer({
       port: PORT,
+      dispatchSuper: !QUEUE_ONLY_SUPER,
+      intakeSuper: QUEUE_ONLY_SUPER,
       model: MODEL,
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       onIdleShutdown: () => { cleanup(); process.exit(0); },

@@ -8,7 +8,9 @@ async function send(page: Page, data: object) {
   await page.evaluate(value => window.dispatchEvent(new MessageEvent('message', { data: value })), data);
 }
 
-test('async choice opens a modal, survives turn completion, and sends the selected response', async ({ page }, testInfo) => {
+test('async choice stays in the transcript after turn completion and sends a targeted response', async ({ page }, testInfo) => {
+  const sessionId = 'codex:44444444-4444-4444-8444-444444444444';
+  const workspace = 'D:/inventory';
   await page.addInitScript(() => {
     (window as unknown as { scubSent: unknown[] }).scubSent = [];
     const original = WebSocket.prototype.send;
@@ -22,17 +24,23 @@ test('async choice opens a modal, survives turn completion, and sends the select
     };
   });
   await waitForApp(page);
+  await send(page, { type: 'workspaceInfo', path: workspace });
+  await send(page, { type: 'sessionId', id: sessionId });
   await send(page, { type: 'interaction', request });
   const dialog = page.getByRole('dialog', { name: 'scub-input-needed' });
   await expect(dialog).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('dialog.png') });
-  expect(await dialog.evaluate(element => element.matches(':modal'))).toBe(true);
+  expect(await dialog.evaluate(element => element.matches(':modal'))).toBe(false);
+  await page.getByRole('button', { name: 'Session history', exact: true }).focus();
+  await expect(page.getByRole('button', { name: 'Session history', exact: true })).toBeFocused();
   await send(page, { type: 'done' });
   await expect(dialog).toBeVisible();
   await dialog.getByLabel('scub-green').check();
   await dialog.getByRole('button', { name: 'Submit answers' }).click();
-  await expect.poll(() => page.evaluate(() => (window as unknown as { scubSent: Array<{ type: string; text?: string; mode?: string }> }).scubSent
-    .filter(message => message.type === 'send').map(message => ({ text: message.text, mode: message.mode })))).toEqual([{ text: 'scub-choice\nscub-green', mode: 'full-access' }]);
+  await expect.poll(() => page.evaluate(() => (window as unknown as { scubSent: unknown[] }).scubSent)).toMatchObject([{
+    type: 'send', text: 'scub-choice\nscub-green', mode: 'full-access',
+    expectedSessionId: sessionId, expectedWorkspace: workspace, expectedInteractionId: request.id,
+  }]);
   await send(page, { type: 'message', message: { id: 'scub-reply', role: 'user', content: 'scub-choice\nscub-green' } });
   await expect(dialog).toHaveCount(0);
 });

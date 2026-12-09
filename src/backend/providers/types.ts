@@ -13,7 +13,7 @@ export interface TurnInput {
   _askResume?: boolean;
 }
 
-export interface SendAdmission { automatic?: boolean; valid(): boolean; admitted(): void }
+export interface SendAdmission { automatic?: boolean; nextTurnOnly?: boolean; inboxOnly?: boolean; valid(): boolean; admitted(): void }
 export class AdmissionCancelled extends Error { constructor() { super('Automatic input is no longer current'); } }
 export function checkAdmission(admission?: SendAdmission, commit = false) {
   if (!admission) return;
@@ -56,6 +56,7 @@ export type AgentEvent =
   | { type: 'user_inject'; text: string; images?: TurnInput['images'] };
 
 export interface AgentSession {
+  readonly ownedRetirement?: boolean;
   readonly active: boolean;
   readonly activeTurnId?: string;
   readonly pid?: number;

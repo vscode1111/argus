@@ -1,0 +1,45 @@
+.preview { position: relative; height: min(628px, calc(100vh - 140px)); min-height: 300px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); }
+.recovery { position: absolute; z-index: 10; top: 8px; right: 8px; padding: 8px; background: var(--bg); border: 1px solid var(--border); }
+.company, .goal { border: 1px solid var(--border); border-radius: 8px; background: var(--assistant-bg); padding: 10px; color: var(--fg); font-size: 15px; }
+.goal { background: var(--bg); }
+.goalHandle { cursor: grab; touch-action: none; }
+.goalHandle:active { cursor: grabbing; }
+.frameCounts { margin-left: 8px; padding: 0 3px; background: var(--bg); font-size: 11px; white-space: nowrap; }
+.card { border: 1px solid var(--border); border-radius: 6px; background: var(--assistant-bg); color: var(--fg); padding: 9px; text-align: left; font-size: 13px; line-height: 1.2; }
+.card strong, .card span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card span { margin-top: 3px; }
+.preview :global(.react-flow__handle) { visibility: hidden; pointer-events: none; }
+.preview :global(.react-flow__edge-textbg) { fill: var(--bg); stroke: var(--border); }
+.preview :global(.react-flow__edge-text) { fill: var(--fg); }
+.company, .goal { background: transparent; }
+.company strong, .goal strong { background: var(--bg); }
+
+.focusSelected { min-height: 44px; padding: 8px 12px; font: inherit; color: var(--vscode-button-foreground); background: var(--vscode-button-background); border: 1px solid var(--vscode-contrastBorder, transparent); border-radius: 4px; cursor: pointer; }
+.focusSelected:disabled { opacity: .5; cursor: default; }
+.preview { --forward-traffic: color-mix(in srgb, var(--fg) 75%, var(--mention-fg)); --reverse-traffic: color-mix(in srgb, var(--fg) 75%, var(--error-fg)); }
+.card { border-left: 4px solid var(--fg); }
+.idle { border-left-color: var(--fg); }
+.running { border-left-color: var(--forward-traffic); animation: working 1.5s ease-in-out infinite; }
+.needs-input { border-left: 5px dashed var(--fg); }
+.error { border-left-color: var(--reverse-traffic); }
+.stopped { border-left: 4px dashed var(--stopped-fg); }
+.unknown { border-left: 4px dotted var(--fg); }
+.forward { color: var(--forward-traffic); }
+.reverse { color: var(--reverse-traffic); }
+.forward .traffic { transform: translateY(-3px); }
+.reverse .traffic { transform: translateY(3px); }
+.traffic { fill: none; stroke: currentColor; stroke-width: 4; stroke-dasharray: 7 4; pointer-events: none; transition: opacity 1s linear; }
+.traffic[data-waiting="true"] { stroke-width: 5; }
+.flowForward { animation: travelForward .8s linear infinite; }
+.flowReverse { animation: travelReverse .8s linear infinite; }
+.waitLabel { fill: currentColor; font-size: 12px; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; pointer-events: none; }
+.minimap { width: 150px !important; height: 90px !important; background: var(--bg) !important; border: 1px solid var(--border); }
+.legend { max-width: min(360px, 70vw); background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 8px; }
+.legend summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+.legend summary::before { content: '+'; margin-right: 8px; }
+.legend[open] summary::before { content: '-'; }
+.legend p { margin: 8px 0; }
+@keyframes travelForward { to { stroke-dashoffset: -22; } }
+@keyframes travelReverse { to { stroke-dashoffset: 22; } }
+@keyframes working { 50% { box-shadow: inset 3px 0 var(--forward-traffic); } }
+@media (prefers-reduced-motion: reduce) { .running, .flowForward, .flowReverse { animation: none; } .traffic { transition: none; } }

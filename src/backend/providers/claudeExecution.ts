@@ -1,4 +1,7 @@
 import { nativeClaudeSessionId } from '../../shared/sessionId';
+import { statSync } from 'fs';
+import * as path from 'path';
+import { requireWritableInput, stageInputEvents } from './nativeInput';
 import { spawn } from 'child_process';
 import { agentEnvironment } from '../agentEnvironment';
 import { nativeQuestionAnswers, resolveClaudeQuestion, clearClaudeQuestions } from './claudeQuestions';
@@ -9,18 +12,42 @@ import { attachProcHandlers, broadcastBgTasks } from '../cliHandler';
 import type { SessionState } from '../sessionState';
 import { noteCliLaunch } from '../cliLaunchCount';
 import { providerCommand, providerNetworkEnvironment, vpnMode } from '../providerVpn';
+import { windowsBatchCommand } from './windowsBatchCommand';
+import type { CodexOwnershipBinding } from './rpc';
+import { DurableSupervisorEvidence } from '../durableSupervisorEvidence';
 export { getCliLaunchCount, resetCliLaunchCount } from '../cliLaunchCount';
 const ALLOWED_TOOLS = ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'AskUserQuestion'];
 const PLAN_BLOCKED_TOOLS = ['Write', 'Edit', 'AskUserQuestion'];
 const STOP_INTERRUPT_TIMEOUT_MS = 5_000;
+const ownedProcesses = new WeakMap<object, CodexOwnershipBinding>();
 
-export function handleSend(s: SessionState, msg: { type?: string; text?: string; images?: Array<{ data: string; mediaType: string; name?: string }>; mode?: string; _silent?: boolean; _askResume?: boolean }) {
+function checkOwnership(s: SessionState, ownership?: CodexOwnershipBinding, proc = s.currentProc): void {
+  const existing = proc && ownedProcesses.get(proc);
+  if ((proc && existing !== ownership && (existing || ownership)) || ownership && (s.sessionId !== ownership.owner.sessionId ||
+    !ownership.evidence.matches(ownership.owner) || !ownership.store.isActive(ownership.owner) ||
+    ownership.store.isInventoried(ownership.owner) && (!(ownership.evidence instanceof DurableSupervisorEvidence) ||
+      !ownership.evidence.matchesStore(ownership.store)))) throw new Error('Claude session ownership unavailable');
+}
+
+export function handleSend(s: SessionState, msg: { type?: string; text?: string; images?: Array<{ data: string; mediaType: string; name?: string }>; mode?: string; _silent?: boolean; _askResume?: boolean }, beforeSubmit?: () => void, ownership?: CodexOwnershipBinding) {
+  checkOwnership(s, ownership);
   const text = msg.text ?? '';
   const images = msg.images;
   // Any send spends tokens, including a mid-turn inject and a silent retry, so it is
   // what keeps the usage poller awake (and wakes it after a paused hour).
   noteUsageActivity();
   const route = vpnMode('claude');
+  const supervisor = IS_WIN ? process.env.ARGUS_CLAUDE_SUPERVISOR : undefined;
+  if (ownership && supervisor === undefined) throw new Error('Claude session ownership requires a Windows supervisor');
+  if (supervisor !== undefined) {
+    let available = false;
+    try { available = path.win32.isAbsolute(supervisor) && statSync(supervisor).isFile(); } catch { /* unavailable */ }
+    if (!available) {
+      s.broadcast(JSON.stringify({ type: 'error', text: 'Failed to start Claude CLI: Configured Claude supervisor is unavailable' }));
+      if (s.cliDone || !s.currentProc) s.broadcast(JSON.stringify({ type: 'done' }));
+      return;
+    }
+  }
 
   if (s.currentProc?.stdin?.writable && !s.cliDone && !msg._silent && !msg._askResume) {
     if ((s.currentProcKey?.startsWith('dedicated:') ? 'dedicated' : 'normal') !== route) {
@@ -28,6 +55,7 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
       return;
     }
     s.lastMessage = { text, images, mode: msg.mode };
+    s.lastInputMode = msg.mode;
     // A question still open in this process blocks the CLI, so the message would never be
     // read. Writing instead of choosing is an answer of its own: decline the question and
     // let the model read the message next.
@@ -47,6 +75,7 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
     if (text) contentBlocks.push({ type: 'text', text });
     const stdinMsg = JSON.stringify({ type: 'user', message: { role: 'user', content: contentBlocks } });
     s.sendLog('info', `Mid-turn inject: ${stdinMsg.length} bytes to stdin`);
+    checkOwnership(s, ownership);
     s.currentProc.stdin.write(stdinMsg + '\n');
     // The turn stops being the CLI's own the moment the user speaks into it: they are now
     // waiting on this answer, so it must ring on completion. This branch returns before the
@@ -56,7 +85,7 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
     return;
   }
 
-  if (!msg._silent) {
+  if (!msg._silent && !beforeSubmit) {
     s.broadcast(JSON.stringify({ type: 'message', message: { id: String(Date.now()), role: 'user', content: text, images } }));
   }
 
@@ -93,14 +122,15 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
   } else if (msg.mode === 'full-access') {
     baseArgs.push('--permission-mode', 'bypassPermissions');
   }
-  const procKey = route + ':' + baseArgs.join(' ');
+  const procKey = route + ':' + (supervisor ?? '') + ':' + (ownership ? ownership.owner.generation + ':' : '') + baseArgs.join(' ');
   const args = [...baseArgs];
   if (s.sessionId && (!s.currentProc || s.currentProcKey !== procKey)) {
     args.push('--resume', nativeClaudeSessionId(s.sessionId));
   }
 
   if (!msg._silent) {
-    s.lastMessage = { text, images, mode: msg.mode };
+    s.lastMessage = beforeSubmit ? null : { text, images, mode: msg.mode };
+    s.lastInputMode = msg.mode;
     s.watchdog.state.autoRetryCount = 0;
   }
 
@@ -148,7 +178,16 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
     // kills the server process and every other client's connection with it.
     try {
       const command = providerCommand('claude', route, claudeBin, args, IS_WIN);
-      proc = spawn(command.binary, command.args, { cwd: s.workspaceDir, stdio: ['pipe', 'pipe', 'pipe'], shell: command.shell, windowsHide: true, env: providerNetworkEnvironment(route, agentEnvironment(s)) });
+      const supervisedArgs = supervisor !== undefined && command.shell
+        ? [`"${process.env.ComSpec || 'cmd.exe'}"`, '/d', '/e:on', '/v:off', '/s', '/c', windowsBatchCommand(claudeBin, command.args)]
+        : [command.binary, ...command.args];
+      const options = { cwd: s.workspaceDir, shell: supervisor !== undefined ? false : command.shell,
+        argv0: supervisor !== undefined && command.shell ? `"${supervisor}"` : undefined,
+        windowsVerbatimArguments: supervisor !== undefined && command.shell, windowsHide: true, env: providerNetworkEnvironment(route, agentEnvironment(s)) };
+      checkOwnership(s, ownership);
+      proc = ownership ? ownership.evidence.spawn(supervisor!, supervisedArgs[0], supervisedArgs.slice(1), options)
+        : spawn(supervisor ?? command.binary, supervisor !== undefined ? supervisedArgs : command.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] });
+      if (ownership) ownedProcesses.set(proc, ownership);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       s.currentProc = undefined;
@@ -162,10 +201,9 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
     noteCliLaunch('claude');
     s.currentProc = proc;
     s.currentProcKey = procKey;
-    attachProcHandlers(s, proc);
+    attachProcHandlers(s, proc, () => checkOwnership(s, ownership, proc));
   }
   s.askViaStdio = askViaStdio;
-
   // Reaped when a *new* process is spawned, not on every send. An orphan is created by a
   // process dying (hard kill, kill-all, daemon respawn - see
   // !notes/tasks/empty-1s-turn/notes.md), and the replacement cannot deliver the
@@ -180,7 +218,7 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
     s.pendingBgTasks.clear();
     broadcastBgTasks(s);
   }
-  if (!msg._askResume) {
+  if (!msg._askResume && !beforeSubmit) {
     s.broadcast(JSON.stringify({ type: 'thinking_start', reused: canReuse }));
   }
   s.watchdog.state.lastEventTime = Date.now();
@@ -202,7 +240,20 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
   if (text) contentBlocks.push({ type: 'text', text });
   const stdinMsg = JSON.stringify({ type: 'user', message: { role: 'user', content: contentBlocks } });
   s.sendLog('debug', `stdin: ${stdinMsg.length} bytes`);
-  proc.stdin!.write(stdinMsg + '\n');
+  const frame = stdinMsg + '\n';
+  checkOwnership(s, ownership, proc);
+  if (beforeSubmit) {
+    const publish = stageInputEvents(s, () => {
+      s.broadcast(JSON.stringify({ type: 'message', message: { id: String(Date.now()), role: 'user', content: text, images } }));
+      s.broadcast(JSON.stringify({ type: 'thinking_start', reused: canReuse }));
+    });
+    if (s.currentProc !== proc || proc.pid === undefined || proc.killed) throw new Error('Provider process is unavailable');
+    const input = requireWritableInput(proc.stdin);
+    beforeSubmit();
+    checkOwnership(s, ownership, proc);
+    input.write(frame);
+    publish();
+  } else proc.stdin!.write(frame);
 }
 
 // Sends the reply to a question asked through `can_use_tool`, now or as soon as the CLI's
@@ -230,7 +281,8 @@ export function declinePendingAsks(s: SessionState, message: string, reason: 'ca
   clearClaudeQuestions(s, reason, false);
 }
 
-export function handleToolAnswer(s: SessionState, msg: { type: string; id?: string; answers?: unknown; mode?: string }) {
+export function handleToolAnswer(s: SessionState, msg: { type: string; id?: string; answers?: unknown; mode?: string }, ownership?: CodexOwnershipBinding) {
+  checkOwnership(s, ownership);
   const answerId = msg.id ?? '';
   const answers = nativeQuestionAnswers(s, answerId, msg.answers);
   const content = JSON.stringify({ answers });
@@ -288,7 +340,7 @@ export function abortPendingStop(s: SessionState, reason: string) {
   killProc(stale);
 }
 
-export function handleStop(s: SessionState) {
+export function handleStop(s: SessionState, ownership?: CodexOwnershipBinding) {
   s.watchdog.state.active = false;
   if (s.watchdog.state.retryTimer) {
     clearTimeout(s.watchdog.state.retryTimer);
@@ -297,7 +349,9 @@ export function handleStop(s: SessionState) {
   s.watchdog.state.retrying = false;
   // A question waiting in-process blocks the CLI; decline it before the interrupt so the
   // turn can end and acknowledge.
-  declinePendingAsks(s, 'The user stopped the turn.');
+  let permitted = true;
+  try { checkOwnership(s, ownership); } catch { permitted = false; }
+  if (permitted) declinePendingAsks(s, 'The user stopped the turn.');
   for (const toolId of s.pendingAskTools) {
     const tc = s.toolMap.get(toolId);
     s.broadcast(JSON.stringify({ type: 'tool_end', call: { id: toolId, name: tc?.name ?? 'AskUserQuestion', input: tc?.input ?? {}, result: JSON.stringify({ cancelled: true }) } }));
@@ -313,7 +367,7 @@ export function handleStop(s: SessionState) {
   // with no `--resume`, that answer lands after the abandoned message, and the abandoned
   // message is no longer last.
   const proc = s.currentProc;
-  if (proc && !s.cliDone && interruptProc(proc)) {
+  if (permitted && proc && !s.cliDone && interruptProc(proc)) {
     s.stopping = true;
     s.sendLog('info', 'Stop: interrupting the turn, keeping the CLI for reuse');
     s.stopKillTimer = setTimeout(() => {

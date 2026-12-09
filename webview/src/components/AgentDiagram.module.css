@@ -1,8 +1,12 @@
 .diagram { min-width: 0; }
+.surface { position: relative; }
 .toolbar, .legend, .collapse { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
+.toolbar { position: absolute; top: 8px; right: 8px; z-index: 1; margin: 0; padding: 4px; background: var(--assistant-bg); border: 1px solid var(--border); border-radius: 4px; }
+.helpPanel { position: absolute; top: 56px; right: 8px; z-index: 2; width: min(460px, calc(100% - 16px)); max-height: calc(100% - 64px); overflow: auto; padding: 12px; background: var(--assistant-bg); border: 1px solid var(--border); }
+.srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .toolbar output { min-width: 4em; }
 .help { margin: 8px 0; }
-.canvas { display: block; width: 100%; height: clamp(360px, 60vh, 620px); background: var(--assistant-bg); border: 1px solid var(--border); touch-action: none; cursor: grab; }
+.canvas { display: block; width: 100%; height: clamp(360px, calc(100vh - 140px), 900px); background: var(--assistant-bg); border: 1px solid var(--border); touch-action: none; cursor: grab; }
 .canvas:active { cursor: grabbing; }
 .canvas:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 .canvas path[role="button"] { cursor: pointer; }

@@ -4,6 +4,39 @@ const { randomUUID } = require('node:crypto');
 const { getOrCreateChannel, destroyChannel } = require('../out/backend/channel');
 const { sendCachedEarlierPage } = require('../out/backend/sessionPages');
 
+test('stored and recent replay keeps client errors without duplicating a submitted turn', () => {
+  const cwd = `replay-error-${randomUUID()}`;
+  const frames = [];
+  const socket = { readyState: 1, send: raw => frames.push(JSON.parse(raw)) };
+  const original = [
+    { id: 'a', role: 'user', content: 'Prepare inventory' },
+    { id: 'b', role: 'assistant', content: 'Ready' },
+    { id: 'c', role: 'user', content: 'Stock notice' },
+    { id: 'd', role: 'assistant', content: 'Checked' },
+  ];
+  try {
+    const channel = getOrCreateChannel(cwd);
+    channel.addClient(socket, true);
+    const state = channel.getClientState(socket);
+    state.sessionId = randomUUID();
+    for (const message of original.slice(0, 2)) state.broadcast(JSON.stringify({ type: 'message', message }));
+    state.broadcast(JSON.stringify({ type: 'error', text: 'Input was unavailable' }));
+    for (const message of original.slice(2)) state.broadcast(JSON.stringify({ type: 'message', message }));
+    frames.length = 0;
+    channel.replayHistory(socket, original);
+    const messages = frames.find(frame => frame.type === 'sessionLoaded').messages;
+    assert.deepEqual(messages.map(message => [message.role, message.content]), [
+      ['user', 'Prepare inventory'], ['assistant', 'Ready'], ['error', 'Input was unavailable'],
+      ['user', 'Stock notice'], ['assistant', 'Checked'],
+    ]);
+    frames.length = 0;
+    channel.replayHistory(socket, [{ id: 'other', role: 'user', content: 'Earlier conversation' }]);
+    const unmatched = frames.find(frame => frame.type === 'sessionLoaded').messages;
+    assert.equal(unmatched.filter(message => message.role === 'error').length, 1);
+    assert.equal(unmatched.filter(message => message.content === 'Stock notice').length, 1);
+  } finally { destroyChannel(cwd); }
+});
+
 test('large active replies open at the tail, retain earlier blocks and continue streaming', () => {
   const cwd = `large-replay-${randomUUID()}`;
   const frames = [];

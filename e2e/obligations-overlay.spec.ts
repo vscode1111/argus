@@ -56,6 +56,7 @@ test('hub groups, task reference, and company-goal Work and Review sessions rend
     'Work · Stock worker', 'Review · Reports check', 'Review · Registered review',
   ]);
   const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
+  await dashboard.getByText('Filters', { exact: true }).click();
   await dashboard.getByRole('combobox', { name: 'Company', exact: true }).selectOption('dispatch');
   await expect(overlay).toContainText('No hub summary for this company.');
   await dashboard.getByRole('combobox', { name: 'Company', exact: true }).selectOption('');
@@ -84,6 +85,7 @@ test('company root navigation requires a unique live supervisory root', async ({
   await expect(region).toContainText(task.text);
   await expect(region.getByRole('button', { name: /Inventory (lead|alternate)/ })).toHaveCount(0);
   await expect(region.getByText('provisional, untrusted', { exact: false })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Table', exact: true }).click();
   await update([root, other], []);
   await expect(page.getByRole('table')).toContainText(other.title);
   await expect(region.getByRole('button', { name: /Inventory (lead|alternate)/ })).toHaveCount(0);
@@ -146,6 +148,7 @@ test('drag ordering survives reload with fresh cards, and offline retry leaves a
   const offlineRequest = await respond(page, [{ company, status: 'offline' }], requestId);
   await expect(overlay).toContainText('Hub offline');
   await expect(overlay).not.toContainText(task.text);
+  await page.getByRole('button', { name: 'Table', exact: true }).click();
   await expect(page.getByRole('table', { name: 'Agent sessions' })).toBeVisible();
   await overlay.getByRole('button', { name: 'Retry obligations' }).click();
   await respond(page, [ready], offlineRequest);

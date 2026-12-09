@@ -1,5 +1,13 @@
 import { test, expect } from '@playwright/test';
-import { node, snapshot, setup, sync, emit, requests, expandAgents } from './fixtures/agent-graph-ui';
+import { node, snapshot, setup, sync, emit, requests, expandAgents, completeResume } from './fixtures/agent-graph-ui';
+test('Agents remains pointer and keyboard reachable beside the session name', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 600 });
+  await setup(page); await sync(page); await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  const toggle = page.getByRole('button', { name: /^Agents, / });
+  await toggle.click(); await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await toggle.focus(); await toggle.press('Enter'); await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await toggle.press('Enter'); await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+});
 test('linked sessions follow the viewed identity and preserve multiple parents and navigation', async ({ page }) => {
   const graph = snapshot();
   Object.assign(graph.nodes[2], { selected: { model: 'inventory-model' } });
@@ -22,7 +30,7 @@ test('linked sessions follow the viewed identity and preserve multiple parents a
   await expect(page.getByRole('button', { name: 'Agent dashboard' })).toBeVisible();
   await expect(toggle).toBeVisible();
   await expect(agents.getByRole('button', { name: /Stock worker/ })).toBeVisible();
-  await expect(agents.getByRole('img', { name: 'Needs input' })).toBeVisible(); await expect(agents).toContainText('Choose section'); await expect(agents.getByRole('img', { name: 'Last: Turn finished' })).toBeVisible();
+  await expect(agents.getByRole('img', { name: 'Needs input' })).toBeVisible(); await expect(agents).not.toContainText('Choose section'); await expect(agents.getByRole('img', { name: 'Review an approval' })).toBeVisible(); await expect(agents.getByRole('img', { name: 'Last: Turn finished' })).toBeVisible();
   await expect(agents).not.toContainText('Turn finished'); // shown as an icon, the wording lives in its name and tooltip
   await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
   // Parents sit on the header line, outside the linked-sessions panel, which a worker hides entirely.
@@ -53,7 +61,7 @@ test('Escape opens the first parent after any open modal has closed', async ({ p
   await expect.poll(async () => (await requests(page)).filter(message => message.type === 'resumeSession').map(message => message.id))
     .toEqual(['parent']);
 });
-test('long question captions show two lines with an ellipsis', async ({ page }) => {
+test('pending requests use a short accessible indicator without exposing question text', async ({ page }) => {
   const question = 'Which inventory changes should be included in the next warehouse report? '.repeat(6).trim();
   const value = snapshot();
   Object.assign(value.nodes[0], { pendingInteraction: { title: 'Inventory review', questions: [{ question }] } });
@@ -64,29 +72,18 @@ test('long question captions show two lines with an ellipsis', async ({ page }) 
   for (const id of ['parent']) {
     await emit(page, { type: 'sessionLoaded', id, messages: [] });
     await expandAgents(page);
-    const caption = panel.getByText(question, { exact: true });
     for (const width of [320, 768, 1280]) {
       await page.setViewportSize({ width, height: 800 });
-      const layout = await caption.evaluate(element => {
-        const sample = element.cloneNode() as HTMLElement;
-        sample.textContent = 'A';
-        element.after(sample);
-        const line = sample.getBoundingClientRect().height;
-        sample.remove();
-        return {
-          lines: element.getBoundingClientRect().height / line,
-          clamp: getComputedStyle(element).webkitLineClamp,
-          clipped: element.scrollHeight > element.clientHeight,
-        };
-      });
-      expect(layout).toEqual({ lines: 2, clamp: '2', clipped: true });
+      await expect(panel.getByText(question, { exact: true })).toHaveCount(0);
+      await expect(panel.getByRole('img', { name: 'Review an approval' })).toBeVisible();
       await expect(panel.getByRole('img', { name: 'Last: Turn finished' }).first()).toHaveAttribute('title', 'Last: Turn finished');
     }
   }
   // On the header line a parent stays one line high; its question and last event move to the tooltip.
   await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
   const chip = page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', { name: /Inventory coordinator/ });
-  await expect(chip).toHaveAttribute('title', new RegExp(question.slice(0, 40)));
+  await expect(chip).not.toHaveAttribute('title', new RegExp(question.slice(0, 40)));
+  await expect(chip.getByRole('img', { name: 'Review an approval' })).toBeVisible();
   await expect(chip).toHaveAttribute('title', /Last: Turn finished/);
   for (const width of [320, 768, 1280]) {
     await page.setViewportSize({ width, height: 800 });
@@ -300,11 +297,11 @@ test('the sub-session panel opens collapsed and stays open only while moving thr
   await toggle.click();
   await panel.getByRole('button', { name: /Stock worker/ }).click();
   await expect.poll(async () => (await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('child');
-  await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
+  await completeResume(page, 'child');
   await expect(page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', { name: /Inventory coordinator/ })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect.poll(async () => (await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('parent');
-  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await completeResume(page, 'parent');
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
   await expect(panel.getByRole('button', { name: /Stock worker/ })).toBeVisible();
   // A session opened from anywhere else (history, deep link, another panel) starts collapsed again.
@@ -314,7 +311,7 @@ test('the sub-session panel opens collapsed and stays open only while moving thr
   // Control: moving through the panel while it is collapsed does not open it.
   await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
   await page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', { name: /Inventory coordinator/ }).click();
-  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await completeResume(page, 'parent');
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
 });
 
@@ -347,13 +344,13 @@ test('returning from a sub-session restores the scroll position of the children 
   await expect.poll(() => list.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
   const before = await list.evaluate(el => el.scrollTop);
   await page.getByRole('button', { name: /Worker 17/ }).click();
-  await emit(page, { type: 'sessionLoaded', id: 'k17', messages: [] });
+  await completeResume(page, 'k17');
   await expect(list).toHaveCount(0); // the list unmounts while the child is shown, which is what lost the position
   // The list is also absent during the loading gap, so wait for the child view itself:
   // an Escape that lands before it commits has no parent to go to and is dropped.
   await expect(page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', { name: /Inventory coordinator/ })).toBeVisible();
   await page.keyboard.press('Escape');
-  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await completeResume(page, 'parent');
   await expect.poll(() => list.evaluate(el => el.scrollTop)).toBe(before);
   // Arriving some other way opens collapsed; expanding still lands on the remembered position.
   await emit(page, { type: 'sessionLoaded', id: 'second', messages: [] });
@@ -399,7 +396,7 @@ test('cards show the turn time and tokens as a second line, ticking only while r
     const cards = [...list.children] as HTMLElement[];
     const rowTop = cards[0].getBoundingClientRect().top;
     return cards.filter(card => Math.abs(card.getBoundingClientRect().top - rowTop) < 1)
-      .map(card => ({ lines: card.childElementCount > 2 ? 2 : 1, top: Math.round(card.firstElementChild!.getBoundingClientRect().top) }));
+      .map(card => ({ lines: card.querySelector('[data-testid="turn-stats"]') ? 2 : 1, top: Math.round(card.firstElementChild!.getBoundingClientRect().top) }));
   });
   expect(new Set(tops.map(t => t.lines)).size).toBe(2);
   expect(new Set(tops.map(t => t.top)).size).toBe(1);

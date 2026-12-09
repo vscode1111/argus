@@ -78,25 +78,42 @@ function removeBgTask(s: SessionState, id: string | undefined): void {
 // --allowedTools and waits for the reply. AskUserQuestion is the only one meant to ask: its
 // request is held until the user answers (see handleToolAnswer). Anything else is denied,
 // which is what --print does on its own without the flag, so no tool gains permission.
-function handleControlRequest(s: SessionState, event: Record<string, unknown>): void {
+const pendingControlReplies = new WeakMap<SessionState, Set<string>>();
+
+function handleControlRequest(s: SessionState, event: Record<string, unknown>, proc = s.currentProc, checkOwnership?: () => void): void {
   const request = (event.request ?? {}) as Record<string, unknown>;
   const requestId = typeof event.request_id === 'string' ? event.request_id : '';
   if (request.subtype !== 'can_use_tool' || !requestId) return;
   const toolName = String(request.tool_name ?? '');
   const toolId = String(request.tool_use_id ?? '');
+  const write = (response: Record<string, unknown>, completed?: (error?: Error | null) => void): boolean => {
+    if (s.currentProc !== proc) return false;
+    try { checkOwnership?.(); } catch {
+      s.sendLog('warn', 'Refusing control response: Claude session ownership unavailable');
+      return false;
+    }
+    if (s.currentProc !== proc) return false;
+    return writeControlResponse(proc, requestId, response, completed);
+  };
   if (toolName !== 'AskUserQuestion' || !toolId || s.stopping) {
     s.sendLog('info', `Denied ${toolName || 'tool'} permission request`);
-    writeControlResponse(s.currentProc, requestId, { behavior: 'deny', message: s.stopping ? 'The user stopped the turn.' : `${toolName} is not permitted in this session.` });
+    write({ behavior: 'deny', message: s.stopping ? 'The user stopped the turn.' : `${toolName} is not permitted in this session.` });
     return;
   }
   const early = s.askReplies.get(toolId);
   if (early) {
-    s.askReplies.delete(toolId);
-    writeControlResponse(s.currentProc, requestId, early);
+    let pending = pendingControlReplies.get(s);
+    if (!pending) { pending = new Set(); pendingControlReplies.set(s, pending); }
+    if (pending.has(toolId)) return;
+    pending.add(toolId);
+    if (!write(early, error => {
+      pending!.delete(toolId);
+      if (!error && s.currentProc === proc && s.askReplies.get(toolId) === early) s.askReplies.delete(toolId);
+    })) pending.delete(toolId);
     return;
   }
   if (s.answeredTools.has(toolId) || !s.pendingAskTools.has(toolId) && s.toolMap.has(toolId)) {
-    writeControlResponse(s.currentProc, requestId, { behavior: 'deny', message: 'This question is no longer pending.' });
+    write({ behavior: 'deny', message: 'This question is no longer pending.' });
     return;
   }
   if (!s.pendingAskTools.has(toolId) && !s.answeredTools.has(toolId)) {
@@ -110,12 +127,12 @@ function handleControlRequest(s: SessionState, event: Record<string, unknown>): 
   showClaudeQuestion(s);
 }
 
-export function handleCliEvent(s: SessionState, event: Record<string, unknown>): void {
+export function handleCliEvent(s: SessionState, event: Record<string, unknown>, proc = s.currentProc, checkControlOwnership?: () => void): void {
   s.sendLog('debug', `event: ${event.type} ${JSON.stringify(event).slice(0, 120)}`);
 
   // Before the stop guard: a request the CLI is blocked on must be answered (denied while
   // stopping) or the interrupted turn never acknowledges.
-  if (event.type === 'control_request') { handleControlRequest(s, event); return; }
+  if (event.type === 'control_request') { handleControlRequest(s, event, proc, checkControlOwnership); return; }
 
   // A stop interrupts the CLI instead of killing it, so the turn the user ended keeps
   // emitting for a few more milliseconds and signs off with an is_error `result`. None of
@@ -460,7 +477,7 @@ function handleResult(s: SessionState, event: Record<string, unknown>): void {
   }
 }
 
-export function attachProcHandlers(s: SessionState, proc: ReturnType<typeof spawn>): void {
+export function attachProcHandlers(s: SessionState, proc: ReturnType<typeof spawn>, checkControlOwnership?: () => void): void {
   // A detached proc (stop, /clear, respawn on changed args) is dead to this session:
   // what it still has buffered belongs to a turn the user already ended and must not
   // land in the state of the turn that replaced it. The spawn path assigns
@@ -475,6 +492,7 @@ export function attachProcHandlers(s: SessionState, proc: ReturnType<typeof spaw
     s.buffer = lines.pop() ?? '';
 
     for (const line of lines) {
+      if (detached()) break;
       const trimmed = line.trim();
       if (!trimmed) continue;
       let event: Record<string, unknown>;
@@ -489,7 +507,7 @@ export function attachProcHandlers(s: SessionState, proc: ReturnType<typeof spaw
         }
         continue;
       }
-      handleCliEvent(s, event);
+      handleCliEvent(s, event, proc, checkControlOwnership);
     }
   });
 

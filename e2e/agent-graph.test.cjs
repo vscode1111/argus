@@ -1,9 +1,10 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const out = process.env.ARGUS_TEST_OUT || path.join(__dirname, '../out');
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'graph-contract-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const { AgentGraph } = require('../out/backend/agentGraph'); const file = path.join(dir, 'graph.sqlite');
+  const { AgentGraph } = require(path.join(out, 'backend/agentGraph')); const file = path.join(dir, 'graph.sqlite');
   return { dir, file, graph: new AgentGraph(file), AgentGraph };
 }
 const node = (id, role = 'work') => ({ id, providerId: 'claude', role, workspace: 'D:/inventory', company: 'inventory', goal: 'stock', title: id, createdAt: 1, updatedAt: 1 });
@@ -114,7 +115,7 @@ test('reopening an existing graph indexes both foreign-key cascade lookups', t =
 
 test('worker sandbox mode validates, binds and round-trips with legacy compatibility', t => {
   const { graph, file, AgentGraph } = fixture(t);
-  const { worker } = require('../out/backend/agentGraphValidation');
+  const { worker } = require(path.join(out, 'backend/agentGraphValidation'));
   assert.deepEqual(worker(document().workers.work), document().workers.work);
   for (const mode of ['edit', 'plan', 'full-access']) {
     const data = document(); data.workers.work.mode = mode;
@@ -127,7 +128,7 @@ test('worker sandbox mode validates, binds and round-trips with legacy compatibi
 });
 
 test('snapshot import keeps worker sandbox mode', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport');
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport'));
   const root = path.join(dir, 'source'); fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, 'stock.goal.json'), JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
   fs.writeFileSync(path.join(root, 'work.json'), JSON.stringify({ company: 'inventory', goal: 'stock', key: 'work', ...document().workers.work, mode: 'plan' }));
@@ -137,7 +138,7 @@ test('snapshot import keeps worker sandbox mode', t => {
   assert.equal(graph.readScope('inventory', 'stock').data.workers.work.mode, 'plan');
 });
 test('S2-I1 actual checkpoint locks reject live/unreadable flat and nested sources and are rechecked', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport');
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport'));
   for (const nested of [false, true]) {
     const root = path.join(dir, nested ? 'nested' : 'flat'); fs.mkdirSync(root); const folder = nested ? path.join(root, 'stock') : root; if (nested) fs.mkdirSync(folder);
     fs.writeFileSync(path.join(root, 'stock.goal.json'), JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
@@ -157,14 +158,14 @@ test('S2-I1 actual checkpoint locks reject live/unreadable flat and nested sourc
   }
 });
 test('S2-I2 legitimate reserved-word worker keys are preserved rather than silently excluded', t => {
-  const { dir } = fixture(t); const { readAgentImport } = require('../out/backend/agentGraphImport'); const root = path.join(dir, 'source'); fs.mkdirSync(root);
+  const { dir } = fixture(t); const { readAgentImport } = require(path.join(out, 'backend/agentGraphImport')); const root = path.join(dir, 'source'); fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, 'stock.goal.json'), JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
   const keys = ['auth-work', 'response-review', 'daemon-work'];
   for (const key of keys) fs.writeFileSync(path.join(root, key + '.json'), JSON.stringify({ company: 'inventory', goal: 'stock', key, ...document().workers.work }));
   assert.deepEqual(Object.keys(readAgentImport({ root, company: 'inventory', goal: 'stock' }).data.workers).sort(), keys.sort());
 });
 test('S2-I2 ambiguous incomplete worker source cannot gain ownership', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport'); const root = path.join(dir, 'source'); fs.mkdirSync(root);
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport')); const root = path.join(dir, 'source'); fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, 'stock.goal.json'), JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
   fs.writeFileSync(path.join(root, 'auth-work.json'), '{}');
   assert.throws(() => commitAgentImport(graph, readAgentImport({ root, company: 'inventory', goal: 'stock' }), () => false), /mapping|ambiguous/);
@@ -218,7 +219,7 @@ test('scope metadata roundtrip, CAS, profile/review/worker invariants and durabl
   assert.equal(new AgentGraph(file).readScope('inventory', 'stock').owned, true);
 });
 test('snapshot importer is explicit, validated, transactional and receipt-idempotent after deletion', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport');
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport'));
   const root = path.join(dir, 'source'); fs.mkdirSync(root);
   const data = document(); fs.writeFileSync(path.join(root, 'stock.goal.json'), JSON.stringify({ company: 'inventory', goal: 'stock', ...data.goal, reviewCycles: data.reviewCycles }));
   fs.mkdirSync(path.join(root, 'stock')); fs.writeFileSync(path.join(root, 'stock/work.json'), JSON.stringify({ company: 'inventory', goal: 'stock', key: 'work', ...data.workers.work, sessionId: 'a' }));
@@ -232,7 +233,7 @@ test('snapshot importer is explicit, validated, transactional and receipt-idempo
   assert.throws(() => commitAgentImport(graph, readAgentImport(options), () => false), /owned/);
 });
 test('import rejects locks, conflicting duplicates, changed snapshots and escapes without source mutation', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport');
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport'));
   const root = path.join(dir, 'source'); fs.mkdirSync(root); const file = path.join(root, 'stock.goal.json');
   fs.writeFileSync(file, JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
   const options = { root, company: 'inventory', goal: 'stock' }, old = readAgentImport(options);
@@ -244,7 +245,7 @@ test('import rejects locks, conflicting duplicates, changed snapshots and escape
   assert.throws(() => readAgentImport(options), /lock/); assert.equal(fs.existsSync(file), true);
 });
 test('an import candidate cannot substitute metadata after its source fingerprint was checked', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport');
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport'));
   const root = path.join(dir, 'source'); fs.mkdirSync(root); fs.writeFileSync(path.join(root, 'stock.goal.json'), JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
   const candidate = readAgentImport({ root, company: 'inventory', goal: 'stock' }); candidate.data.goal.title = 'Substituted';
   commitAgentImport(graph, candidate, () => false);
@@ -263,7 +264,8 @@ test('configuration metadata and immutable worker keys survive reopen and concur
   data.coordinatorConfiguration = { operationId: 'selection', sourceTurnId: 'source', activeTurnId: 'active', sessionId: 'supervisor', status: 'queued',
     selection: { providerId: 'claude', model: '', effort: 'high', thinking: true }, profileRevision: 1, verifiedAt: 3 };
   graph.updateScope('inventory', 'stock', data, 0); const concurrent = new AgentGraph(file);
-  assert.deepEqual(concurrent.readScope('inventory', 'stock').data, data);
+  const { coordinatorConfiguration, ...canonicalData } = data;
+  assert.deepEqual(concurrent.readScope('inventory', 'stock').data, { ...canonicalData, orchestratorConfiguration: coordinatorConfiguration });
   const next = JSON.parse(JSON.stringify(data)); next.goal.profile = 'important'; next.goal.profileRevision = 2;
   graph.updateScope('inventory', 'stock', next, 1); assert.throws(() => concurrent.updateScope('inventory', 'stock', next, 1), /revision/);
   const changed = JSON.parse(JSON.stringify(next)); changed.workers.work.role = 'review'; assert.throws(() => graph.updateScope('inventory', 'stock', changed, 2), /worker_conflict/);
@@ -271,14 +273,28 @@ test('configuration metadata and immutable worker keys survive reopen and concur
   const membership = JSON.parse(JSON.stringify(data)); graph.updateScope('inventory', 'other', membership, 0);
   assert.equal(graph.snapshot().scopes.filter(s => s.data.workers.work).length, 2, 'same key across goals remains explicit and ambiguous to an unscoped consumer');
 });
+test('legacy and canonical scope configuration persist and import as canonical', t => {
+  const { graph, file, dir, AgentGraph } = fixture(t); const { readAgentImport } = require(path.join(out, 'backend/agentGraphImport'));
+  const config = { operationId: 'selection', status: 'queued', sessionId: 'supervisor' };
+  for (const [index, key] of ['coordinatorConfiguration', 'orchestratorConfiguration'].entries()) {
+    const data = { ...document(), [key]: config }, goal = `stock${index}`;
+    graph.updateScope('inventory', goal, data, 0);
+    const saved = new AgentGraph(file).readScope('inventory', goal).data;
+    assert.deepEqual(saved.orchestratorConfiguration, config); assert.equal(Object.hasOwn(saved, 'coordinatorConfiguration'), false);
+    const root = path.join(dir, `source${index}`); fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, `${goal}.goal.json`), JSON.stringify({ company: 'inventory', goal, ...data.goal, [key]: { ...config, continuation: 'ignored' } }));
+    const imported = readAgentImport({ root, company: 'inventory', goal }).data;
+    assert.deepEqual(imported.orchestratorConfiguration, config); assert.equal(Object.hasOwn(imported, 'coordinatorConfiguration'), false);
+  }
+});
 test('import allowlists exclude auxiliary files, source symlinks/oversize and unverifiable locks reject', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport');
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport'));
   const root = path.join(dir, 'source'); fs.mkdirSync(root); const file = path.join(root, 'stock.goal.json');
   const goal = { company: 'inventory', goal: 'stock', ...document().goal, coordinatorConfiguration: { operationId: 'selection', status: 'queued', continuation: '' } };
   fs.writeFileSync(file, JSON.stringify(goal)); fs.writeFileSync(path.join(root, 'work.log'), ''); fs.writeFileSync(path.join(root, 'work.prompt.txt'), '');
   fs.mkdirSync(path.join(root, 'stock')); const lock = path.join(root, 'stock/work.turn.lock'); fs.writeFileSync(lock, '{}');
   const options = { root, company: 'inventory', goal: 'stock' }; assert.throws(() => readAgentImport(options), /lock/); fs.unlinkSync(lock);
-  const candidate = readAgentImport(options); assert.equal('continuation' in candidate.data.coordinatorConfiguration, false);
+  const candidate = readAgentImport(options); assert.equal('continuation' in candidate.data.orchestratorConfiguration, false);
   commitAgentImport(graph, candidate, () => false); assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(goal));
   fs.writeFileSync(path.join(root, 'large.json'), ' '.repeat(65537)); assert.throws(() => readAgentImport(options), /limit/);
   fs.unlinkSync(path.join(root, 'large.json')); fs.rmdirSync(path.join(root, 'stock'));
@@ -286,7 +302,7 @@ test('import allowlists exclude auxiliary files, source symlinks/oversize and un
   assert.throws(() => readAgentImport(options), /containment/);
 });
 test('final import recheck follows target activity validation', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport');
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport'));
   const root = path.join(dir, 'source'); fs.mkdirSync(root); const file = path.join(root, 'stock.goal.json');
   fs.writeFileSync(file, JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
   fs.writeFileSync(path.join(root, 'work.json'), JSON.stringify({ company: 'inventory', goal: 'stock', key: 'work', ...document().workers.work, sessionId: 'a' }));
@@ -299,14 +315,14 @@ test('Windows workspace spelling does not turn an idempotent node into a conflic
   graph.putNodes([{ ...node('a'), workspace: 'd:\\INVENTORY' }]); assert.equal(graph.snapshot().nodes.length, 1);
 });
 test('ambiguous exact auxiliary JSON is not read or silently used to claim ownership', t => {
-  const { dir } = fixture(t); const { readAgentImport } = require('../out/backend/agentGraphImport'); const root = path.join(dir, 'source'); fs.mkdirSync(root);
+  const { dir } = fixture(t); const { readAgentImport } = require(path.join(out, 'backend/agentGraphImport')); const root = path.join(dir, 'source'); fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, 'stock.goal.json'), JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
   fs.writeFileSync(path.join(root, 'auth.json'), ''); fs.writeFileSync(path.join(root, 'token.json'), '');
   const open = fs.openSync; fs.openSync = function(file, ...args) { if (['auth.json', 'token.json'].includes(path.basename(file))) assert.fail('auxiliary contents read'); return open.call(this, file, ...args); };
   try { assert.throws(() => readAgentImport({ root, company: 'inventory', goal: 'stock' }), /ambiguous/); } finally { fs.openSync = open; }
 });
 test('a definitely dead lock is tolerated without deletion or modification', t => {
-  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require('../out/backend/agentGraphImport'); const root = path.join(dir, 'source'); fs.mkdirSync(root); fs.mkdirSync(path.join(root, 'stock'));
+  const { graph, dir } = fixture(t); const { readAgentImport, commitAgentImport } = require(path.join(out, 'backend/agentGraphImport')); const root = path.join(dir, 'source'); fs.mkdirSync(root); fs.mkdirSync(path.join(root, 'stock'));
   fs.writeFileSync(path.join(root, 'stock.goal.json'), JSON.stringify({ company: 'inventory', goal: 'stock', ...document().goal }));
   const file = path.join(root, 'stock/work.turn.lock'), bytes = JSON.stringify({ pid: 734343 }); fs.writeFileSync(file, bytes);
   const kill = process.kill; process.kill = function(pid, signal) { if (pid === 734343 && signal === 0) throw Object.assign(Error('gone'), { code: 'ESRCH' }); return kill.call(this, pid, signal); };

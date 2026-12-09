@@ -217,7 +217,7 @@ export const MessageList = forwardRef<MessageListHandle, Props>(function Message
   }, [messages, streaming]);
 
   return (
-    <div className={styles.wrapper}>
+    <div className={styles.wrapper} data-testid="transcript-area">
       <div className={styles.messages} ref={containerRef} onScroll={handleScroll}>
         {historySessionId && historyBefore > 0 && !loadingEarlier && (
           <button type="button" className={styles.loadEarlierBtn} onClick={() => loadEarlier(true)}>

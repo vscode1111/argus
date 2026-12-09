@@ -16,8 +16,7 @@
 .option:hover, .option:focus-visible { background: var(--vscode-list-hoverBackground); }
 .option[aria-selected="true"] { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
 .hint { font-size: 11px; color: var(--vscode-descriptionForeground); }
-.questionDialog { position: fixed; inset: 0; margin: auto; width: min(480px, calc(100vw - 32px)); max-height: min(80vh, 700px); padding: 20px; color: var(--vscode-foreground); background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border, #555); border-radius: 8px; box-shadow: 0 16px 48px #0008; }
-.questionDialog::backdrop { background: #0009; }
+.questionDialog { box-sizing: border-box; width: min(480px, 100%); max-height: 100%; overflow: auto; padding: 20px; color: var(--vscode-foreground); background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border, #555); border-radius: 8px; box-shadow: 0 16px 48px #0008; }
 .questionDialog form { display: flex; flex-direction: column; gap: 16px; }
 .questionDialog h2 { margin: 0; font-size: 16px; }
 .questionField { display: flex; flex-direction: column; gap: 8px; padding: 0; border: 0; }

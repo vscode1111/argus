@@ -8,6 +8,7 @@ import { bounded, name, sessionId, choice, kinds, type EdgeKind } from './agentG
 import { listAgentStates, findAgentState } from './channel';
 import { onAgentGraphChange, projectAgentState } from './agentGraphLive';
 import { provider } from './providers/registry';
+import { readSessionTotals, type SessionTotals } from './sessionStats';
 
 interface Filter { company?: string; goal?: string }
 interface Revision { epoch: string; seq: number }
@@ -26,8 +27,8 @@ export class AgentGraphService {
   private refreshing?: Promise<Snapshot>;
   constructor(readonly store: AgentGraph, private states = listAgentStates,
     private readTitles = (providerId: string, workspace: string, ids: readonly string[]) => provider(providerId).listTitles(workspace, ids)) {
-    this.stored = store.snapshot();
-    this.unsubscribe = [store.onChange(() => { this.stored = store.snapshot(); this.schedule(); }), onAgentGraphChange((state, event) => {
+    this.stored = store.snapshot({ projectSuper: true });
+    this.unsubscribe = [store.onChange(() => { this.stored = store.snapshot({ projectSuper: true }); this.schedule(); }), onAgentGraphChange((state, event) => {
       if (state?.sessionId && (event?.type === 'done' || event?.type === 'error' || event?.type === 'interaction' && event.request)
         && this.stored.edges.some(e => e.to === state.sessionId && e.forward?.awaitingReply)) store.resolveForward(state.sessionId);
       if (event?.type === 'sessionRenamed' && typeof event.id === 'string') {
@@ -38,7 +39,7 @@ export class AgentGraphService {
       this.schedule();
     })];
   }
-  capability() { return { version: 1, storeId: this.stored.storeId, orchestration: 1, scopeArchive: 1 }; }
+  capability() { return { version: 1, storeId: this.stored.storeId, orchestration: 1, scopeArchive: 1, superRegistration: 1 }; }
   private async refreshTitles(nodes: GraphNode[], force?: ReadonlySet<string>) {
     const needed = nodes.filter(node => force?.has(node.id) || !this.titles.has(node.id));
     const requested = new Map<string, { title: string; updatedAt?: number }>();
@@ -77,7 +78,9 @@ export class AgentGraphService {
     const stored = this.stored; const states = this.states();
     const ids = new Set(stored.nodes.map(n => n.id)); for (const id of this.titles.keys()) if (!ids.has(id)) this.titles.delete(id);
     this.knownIds = ids;
-    const nodes = stored.nodes.map(node => ({ ...node, title: this.titles.get(node.id)?.title ?? node.title, transcriptAt: this.titles.get(node.id)?.updatedAt ?? null, ...projectAgentState(states.find(s => s.sessionId === node.id)) }));
+    let totals: Record<string, SessionTotals> = {};
+    try { totals = readSessionTotals(stored.nodes.map(node => node.id), states); } catch { /* Statistics are optional; graph controls remain usable. */ }
+    const nodes = stored.nodes.map(node => ({ ...node, title: this.titles.get(node.id)?.title ?? node.title, transcriptAt: this.titles.get(node.id)?.updatedAt ?? null, ...projectAgentState(states.find(s => s.sessionId === node.id)), sessionTotals: totals[node.id] ?? null }));
     const value = { ...stored, nodes };
     const signature = JSON.stringify(value); if (Buffer.byteLength(signature) > 4 * 1024 * 1024) throw Error('graph_snapshot_limit');
     if (signature !== this.signature) { this.signature = signature; this.seq++; }
@@ -86,10 +89,10 @@ export class AgentGraphService {
   private refresh(): Promise<Snapshot> {
     return this.refreshing ?? (this.refreshing = this.current().finally(() => { this.refreshing = undefined; }));
   }
-  filter(snapshot: Omit<StoredGraph, 'nodes'> & { nodes: (StoredGraph['nodes'][number] & ReturnType<typeof projectAgentState> & { transcriptAt?: number | null })[]; revision: Revision }, filter: Filter = {}) {
+  filter(snapshot: Omit<StoredGraph, 'nodes'> & { nodes: (StoredGraph['nodes'][number] & ReturnType<typeof projectAgentState> & { transcriptAt?: number | null; sessionTotals?: SessionTotals | null })[]; revision: Revision }, filter: Filter = {}) {
     const matches = (company: string, goal: string) => (!filter.company || company === filter.company) && (!filter.goal || goal === filter.goal);
-    const scopes = snapshot.scopes.filter(s => matches(s.company, s.goal));
-    const members = new Set(scopes.flatMap(s => s.data ? [...Object.values(s.data.workers).map(w => w.sessionId), s.data.coordinatorConfiguration?.sessionId] : []).filter((id): id is string => typeof id === 'string'));
+    const scopes = snapshot.scopes.filter(s => matches(s.company, s.goal)).map(scope => scope.data?.orchestratorConfiguration ? { ...scope, data: { ...scope.data, coordinatorConfiguration: scope.data.orchestratorConfiguration } } : scope);
+    const members = new Set(scopes.flatMap(s => s.data ? [...Object.values(s.data.workers).map(w => w.sessionId), s.data.orchestratorConfiguration?.sessionId] : []).filter((id): id is string => typeof id === 'string'));
     const nodes = snapshot.nodes.filter(n => matches(n.company, n.goal) || members.has(n.id)); const ids = new Set(nodes.map(n => n.id));
     return { ...snapshot, nodes, edges: snapshot.edges.filter(e => ids.has(e.from) && ids.has(e.to)), scopes };
   }

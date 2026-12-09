@@ -55,12 +55,21 @@ test.describe('session history', () => {
   test('a session list cannot finish a pending switch before its transcript arrives', async ({ page }) => {
     const current = { id: '44444444-4444-4444-4444-444444444444', title: 'Current conversation', updatedAt: NOW };
     const chosen = { id: '55555555-5555-5555-5555-555555555555', title: 'Chosen conversation', updatedAt: NOW - 1000 };
+    const selections: string[] = [];
+    await page.routeWebSocket(/\/agent(?:\?|$)/, route => {
+      route.onMessage(raw => {
+        const request = JSON.parse(String(raw));
+        if (request.type === 'resumeSession' && request.id === chosen.id) selections.push(request.selectionRequestId);
+      });
+    });
+    await page.goto('/');
     await page.clock.install();
     await send(page, { type: 'sessionLoaded', id: current.id, messages: [{ id: 'current-message', role: 'user', content: 'Current request' }] });
     await openModal(page);
     await send(page, { type: 'sessionList', sessions: [current, chosen], currentId: current.id });
     await page.getByRole('dialog', { name: 'Session History' }).locator(`[data-session-id="${chosen.id}"]`).click();
     await expect(page.getByRole('status', { name: 'Loading session' })).toBeVisible();
+    await expect.poll(() => selections.length).toBe(1);
 
     await send(page, { type: 'sessionList', sessions: [current, chosen], currentId: chosen.id });
     await expect(page.getByRole('status', { name: 'Loading session' })).toBeVisible();
@@ -76,8 +85,13 @@ test.describe('session history', () => {
     await page.getByRole('button', { name: 'Retry loading' }).click();
     await expect(page.getByRole('status', { name: 'Loading session' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Retry loading' })).toHaveCount(0);
+    await expect.poll(() => selections.length).toBe(2);
+    expect(selections[1]).not.toBe(selections[0]);
 
-    await send(page, { type: 'sessionLoaded', id: chosen.id, messages: [{ id: 'chosen-message', role: 'user', content: 'Chosen request' }] });
+    await send(page, { type: 'sessionLoaded', id: chosen.id, selectionRequestId: selections[0], messages: [] });
+    await expect(page.getByRole('status', { name: 'Loading session' })).toBeVisible();
+
+    await send(page, { type: 'sessionLoaded', id: chosen.id, selectionRequestId: selections[1], messages: [{ id: 'chosen-message', role: 'user', content: 'Chosen request' }] });
     await expect(page.getByRole('status', { name: 'Loading session' })).toHaveCount(0);
     await expect(page.getByText('Chosen request')).toBeVisible();
     await expect(page.getByText('Current request')).toHaveCount(0);

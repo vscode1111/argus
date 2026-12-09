@@ -129,6 +129,20 @@ test('authorized selection metadata uses the child binding rather than the calle
   await handleAgentCommand(ws, { getClientState: () => parent }, { ...update, expectedRevision: 2 }, store, () => {});
   assert.equal(ws.frames.at(-1).ok, false, 'metadata cannot adopt another session');
 });
+test('both configuration names retain the same owner authorization', async t => {
+  const { states: [parent, child], sockets: [ws], store } = fixture(t);
+  const base = { version: 1, goal: { title: 'Inventory', status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 }, reviewCycles: [], workers: {} };
+  store.updateScope('inventory', 'rename-check', base, 0);
+  let revision = 1;
+  for (const key of ['coordinatorConfiguration', 'orchestratorConfiguration']) {
+    const request = { type: 'updateAgentScope', requestId: key, company: 'inventory', goal: 'rename-check', agentToken: parent.agentToken, expectedRevision: revision, data: { ...base, [key]: { sessionId: child.sessionId } } };
+    await handleAgentCommand(ws, { getClientState: () => parent }, request, store, () => {});
+    assert.equal(ws.frames.at(-1).ok, false); assert.equal(store.readScope('inventory', 'rename-check').revision, revision);
+    request.data[key].sessionId = parent.sessionId;
+    await handleAgentCommand(ws, { getClientState: () => parent }, request, store, () => {});
+    assert.equal(ws.frames.at(-1).ok, true); revision++;
+  }
+});
 test('native admission rechecks authority after an awaited validation/unlink', async t => {
   const { states: [parent, child], store } = fixture(t), { CodexSession } = require('../out/backend/providers/codex');
   child.sessionId = 'codex:' + randomUUID();

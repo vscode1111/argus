@@ -123,11 +123,11 @@ export function latestPage<T extends Segmentable>(messages: T[]) {
   return { messages: segments.slice(before), before, hasMore: before > 0 };
 }
 
-export function sendInitialPage(ws: WebSocket, id: string | undefined, messages: ReplayMessage[], source?: HistoryPageSource): void {
+export function sendInitialPage(ws: WebSocket, id: string | undefined, messages: ReplayMessage[], source?: HistoryPageSource, selectionRequestId?: string): void {
   rememberSessionReplay(ws, id, messages, source);
   const page = latestPage(messages);
   const before = replayPageBefore(ws, page.before);
-  ws.send(JSON.stringify({ type: 'sessionLoaded', id, ...page, before, hasMore: before > 0 }));
+  ws.send(JSON.stringify({ type: 'sessionLoaded', id, ...page, before, hasMore: before > 0, ...(selectionRequestId === undefined ? {} : { selectionRequestId }) }));
 }
 
 export function sendEarlierPage(ws: WebSocket, id: string, messages: ReplayMessage[], before: number, revision?: number, prefetch = false): void {

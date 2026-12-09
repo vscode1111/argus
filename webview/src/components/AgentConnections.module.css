@@ -1,4 +1,10 @@
-.panel { flex-shrink: 0; border-bottom: 1px solid var(--border); padding: 6px 12px; font-size: 12px; max-height: 28vh; overflow: auto; }
+.panel { display: flex; flex-direction: column; flex-shrink: 1; min-height: 0; border-bottom: 1px solid var(--border); padding: 6px 12px; font-size: 12px; max-height: 50vh; overflow: hidden; }
+.resizablePanel { min-height: 72px; }
+.listContainer { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.panel[hidden], .listContainer[hidden] { display: none; }
+.resizeHandle { height: 12px; flex-shrink: 0; cursor: ns-resize; touch-action: none; display: flex; align-items: center; justify-content: center; }
+.resizeHandle::after { content: ''; width: 40px; height: 3px; border-radius: 2px; background: var(--vscode-descriptionForeground); }
+.resizeHandle:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
 .parents { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .error { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .toggle { cursor: pointer; padding: 3px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--fg); font: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; }
@@ -6,7 +12,8 @@
 .toggle:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 .runningCount { color: var(--vscode-charts-green); }
 /* Fixed-width tracks: a card keeps one width whatever the panel width, and auto-fill keeps empty tracks so a lone card does not stretch either. Only a panel narrower than one card shrinks it. */
-.list { display: grid; grid-template-columns: repeat(auto-fill, min(100%, 260px)); gap: 4px; }
+.list { display: grid; align-content: start; min-height: 0; grid-template-columns: repeat(auto-fill, min(100%, 260px)); gap: 4px; }
+.list:has(> .session) { min-height: 48px; }
 /* One row of children stays visible; the rest scroll. The cap is measured from the first row (see useFirstRowCap). */
 .list[data-capped] { overflow-y: auto; overscroll-behavior: contain; scroll-snap-type: y mandatory; }
 .list[data-capped] > .session { scroll-snap-align: start; }
@@ -29,6 +36,9 @@
 /* Centred on the title line; baseline alignment left the SVG sitting low. */
 .status { font-size: 13px; line-height: 1; display: inline-flex; align-items: center; align-self: center; }
 .status svg { width: 14px; height: 14px; display: block; }
+.pendingAction { position: relative; display: inline-flex; align-self: center; color: var(--vscode-charts-yellow); }
+.pendingAction svg { width: 14px; height: 14px; display: block; }
+.pendingTooltip { position: fixed; z-index: 200; padding: 4px 6px; color: var(--vscode-editorHoverWidget-foreground, var(--fg)); background: var(--vscode-editorHoverWidget-background, var(--assistant-bg)); border: 1px solid var(--border); border-radius: 4px; white-space: nowrap; pointer-events: none; }
 .session[data-status="running"] .status { color: var(--vscode-charts-green); }
 .detail { width: 100%; overflow-wrap: anywhere; opacity: 0.85; }
 .caption { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
@@ -48,3 +58,4 @@
 /* Second line: last event on the left, turn time and tokens on the right. */
 .metaRow { width: 100%; display: flex; align-items: center; gap: 8px; min-width: 0; }
 .metaRow .lastEvent { margin-left: 0; }
+.sessionTotals { width: 100%; font-size: 11px; opacity: 0.75; font-variant-numeric: tabular-nums; }

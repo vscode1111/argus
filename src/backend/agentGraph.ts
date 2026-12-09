@@ -2,10 +2,14 @@ import { canonicalSessionId } from '../shared/sessionId';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
-import { graphNode, scopeDocument, sessionId, name, integer, kinds, choice, workspaceIdentity, record, fields, bounded, type GraphNode, type ScopeDocument, type EdgeKind } from './agentGraphValidation';
+import { graphNode, graphRole, scopeDocument, sessionId, name, integer, kinds, choice, workspaceIdentity, record, fields, bounded, type GraphNode, type ScopeDocument, type EdgeKind } from './agentGraphValidation';
+import { previewTransfer, type TransferPreviewRequest, type TransferSnapshot } from './agentTransferPreview';
+import { transferReceiptInTransaction, type TransferReceiptRequest } from './agentTransferReceipt';
+import { transferAuthorityInTransaction } from './agentTransferAuthority';
+import { transferLedgerInTransaction } from './agentTransferLedger';
 export type { GraphNode, ScopeDocument, EdgeKind } from './agentGraphValidation';
 type SQL = string | number | null;
-interface Database { exec(sql: string): void; close(): void; prepare(sql: string): { run(...args: SQL[]): unknown; get(...args: SQL[]): unknown; all(...args: SQL[]): unknown[] } }
+export interface Database { exec(sql: string): void; close(): void; prepare(sql: string): { run(...args: SQL[]): unknown; get(...args: SQL[]): unknown; all(...args: SQL[]): unknown[] } }
 const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string, options?: { readOnly: boolean }) => Database };
 export interface EdgePush { questions: boolean; errors: boolean; turnEnd: boolean; milestones: 'tool-failure'[] }
 export interface Exchange { summary: string; time: number; awaitingReply: boolean; questionId?: string }
@@ -19,11 +23,21 @@ export function edgePush(value: unknown = DEFAULT_EDGE_PUSH): EdgePush {
 export interface GraphEdge { id: string; from: string; to: string; kind: EdgeKind; createdAt: number; push?: EdgePush; forward: Exchange | null; reverse: Exchange | null }
 export interface GraphScope { company: string; goal: string; owned: true; revision: number; receipt: string | null; data: ScopeDocument | null }
 export interface StoredGraph { storeId: string; storeRevision: number; nodes: GraphNode[]; edges: GraphEdge[]; scopes: GraphScope[] }
+interface SuperRegistration { company: string; sessionId: string }
+function isCompanyCoordinator(graph: StoredGraph, node: GraphNode, company: string): boolean {
+  return node.company === company && (node.role === 'orchestrator' || node.role === 'super') &&
+    !graph.scopes.some(scope => Object.values(scope.data?.workers ?? {}).some(worker => worker.sessionId === node.id));
+}
 export interface ArchivedScopeKey { company: string; goal: string; archivedAt: number; archivedBy: string | null }
 type ArchivedScopePayload = GraphScope & { coordinatorUnbound?: true };
 const SCOPE_LIMIT = 128;
 const ARCHIVE_ROW_LIMIT = 1024;
 const ARCHIVE_BYTE_LIMIT = 8 * 1024 * 1024;
+const EXPERIMENTAL_GATE_TABLES = ['graph_meta', 'graph_nodes', 'graph_edges', 'graph_scopes', 'graph_scope_archive', 'graph_super_registration'];
+const EXPERIMENTAL_GATE_DDL = 'CREATE TABLE proof_writer_gate(id INTEGER PRIMARY KEY CHECK(id=1), allowed INTEGER NOT NULL CHECK(allowed IN(0,1)))';
+function experimentalTrigger(table: string, verb: string): string {
+  return `CREATE TRIGGER proof_${table}_${verb} BEFORE ${verb} ON ${table} WHEN COALESCE((SELECT allowed FROM proof_writer_gate WHERE id=1),0)<>1 BEGIN SELECT RAISE(ABORT,'proof_writer_fenced'); END`;
+}
 function checkGraphLimits(graph: StoredGraph) {
   if (graph.nodes.length > 1000 || graph.edges.length > 4000 || graph.scopes.length > SCOPE_LIMIT ||
     Buffer.byteLength(JSON.stringify(graph)) > 2 * 1024 * 1024) throw Error('graph_limit');
@@ -32,7 +46,7 @@ const decode = <T>(rows: unknown[]) => rows.map(row => JSON.parse((row as { payl
 /** Every session-ID field of a stored graph in canonical form (`claude:<uuid>`, src/shared/sessionId.ts). */
 export function canonicalGraph(graph: StoredGraph): StoredGraph {
   const c = canonicalSessionId;
-  for (const node of graph.nodes) node.id = c(node.id);
+  for (const node of graph.nodes) { node.id = c(node.id); node.role = graphRole(node.role); }
   for (const edge of graph.edges) {
     let from = c(edge.from), to = c(edge.to);
     if (edge.kind === 'peer' && from > to) [from, to] = [to, from];
@@ -40,17 +54,25 @@ export function canonicalGraph(graph: StoredGraph): StoredGraph {
   }
   for (const scope of graph.scopes) {
     if (!scope.data) continue;
-    for (const worker of Object.values(scope.data.workers)) if (worker.sessionId) worker.sessionId = c(worker.sessionId);
-    const config = scope.data.coordinatorConfiguration;
+    const data = scope.data as ScopeDocument & { coordinatorConfiguration?: Record<string, unknown> };
+    if (data.coordinatorConfiguration !== undefined) {
+      if (data.orchestratorConfiguration !== undefined && JSON.stringify(data.orchestratorConfiguration) !== JSON.stringify(data.coordinatorConfiguration)) throw Error('invalid_graph_scope');
+      data.orchestratorConfiguration ??= data.coordinatorConfiguration; delete data.coordinatorConfiguration;
+    }
+    for (const worker of Object.values(scope.data.workers)) { worker.role = graphRole(worker.role); if (worker.sessionId) worker.sessionId = c(worker.sessionId); }
+    const config = scope.data.orchestratorConfiguration;
     if (config && typeof config.sessionId === 'string') config.sessionId = c(config.sessionId);
   }
   return graph;
 }
 export class AgentGraph {
   private listeners = new Set<() => void>();
-  constructor(readonly file: string) {
+  constructor(readonly file: string, private readonly options: { experimentalDisposableWriterGate?: boolean } = {}) {
+    if (options.experimentalDisposableWriterGate && !fs.statSync(file).isFile()) throw Error('experimental_writer_gate_unavailable');
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.database(db => {
+      if (this.options.experimentalDisposableWriterGate) { db.exec('BEGIN IMMEDIATE'); try { this.experimentalGate(db, true); } catch (error) { db.exec('ROLLBACK'); throw error; } }
+      try {
       db.exec(`CREATE TABLE IF NOT EXISTS graph_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL, store_id TEXT NOT NULL, revision INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS graph_nodes (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS graph_edges (id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES graph_nodes(id) ON DELETE CASCADE, target TEXT NOT NULL REFERENCES graph_nodes(id) ON DELETE CASCADE, payload TEXT NOT NULL);
@@ -62,8 +84,24 @@ export class AgentGraph {
         CREATE TABLE IF NOT EXISTS graph_scope_archive (
           company TEXT NOT NULL, goal TEXT NOT NULL, payload TEXT NOT NULL, archivedAt INTEGER NOT NULL, archivedBy TEXT,
           PRIMARY KEY(company, goal)
+        );
+        CREATE TABLE IF NOT EXISTS graph_super_registration (
+          company TEXT PRIMARY KEY, sessionId TEXT NOT NULL UNIQUE
         );`);
+      if (this.options.experimentalDisposableWriterGate) { this.experimentalGate(db, false); db.exec('COMMIT'); }
+      } catch (error) { if (this.options.experimentalDisposableWriterGate) db.exec('ROLLBACK'); throw error; }
     }); fs.chmodSync(file, 0o600);
+  }
+  private experimentalGate(db: Database, enable: boolean): void {
+    if (!this.options.experimentalDisposableWriterGate) return;
+    const table = db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='proof_writer_gate'").get() as { sql: string } | undefined;
+    if (table?.sql !== EXPERIMENTAL_GATE_DDL) throw Error('experimental_writer_gate_unavailable');
+    for (const name of EXPERIMENTAL_GATE_TABLES) for (const verb of ['INSERT','UPDATE','DELETE']) {
+      const trigger = db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=? AND tbl_name=?").get(`proof_${name}_${verb}`, name) as { sql: string } | undefined;
+      if (trigger?.sql !== experimentalTrigger(name, verb)) throw Error('experimental_writer_gate_unavailable');
+    }
+    const changed = db.prepare('UPDATE proof_writer_gate SET allowed=? WHERE id=1 AND allowed=?').run(Number(enable), Number(!enable)) as { changes: number | bigint };
+    if (Number(changed.changes) !== 1) throw Error('experimental_writer_gate_unavailable');
   }
   private database<T>(run: (db: Database) => T, readOnly = false): T {
     const db = new DatabaseSync(this.file, { readOnly }); try { db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;'); return run(db); } finally { db.close(); }
@@ -75,12 +113,33 @@ export class AgentGraph {
     return canonicalGraph({ storeId: meta.store_id, storeRevision: meta.revision, nodes: decode<GraphNode>(db.prepare('SELECT payload FROM graph_nodes ORDER BY id').all()),
       edges: decode<GraphEdge>(db.prepare('SELECT payload FROM graph_edges ORDER BY id').all()).map(e => ({ ...e, push: edgePush(e.push) })), scopes: decode<GraphScope>(db.prepare('SELECT payload FROM graph_scopes ORDER BY company,goal').all()) });
   }
-  snapshot({ readOnly = false } = {}): StoredGraph { return this.database(db => { db.exec('BEGIN'); try { const value = this.read(db); db.exec('COMMIT'); return value; } catch (e) { db.exec('ROLLBACK'); throw e; } }, readOnly); }
+  snapshot({ readOnly = false, projectSuper = false } = {}): StoredGraph {
+    return this.database(db => {
+      db.exec('BEGIN');
+      try {
+        const graph = this.read(db);
+        if (projectSuper) this.projectRegistration(db, graph, 'super');
+        db.exec('COMMIT'); return graph;
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    }, readOnly);
+  }
+  private superRegistrations(db: Database) {
+    return db.prepare('SELECT company, sessionId FROM graph_super_registration').all() as SuperRegistration[];
+  }
+  private projectRegistration(db: Database, graph: StoredGraph, role: 'super' | 'orchestrator'): StoredGraph {
+    const registrations = new Map(this.superRegistrations(db).map(row => [row.company, row.sessionId]));
+    graph.nodes = graph.nodes.map(node => {
+      if (registrations.get(node.company) === node.id && isCompanyCoordinator(graph, node, node.company)) return { ...node, role };
+      return role === 'super' && node.role === 'super' ? { ...node, role: 'other' } : node;
+    });
+    return graph;
+  }
   onChange(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
-  private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void): T {
+  private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void, afterPersist?: () => void): T {
     let changed = false;
     const value = this.database(db => {
       db.exec('BEGIN IMMEDIATE'); try {
+        this.experimentalGate(db, true);
         const graph = this.read(db), before = JSON.stringify(graph); const result = run(graph, db);
         checkGraphLimits(graph);
         changed = before !== JSON.stringify(graph); beforeCommit?.();
@@ -91,10 +150,48 @@ export class AgentGraph {
           for (const scope of graph.scopes) db.prepare('INSERT INTO graph_scopes VALUES (?,?,?)').run(scope.company, scope.goal, JSON.stringify(scope));
           db.exec('UPDATE graph_meta SET revision=revision+1');
         }
-        db.exec('COMMIT'); return result;
+        afterPersist?.(); this.experimentalGate(db, false); db.exec('COMMIT'); return result;
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     });
     if (changed) for (const listener of this.listeners) listener(); return value;
+  }
+  /** Internal proof only: responsibilities must match the revalidated worker set; no public route uses this. */
+  transferTransaction(input: TransferPreviewRequest, digest: string, receipt: TransferReceiptRequest, responsibilities: { workerId: string; generation: number }[], fault?: 'after-persist'): { replayed: boolean; result: unknown } {
+    if (!Array.isArray(responsibilities) || responsibilities.some(item => !item || typeof item !== 'object' || Object.keys(item).sort().join(',') !== 'generation,workerId' || typeof item.workerId !== 'string' || !Number.isSafeInteger(item.generation) || item.generation < 1)) throw Error('graph_transfer_invalid_responsibilities');
+    if (fault !== undefined && fault !== 'after-persist') throw Error('graph_transfer_invalid_fault');
+    if (receipt.storeId !== input.storeId || receipt.storeRevision !== input.storeRevision || receipt.company !== input.company || receipt.goal !== input.goal || receipt.scopeRevision !== input.scopeRevision || receipt.requestJson !== JSON.stringify({ input, digest, responsibilities })) throw Error('graph_transfer_receipt_mismatch');
+    return this.write((graph, db) => transferReceiptInTransaction(db, receipt, () => {
+      const preview = previewTransfer(this.transferSnapshotInTransaction(db, graph), input);
+      if (preview.digest !== digest) throw Error('graph_transfer_preview_mismatch');
+      const selected = new Set(preview.workers.map(worker => worker.binding.sessionId!));
+      if (selected.size !== preview.workers.length || responsibilities.length !== selected.size || new Set(responsibilities.map(item => item.workerId)).size !== selected.size || responsibilities.some(item => !selected.has(item.workerId))) throw Error('graph_transfer_responsibility_mismatch');
+      for (const item of responsibilities) {
+        const scope = `${preview.company}/${preview.goal}`;
+        const route = db.prepare('SELECT id, generation, questions, errors, turn_end, tool_failure FROM transfer_report_routes WHERE scope=? AND worker=? AND recipient=?').get(scope, item.workerId, preview.source.id) as { id: string; generation: string; questions: number; errors: number; turn_end: number; tool_failure: number } | undefined;
+        if (!route || route.generation !== String(item.generation)) throw Error('graph_transfer_route_mismatch');
+        const worker = preview.workers.find(value => value.binding.sessionId === item.workerId)!;
+        if (worker.edges.some(edge => { const push = edgePush(edge.push); return Number(push.questions) !== route.questions || Number(push.errors) !== route.errors || Number(push.turnEnd) !== route.turn_end || Number(push.milestones.includes('tool-failure')) !== route.tool_failure; })) throw Error('graph_transfer_policy_mismatch');
+        if (db.prepare('SELECT 1 FROM transfer_report_deliveries d LEFT JOIN transfer_report_events e ON e.id=d.event_id WHERE d.route_id=? AND (e.id IS NULL OR e.worker<>?) LIMIT 1').get(route.id, item.workerId)) throw Error('graph_transfer_event_mismatch');
+        if (db.prepare('SELECT 1 FROM transfer_report_routes WHERE scope=? AND worker=? AND recipient=?').get(scope, item.workerId, preview.target.id)) throw Error('graph_transfer_route_conflict');
+        transferAuthorityInTransaction(db, { storeId: preview.storeId, company: preview.company, goal: preview.goal, scopeRevision: preview.scopeRevision, responsibility: item.workerId, owner: preview.source.id, generation: item.generation }, authority => {
+          const next = authority.advance(preview.target.id);
+          transferLedgerInTransaction(db, ledger => ledger.cutover(route.id, String(item.generation), preview.source.id, String(next), preview.target.id));
+        });
+      }
+      for (const worker of preview.workers) for (const old of worker.edges) {
+        const index = graph.edges.findIndex(edge => edge.id === old.id);
+        if (index < 0) throw Error('graph_transfer_edge_conflict');
+        const [removed] = graph.edges.splice(index, 1);
+        const replacement = this.edge(graph, input.target.id, removed.to, removed.kind);
+        Object.assign(replacement, { createdAt: removed.createdAt, push: removed.push, forward: removed.forward, reverse: removed.reverse });
+      }
+      if (input.selection === 'all') {
+        const scope = graph.scopes.find(value => value.company === input.company && value.goal === input.goal)!;
+        const data = scope.data!;
+        this.scope(graph, db, input.company, input.goal, { ...data, orchestratorConfiguration: { ...data.orchestratorConfiguration, sessionId: input.target.id } }, scope.revision);
+      }
+      return { digest, selection: input.selection };
+    }), undefined, fault === 'after-persist' ? () => { throw Error('graph_transfer_injected_failure'); } : undefined);
   }
   private nodes(graph: StoredGraph, values: unknown[]) {
     if (values.length > 1000) throw Error('graph_limit');
@@ -103,10 +200,47 @@ export class AgentGraph {
       if (existing) {
         if (['providerId', 'role', 'company', 'goal'].some(key => existing[key as keyof GraphNode] !== node[key as keyof GraphNode]) || workspaceIdentity(existing.workspace) !== workspaceIdentity(node.workspace)) throw Error('graph_node_conflict');
         // Native titles stay provider-owned; link repeats do not rename metadata.
-      } else graph.nodes.push(node);
+      } else {
+        if (node.role === 'super') throw Error('graph_super_registration_required');
+        graph.nodes.push(node);
+      }
     }
   }
   putNodes(nodes: unknown[]): void { this.write(graph => this.nodes(graph, nodes)); }
+  registerSuper(company: string, id: string, providerId: string, workspace: string): void {
+    name(company); id = sessionId(id);
+    this.write((graph, db) => {
+      const node = graph.nodes.find(candidate => candidate.id === id);
+      const registered = this.superRegistrations(db).some(row => row.company === company && row.sessionId === id);
+      if (!node || (node.role !== 'orchestrator' && !registered) ||
+        !isCompanyCoordinator(graph, node, company) || this.archivedWorkerIds(db).has(id) ||
+        node.providerId !== providerId || workspaceIdentity(node.workspace) !== workspaceIdentity(workspace)) {
+        throw Error('graph_super_registration_forbidden');
+      }
+      node.updatedAt = Math.max(Date.now(), node.updatedAt + 1);
+      db.prepare('INSERT INTO graph_super_registration VALUES (?, ?) ON CONFLICT(company) DO UPDATE SET sessionId=excluded.sessionId').run(company, id);
+    });
+  }
+  isRegisteredSuper(id: string): boolean {
+    id = sessionId(id);
+    return this.database(db => !!db.prepare('SELECT 1 FROM graph_super_registration WHERE sessionId=?').get(id), true);
+  }
+  superTargets(): Map<string, GraphNode> {
+    return this.database(db => {
+      db.exec('BEGIN');
+      try {
+        const graph = this.read(db), archived = this.archivedWorkerIds(db);
+        const registrations = this.superRegistrations(db);
+        const targets = new Map<string, GraphNode>();
+        for (const { company, sessionId } of registrations) {
+          const node = graph.nodes.find(candidate => candidate.id === sessionId);
+          if (node && !node.userStopped && !archived.has(sessionId) &&
+            isCompanyCoordinator(graph, node, company)) targets.set(company, node);
+        }
+        return targets;
+      } finally { db.exec('ROLLBACK'); }
+    }, true);
+  }
   setUserStopped(id: string, stopped: boolean): void {
     id = sessionId(id); if (typeof stopped !== 'boolean') throw Error('invalid_graph_stop');
     this.write(graph => { const node = graph.nodes.find(n => n.id === id); if (node && !!node.userStopped !== stopped) node.userStopped = stopped; });
@@ -143,15 +277,16 @@ export class AgentGraph {
     const edge: GraphEdge = { id, from, to, kind, createdAt: Date.now(), forward: null, reverse: null }; graph.edges.push(edge); return edge;
   }
   link(from: string, to: string, kind: EdgeKind, nodes: unknown[] = [], role?: string): GraphEdge {
-    return this.write(graph => { this.nodes(graph, nodes); if (role !== undefined && graph.nodes.find(n => n.id === to)?.role !== role) throw Error('graph_role_conflict'); return this.edge(graph, from, to, kind); });
+    return this.write(graph => { this.nodes(graph, nodes); if (role !== undefined && graph.nodes.find(n => n.id === to)?.role !== graphRole(role)) throw Error('graph_role_conflict'); return this.edge(graph, from, to, kind); });
   }
   unlink(from: string, to: string, kind: EdgeKind): void {
     from = sessionId(from); to = sessionId(to); choice(kind, kinds); if (kind === 'peer' && from > to) [from, to] = [to, from];
     this.write(graph => { graph.edges = graph.edges.filter(e => !(e.from === from && e.to === to && e.kind === kind)); });
   }
   removeNode(id: string): void {
-    id = sessionId(id); this.write(graph => {
-      if (graph.scopes.some(s => s.data && (Object.values(s.data.workers).some(w => w.sessionId === id) || s.data.coordinatorConfiguration?.sessionId === id))) throw Error('graph_node_referenced');
+    id = sessionId(id); this.write((graph, db) => {
+      if (graph.scopes.some(s => s.data && (Object.values(s.data.workers).some(w => w.sessionId === id) || s.data.orchestratorConfiguration?.sessionId === id))) throw Error('graph_node_referenced');
+      db.prepare('DELETE FROM graph_super_registration WHERE sessionId=?').run(id);
       graph.nodes = graph.nodes.filter(n => n.id !== id); graph.edges = graph.edges.filter(e => e.from !== id && e.to !== id);
     });
   }
@@ -185,16 +320,35 @@ export class AgentGraph {
   identitySnapshot<T>(resolve: (graph: StoredGraph, archived: ReadonlySet<string>) => T): T {
     return this.database(db => {
       db.exec('BEGIN');
-      try { return resolve(this.read(db), this.archivedWorkerIds(db)); }
+      try { return resolve(this.projectRegistration(db, this.read(db), 'orchestrator'), this.archivedWorkerIds(db)); }
       finally { db.exec('ROLLBACK'); }
     }, true);
+  }
+  transferSnapshot(): import('./agentTransferPreview').TransferSnapshot {
+    return this.database(db => {
+      db.exec('BEGIN');
+      try {
+        return this.transferSnapshotInTransaction(db, this.read(db));
+      } finally { db.exec('ROLLBACK'); }
+    }, true);
+  }
+  private transferSnapshotInTransaction(db: Database, graph: StoredGraph): TransferSnapshot {
+        const archivedIds = new Set<string>();
+        for (const archived of decode<ArchivedScopePayload>(db.prepare('SELECT payload FROM graph_scope_archive').all())) {
+          const owner = archived.data?.orchestratorConfiguration?.sessionId ?? (archived.data as (ScopeDocument & { coordinatorConfiguration?: Record<string, unknown> }) | null)?.coordinatorConfiguration?.sessionId;
+          if (typeof owner === 'string') archivedIds.add(canonicalSessionId(owner));
+          for (const binding of Object.values(archived.data?.workers ?? {})) if (binding.sessionId) archivedIds.add(canonicalSessionId(binding.sessionId));
+        }
+        const registrations = this.superRegistrations(db).map(row => ({ ...row, sessionId: canonicalSessionId(row.sessionId) }));
+        return { graph, archivedIds: [...archivedIds].sort(), registrations };
   }
   private moveScope<T>(move: (db: Database, graph: StoredGraph) => T): T {
     const result = this.database(db => {
       db.exec('BEGIN IMMEDIATE');
       try {
+        this.experimentalGate(db, true);
         const value = move(db, this.read(db));
-        db.exec('UPDATE graph_meta SET revision = revision + 1; COMMIT');
+        db.exec('UPDATE graph_meta SET revision = revision + 1'); this.experimentalGate(db, false); db.exec('COMMIT');
         return value;
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     });
@@ -206,8 +360,8 @@ export class AgentGraph {
     return this.moveScope((db, graph) => {
       const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
       if (!scope) throw Error('graph_scope_missing');
-      const archivedBy = admitted(scope, graph, () => this.archivedWorkerIds(db));
-      const coordinator = scope.data?.coordinatorConfiguration?.sessionId;
+      const archivedBy = admitted(scope, this.projectRegistration(db, graph, 'orchestrator'), () => this.archivedWorkerIds(db));
+      const coordinator = scope.data?.orchestratorConfiguration?.sessionId;
       const beforeFirstWorker = Object.values(scope.data?.workers ?? {}).every(worker => worker.sessionId === null);
       const coordinatorUnbound = typeof coordinator === 'string' && beforeFirstWorker &&
         !graph.nodes.some(node => node.id === canonicalSessionId(coordinator));
@@ -227,8 +381,9 @@ export class AgentGraph {
       const row = this.archivedRow(db, company, goal);
       if (!row) throw Error('graph_scope_archive_missing');
       const { coordinatorUnbound, ...scope } = JSON.parse(row.payload) as ArchivedScopePayload;
-      admit?.(scope, graph, this.archivedWorkerIds(db, scope));
-      const coordinator = scope.data?.coordinatorConfiguration?.sessionId;
+      canonicalGraph({ storeId: graph.storeId, storeRevision: graph.storeRevision, nodes: [], edges: [], scopes: [scope] });
+      admit?.(scope, this.projectRegistration(db, graph, 'orchestrator'), this.archivedWorkerIds(db, scope));
+      const coordinator = scope.data?.orchestratorConfiguration?.sessionId;
       const nodes = new Set(graph.nodes.map(node => node.id));
       if ((coordinatorUnbound !== true && typeof coordinator === 'string' && !nodes.has(canonicalSessionId(coordinator))) ||
         Object.values(scope.data?.workers ?? {}).some(worker => worker.sessionId && !nodes.has(canonicalSessionId(worker.sessionId)))) {

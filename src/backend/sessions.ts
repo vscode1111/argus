@@ -140,10 +140,28 @@ function isDelegatedPrompt(content: unknown): boolean {
     (block.type === 'text' || block.type === 'input_text') && isDelegatedPrompt(block.text));
 }
 
-function readSessionMeta(file: string): { title: string; firstPrompt: string; lastPrompt: string; lines: number; delegated: boolean } {
-  let content: string;
-  try { content = fs.readFileSync(file, 'utf8'); } catch { content = ''; }
-  return parseSessionMeta(content);
+type SessionMeta = { title: string; firstPrompt: string; lastPrompt: string; lines: number; delegated: boolean };
+const SESSION_META_CACHE_LIMIT = 512;
+const sessionMetaCache = new Map<string, { version: string; meta: SessionMeta }>();
+
+function transcriptVersion(stat: fs.Stats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+function readSessionMeta(file: string): SessionMeta {
+  try {
+    const version = transcriptVersion(fs.statSync(file)), cached = sessionMetaCache.get(file);
+    if (cached?.version === version) {
+      sessionMetaCache.delete(file); sessionMetaCache.set(file, cached);
+      return cached.meta;
+    }
+    const meta = parseSessionMeta(fs.readFileSync(file, 'utf8'));
+    if (transcriptVersion(fs.statSync(file)) === version) {
+      sessionMetaCache.delete(file); sessionMetaCache.set(file, { version, meta });
+      if (sessionMetaCache.size > SESSION_META_CACHE_LIMIT) sessionMetaCache.delete(sessionMetaCache.keys().next().value!);
+    }
+    return meta;
+  } catch { sessionMetaCache.delete(file); return parseSessionMeta(''); }
 }
 
 function parseSessionMeta(content: string, titlesOnly = false) {
@@ -202,31 +220,49 @@ export function sessionFilePath(sessionId: string, workspaceDir: string): string
   return dir ? path.join(dir, `${sessionId}.jsonl`) : null;
 }
 
-function codexSessionFilePath(id: string): string | null {
+type CodexDirectorySnapshot = { directories: Map<string, string[]>; entries: Map<string, string[]> };
+
+function codexSessionFilePath(id: string, snapshot?: CodexDirectorySnapshot): string | null {
   if (!UUID_RE.test(id)) return null;
   const root = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
   const directories = (parent: string): string[] => {
-    try { return fs.readdirSync(parent, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => path.join(parent, entry.name)); }
+    const cached = snapshot?.directories.get(parent);
+    if (cached) return cached;
+    let result: string[];
+    try { result = fs.readdirSync(parent, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => path.join(parent, entry.name)); }
     catch { return []; }
+    snapshot?.directories.set(parent, result);
+    return result;
   };
   for (const year of directories(root)) for (const month of directories(year)) for (const day of directories(month)) {
     try {
-      const name = fs.readdirSync(day).find(entry => entry.startsWith('rollout-') && entry.endsWith(`-${id}.jsonl`));
+      let entries = snapshot?.entries.get(day);
+      if (!entries) { entries = fs.readdirSync(day); snapshot?.entries.set(day, entries); }
+      const name = entries.find(entry => entry.startsWith('rollout-') && entry.endsWith(`-${id}.jsonl`));
       if (name) return path.join(day, name);
     } catch { /* The runtime may remove a session folder while it is being scanned. */ }
   }
   return null;
 }
 
-const codexSessionMetaCache = new Map<string, { mtimeMs: number; size: number; lines: number; delegated: boolean }>();
+const codexSessionMetaCache = new Map<string, { mtimeMs: number; ctimeMs: number; dev: number; ino: number; size: number; lines: number; delegated: boolean }>();
+
+export function createCodexSessionMetaReader(): (sessionId: string) => { lines: number; delegated: boolean } {
+  const snapshot: CodexDirectorySnapshot = { directories: new Map(), entries: new Map() };
+  return sessionId => readCodexSessionMeta(sessionId, snapshot);
+}
 
 export function codexSessionMeta(sessionId: string): { lines: number; delegated: boolean } {
-  const file = sessionFilePath(sessionId, '');
+  return readCodexSessionMeta(sessionId);
+}
+
+function readCodexSessionMeta(sessionId: string, snapshot?: CodexDirectorySnapshot): { lines: number; delegated: boolean } {
+  const file = snapshot && sessionId.startsWith('codex:') ? codexSessionFilePath(sessionId.slice(6), snapshot) : sessionFilePath(sessionId, '');
   if (!file) return { lines: 0, delegated: false };
   let stat: fs.Stats;
   try { stat = fs.statSync(file); } catch { return { lines: 0, delegated: false }; }
   const cached = codexSessionMetaCache.get(file);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size)
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.dev === stat.dev && cached.ino === stat.ino && cached.size === stat.size)
     return { lines: cached.lines, delegated: cached.delegated };
 
   let lines = 0;
@@ -247,7 +283,7 @@ export function codexSessionMeta(sessionId: string): { lines: number; delegated:
     else if (item.type === 'custom_tool_call' || item.type === 'function_call') lines += countCodexText(item.input ?? item.arguments);
     else if (item.type === 'custom_tool_call_output' || item.type === 'function_call_output') lines += countCodexText(item.output);
   }
-  codexSessionMetaCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, lines, delegated });
+  codexSessionMetaCache.set(file, { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, dev: stat.dev, ino: stat.ino, size: stat.size, lines, delegated });
   return { lines, delegated };
 }
 
@@ -298,28 +334,41 @@ export function sessionLastActivity(sessionId: string): number | null {
   try { return fs.statSync(file).mtimeMs; } catch { return null; }
 }
 
-export function listSessions(workspaceDir: string): SessionSummary[] {
+function workspaceSessionFiles(workspaceDir: string): { dir: string; files: string[] } | undefined {
   const dir = resolveProjectDir(workspaceDir);
-  if (!dir) return [];
-  let files: string[];
-  try { files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')); } catch { return []; }
+  if (!dir) return undefined;
+  try { return { dir, files: fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')) }; } catch { return undefined; }
+}
+
+function workspaceSessionSummary(dir: string, file: string): SessionSummary | undefined {
+  const id = file.slice(0, -'.jsonl'.length);
+  if (!UUID_RE.test(id)) return undefined;
+  const full = path.join(dir, file);
+  let stat: fs.Stats;
+  try { stat = fs.statSync(full); } catch { return undefined; }
+  if (!stat.isFile() || stat.size === 0) return undefined;
+  const meta = readSessionMeta(full);
+  return { id: canonicalSessionId(id), title: meta.title || meta.firstPrompt || 'Untitled', lastPrompt: meta.lastPrompt,
+    delegated: meta.delegated, updatedAt: stat.mtimeMs, lines: meta.lines };
+}
+
+export function listSessions(workspaceDir: string): SessionSummary[] {
+  const listing = workspaceSessionFiles(workspaceDir);
+  if (!listing) return [];
+  const out = listing.files.flatMap(file => { const row = workspaceSessionSummary(listing.dir, file); return row ? [row] : []; });
+  out.sort((a, b) => b.updatedAt - a.updatedAt);
+  return out;
+}
+
+// Allow other requests to run between transcripts, including on cold metadata reads.
+export async function listSessionsAsync(workspaceDir: string): Promise<SessionSummary[]> {
+  const listing = workspaceSessionFiles(workspaceDir);
+  if (!listing) return [];
   const out: SessionSummary[] = [];
-  for (const f of files) {
-    const id = f.slice(0, -'.jsonl'.length);
-    if (!UUID_RE.test(id)) continue;
-    const full = path.join(dir, f);
-    let stat: fs.Stats;
-    try { stat = fs.statSync(full); } catch { continue; }
-    if (!stat.isFile() || stat.size === 0) continue;
-    const meta = readSessionMeta(full);
-    out.push({
-      id: canonicalSessionId(id),
-      title: meta.title || meta.firstPrompt || 'Untitled',
-      lastPrompt: meta.lastPrompt,
-      delegated: meta.delegated,
-      updatedAt: stat.mtimeMs,
-      lines: meta.lines,
-    });
+  for (const file of listing.files) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const row = workspaceSessionSummary(listing.dir, file);
+    if (row) out.push(row);
   }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out;
@@ -413,6 +462,7 @@ export async function listAllSessions(includedIds: ReadonlySet<string> = new Set
   candidates.sort((a, b) => b.mtime - a.mtime);
   const out: GlobalSessionSummary[] = [];
   for (const c of candidates.filter((candidate, index) => index < MAX_GLOBAL_SESSIONS || includedIds.has(candidate.id) || includedIds.has(nativeClaudeSessionId(candidate.id)))) {
+    await new Promise<void>(resolve => setImmediate(resolve));
     const meta = readSessionMeta(c.full);
     out.push({
       id: c.id,

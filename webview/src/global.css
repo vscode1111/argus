@@ -105,12 +105,20 @@ body {
   justify-content: flex-end;
 }
 .topRightActionsFull .headerLeft {
-  flex: 1;
-  min-width: 0;
+  flex: 1 0 min-content;
+  min-width: min-content;
 }
 .headerControls {
   display: contents;
 }
+.topRightActionsFull .headerControls {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.topRightActionsFull .headerControls::-webkit-scrollbar { display: none; }
 .topRightActionsFull .sessionName {
   min-width: 0;
   max-width: none;
@@ -123,7 +131,7 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
+  min-width: min-content;
   flex-shrink: 1;
 }
 .agentHeaderHost:empty {
@@ -222,6 +230,8 @@ body {
   min-width: 0;
   position: relative;
 }
+.transcriptRegion { position: relative; display: flex; flex-direction: column; flex: 1; min-height: min(96px, 25vh); overflow: hidden; }
+.transcriptPrompt { position: absolute; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center; padding: 8px; background: #0009; overflow: auto; }
 /* When the session bar is expanded into a full-width header, it overlaps the top
    of the chat (the header is absolutely positioned). Pad the chat down by the
    header height so the first message isn't hidden behind it. */
@@ -307,6 +317,8 @@ body {
   font-size: 0.9em;
   color: var(--thinking-fg);
 }
+.sessionLoaderCached { background: var(--vscode-editor-background, #1e1e1e); }
+.sessionPreview { align-self: stretch; flex: 1; min-height: 0; width: 100%; overflow: hidden; }
 .sessionSpinner {
   width: 32px;
   height: 32px;
@@ -366,8 +378,12 @@ body {
 .logPaneTop {
   display: flex;
   flex-direction: column;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-height: 0;
   overflow: hidden;
+}
+@media (max-height: 500px) {
+  .logPaneTop { max-height: 18vh; }
 }
 
 .logDividerH {

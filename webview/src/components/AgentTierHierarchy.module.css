@@ -1,0 +1,12 @@
+.hierarchy ul {
+  list-style: none;
+}
+
+.hierarchy ul ul {
+  padding-inline-start: 1rem;
+  border-inline-start: 1px solid var(--vscode-panel-border, currentColor);
+}
+
+.hierarchy li {
+  overflow-wrap: anywhere;
+}

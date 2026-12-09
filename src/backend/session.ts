@@ -1,7 +1,7 @@
 import { canonicalSessionId } from '../shared/sessionId';
 const SESSION_ID_MESSAGES = new Set(['resumeSession', 'refreshSession', 'loadEarlier', 'deleteSession', 'renameSession', 'getSessionActivity', 'getSubagentThread', 'getSessionStats', 'setSessionTaskKey']);
 import { getCliLaunchCount, resetCliLaunchCount } from './providers/claudeExecution';
-import { runtime, providerForSession, restoreSelection, selectionMessage } from './providers/registry';
+import { runtime, providerForSession, restoreSelection, selectionMessage, installRuntimeOwnership } from './providers/registry';
 import { agentIdentity } from './agentIdentity';
 import { handleAgentCommand, authorizeAgent, agentClaimAllowsConfiguration, cancelAgentClaim, agentCaller, disposeAgentCommands, borrowSessionEntry } from './agentCommands';
 import { watchSession } from './sessionWatch';
@@ -36,7 +36,7 @@ import { type ClientInfo, type CloseClientResult, isAutomatedClient, isUiClient,
 import { withAutomaticMarker } from './automaticMarker';
 import { readAuth, setPassword, clearPassword, dropAllSessions, sessionCount, MIN_PASSWORD_LENGTH } from './auth';
 import { broadcastBgTasks } from './cliHandler';
-import { type GlobalSessionSummary, listWorkspaces, listAllSessions, findClaudeGlobalSession, listDir, sessionFilePath, readToolImage, codexSessionMeta, MAX_GLOBAL_SESSIONS } from './sessions';
+import { type GlobalSessionSummary, listWorkspaces, listAllSessions, findClaudeGlobalSession, listDir, sessionFilePath, readToolImage, codexSessionMeta, createCodexSessionMetaReader, MAX_GLOBAL_SESSIONS } from './sessions';
 import { readServerVersion } from './version';
 import { buildWorkspaceInfo } from './workspaceInfo';
 import { searchFiles, type FileSearchResult } from './fileSearch';
@@ -134,7 +134,10 @@ function initChannelSession(s: SessionState, model: string): void {
     retry: input => handleSend(s, input),
     log: message => s.sendLog('warn', message),
   });
-  s.broadcast = s.errorRetry.broadcast;
+  s.broadcast = message => {
+    if (s.stagedBroadcast) { s.stagedBroadcast.push(message); return; }
+    s.errorRetry!.broadcast(message);
+  };
 
   s.sendLog = (level, text) => {
     s.broadcast(JSON.stringify({ type: 'log', level, text, timestamp: new Date().toISOString() }));
@@ -173,7 +176,9 @@ function initChannelSession(s: SessionState, model: string): void {
     s.pendingFollowUp = undefined;
     const tc = s.toolMap.get(toolId);
     const followUp = buildAskFollowUp((tc?.input as Record<string, unknown> | undefined)?.questions, answers);
+    s.pendingFollowUpScheduled++;
     setTimeout(() => {
+      s.pendingFollowUpScheduled--;
       s.suppressCliOutput = false;
       s.emitSyntheticSend(JSON.stringify({ type: 'send', text: followUp, mode, _silent: true, _askResume: true }));
     }, 200);
@@ -196,8 +201,12 @@ function initChannelSession(s: SessionState, model: string): void {
   s.watchdog = watchdog;
 }
 
-export function startGraphDelivery(model: string, port: number) {
-  const delivery = new AgentDelivery(agentGraphService().store, {
+export function startGraphDelivery(model: string, port: number, dispatchSuper = false, ownership?: import('./superRuntimeOwnership').SuperRuntimeOwnership,
+  intakeSuper = false) {
+  const store = agentGraphService().store;
+  if (ownership && !ownership.matchesGraph(store)) throw Error('super_runtime_graph_mismatch');
+  if (ownership) installRuntimeOwnership(ownership);
+  const delivery = new AgentDelivery(store, {
     states: listAgentStates,
     acquire: (node, settled) => {
       const owned = acquireSessionEntry(node.workspace, node.id, port, settled);
@@ -206,10 +215,11 @@ export function startGraphDelivery(model: string, port: number) {
       return owned;
     },
     send: sendSession,
-  });
+    superAdmission: ownership,
+  }, {}, dispatchSuper, intakeSuper);
   installAgentDelivery(delivery);
   const remove = onAgentGraphChange((state, event) => { if (state && event) delivery.observe(state, event); else void delivery.flush(); });
-  return () => { remove(); disposeAgentCommands(); delivery.dispose(); installAgentDelivery(undefined); };
+  return { delivery, stop: () => { remove(); disposeAgentCommands(); delivery.dispose(); installAgentDelivery(undefined); } };
 }
 
 // Attaches per-client WebSocket handlers to a channel. The client is added to the
@@ -256,6 +266,7 @@ export function attachClientHandlers(
   });
 
   let mutations = Promise.resolve();
+  let selectionBlocked = false;
   const ordered = new Set(['send', 'steer', 'retry', 'stop', 'forceError', 'newSession', 'resumeSession', 'refreshSession', 'reserveAgentTurn', 'releaseAgentTurn', 'linkAgents', 'updateAgentScope', 'switchProvider', 'configureSession', 'queueSessionConfiguration', 'switchModel', 'switchEffort', 'switchThinking', 'saveProviderDefault', 'providerResponse', 'toolAnswer']);
   ws.on('message', (data: Buffer) => {
     const handle = async () => {
@@ -270,6 +281,7 @@ export function attachClientHandlers(
       expectedSessionId?: string;
       expectedWorkspace?: string;
       requestId?: unknown;
+      selectionRequestId?: unknown;
       text?: string;
       images?: Array<{ data: string; mediaType: string; name?: string }>;
       mode?: 'plan' | 'edit' | 'full-access';
@@ -362,7 +374,10 @@ export function attachClientHandlers(
       if (ws.readyState === 1) ws.send(JSON.stringify(reply));
       return;
     }
-    if (await handleProviderRequest(ws, channel, msg, st => { if (!st.sendLog) initChannelSession(st, model); }, checkControl, () => controlAdmission?.admitted())) return;
+    if (selectionBlocked && ['send', 'steer', 'retry', 'stop', 'clear', 'forceError', 'toolAnswer', 'providerResponse', 'configureSession', 'queueSessionConfiguration', 'switchProvider', 'switchModel', 'switchEffort', 'switchThinking'].includes(msg.type)) {
+      ws.send(JSON.stringify({ type: 'providerNotice', error: true, message: 'Select a conversation before continuing.' })); return;
+    }
+    if (await handleProviderRequest(ws, channel, msg, st => { if (!st.sendLog) initChannelSession(st, model); }, checkControl, () => controlAdmission?.admitted(), invalidateDeletedSessionLoads)) return;
     if (guarded.has(msg.type)) {
       try { checkControl(); }
       catch { ws.send(JSON.stringify({ type: 'providerNotice', requestId: msg.requestId, code: 'agent_forbidden', error: true, message: 'Agent control denied' })); return; }
@@ -688,8 +703,10 @@ export function attachClientHandlers(
     } else if (msg.type === 'stop') {
       stopAgentDelivery(s);
       s.runtime?.cancelConfiguration?.('Conversation stopped');
-      if (!s.errorRetry?.cancel(true)) await runtime(s).stop();
+      if (!s.errorRetry?.cancel(true)) await (s.runtime ?? runtime(s)).stop();
     } else if (msg.type === 'newSession') {
+      selectionBlocked = false;
+      invalidateSessionLoad(ws);
       // Create a fresh isolated session entry for this client only.
       // The previous entry's CLI process keeps running for any other clients still in it.
       const previousSelection = { ...s.selection };
@@ -698,6 +715,7 @@ export function attachClientHandlers(
       if (!newState.sendLog) initChannelSession(newState, model);
       newState.sessionId = undefined;
       newState.lastMessage = null;
+      newState.lastInputMode = undefined;
       newState.pendingBgTasks.clear();
       // broadcast() on the new entry goes only to this client (the entry is fresh).
       broadcastBgTasks(newState);
@@ -706,12 +724,15 @@ export function attachClientHandlers(
     } else if (msg.type === 'refreshSession' && msg.id) {
       const currentId = channel.getViewingSessionId(ws) ?? s.sessionId;
       if (msg.id !== currentId) {
-        ws.send(JSON.stringify({ type: 'sessionRefreshRejected', requestedId: msg.id, currentId: currentId ?? null }));
+        selectionBlocked = true;
+        ws.send(JSON.stringify({ type: 'sessionRefreshRejected', requestedId: msg.id, currentId: currentId ?? null, ...(typeof msg.selectionRequestId === 'string' ? { selectionRequestId: msg.selectionRequestId } : {}) }));
       } else {
-        await handleResumeSession(s, ws, channel, msg.id);
+        selectionBlocked = true;
+        selectionBlocked = !await handleResumeSession(s, ws, channel, msg.id, typeof msg.selectionRequestId === 'string' ? msg.selectionRequestId : undefined);
       }
     } else if (msg.type === 'resumeSession' && msg.id) {
-      await handleResumeSession(s, ws, channel, msg.id);
+      selectionBlocked = true;
+      selectionBlocked = !await handleResumeSession(s, ws, channel, msg.id, typeof msg.selectionRequestId === 'string' ? msg.selectionRequestId : undefined);
     } else if (msg.type === 'loadEarlier' && typeof msg.id === 'string' && typeof msg.before === 'number' && Number.isSafeInteger(msg.before) && msg.before > 0 && typeof msg.revision === 'number' && Number.isSafeInteger(msg.revision) && msg.revision >= 0) {
       const viewed = channel.getViewingSessionId(ws) ?? channel.getClientState(ws).sessionId;
       if (msg.id !== viewed) return;
@@ -735,9 +756,13 @@ export function attachClientHandlers(
       }).catch(() => {});
     } else if (msg.type === 'listAllSessions') {
       const taskKeys = readSessionTaskKeys();
-      listAllSessions(new Set(Object.keys(taskKeys))).then(sessions => {
+      listAllSessions(new Set(Object.keys(taskKeys))).then(async sessions => {
+        const codexSessionMeta = createCodexSessionMetaReader();
         const providerRecords = records().filter(r => r.selection.providerId !== 'claude').sort((a, b) => b.updatedAt - a.updatedAt);
-        sessions.push(...providerRecords.filter((r, index) => index < MAX_GLOBAL_SESSIONS || taskKeys[r.id]).map(r => ({ id: r.id, title: r.title, lastPrompt: '', updatedAt: r.updatedAt, ...codexSessionMeta(r.id), workspacePath: r.cwd, workspaceName: path.basename(r.cwd) })));
+        for (const r of providerRecords.filter((record, index) => index < MAX_GLOBAL_SESSIONS || taskKeys[record.id])) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          sessions.push({ id: r.id, title: r.title, lastPrompt: '', updatedAt: r.updatedAt, ...codexSessionMeta(r.id), workspacePath: r.cwd, workspaceName: path.basename(r.cwd) });
+        }
         sessions.sort((a, b) => b.updatedAt - a.updatedAt);
         try { ws.send(JSON.stringify({ type: 'allSessionList', sessions: sessions.map(session => ({ ...session, taskKey: taskKeys[session.id] ?? null })), currentId: channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId })); } catch {}
       }).catch(() => {});
@@ -841,7 +866,21 @@ async function sendSession(s: SessionState, msg: TurnInput, admission?: SendAdmi
   await runtime(s).send(msg, admission);
 }
 
-export async function handleResumeSession(s: SessionState, ws: WebSocket, channel: Channel, id: string) {
+const sessionLoadGeneration = new WeakMap<WebSocket, number>();
+const pendingSessionLoads = new Set<{ id: string; workspace: string; deleted: boolean }>();
+function invalidateDeletedSessionLoads(id: string, workspace: string): void {
+  for (const load of pendingSessionLoads) if (load.id === id && sameWorkspace(load.workspace, workspace)) load.deleted = true;
+}
+function invalidateSessionLoad(ws: WebSocket): number {
+  const generation = (sessionLoadGeneration.get(ws) ?? 0) + 1;
+  sessionLoadGeneration.set(ws, generation);
+  return generation;
+}
+
+export async function handleResumeSession(s: SessionState, ws: WebSocket, channel: Channel, id: string, selectionRequestId?: string): Promise<boolean> {
+  const generation = invalidateSessionLoad(ws);
+  const pending = { id, workspace: s.workspaceDir, deleted: false };
+  pendingSessionLoads.add(pending);
   // Read stored history before joining an existing entry. Its in-memory history
   // may contain only the latest turn of a resumed conversation.
   let messages: Awaited<ReturnType<ReturnType<typeof providerForSession>['load']>> | undefined;
@@ -849,14 +888,16 @@ export async function handleResumeSession(s: SessionState, ws: WebSocket, channe
   let loadError: unknown;
   try { ({ messages, source } = await loadSessionHistory(id, s.workspaceDir)); }
   catch (error) { loadError = error; }
+  finally { pendingSessionLoads.delete(pending); }
+  if (pending.deleted || sessionLoadGeneration.get(ws) !== generation || ws.readyState !== 1) return false;
+  if (!messages) throw loadError;
   const live = channel.attachToLiveSession(ws, id, messages !== undefined);
   if (live) {
-    if (messages) channel.replayHistory(ws, messages, source);
+    if (messages) channel.replayHistory(ws, messages, source, selectionRequestId);
     ws.send(JSON.stringify(selectionMessage(live)));
     live.sendLog('info', `Joined existing session ${id}`);
-    return;
+    return true;
   }
-  if (!messages) throw loadError;
   // Don't kill currentProc - the active CLI turn belongs to the whole entry, not this client.
   const procRunning = s.runtime?.active || !!s.currentProc && !s.cliDone;
   // isBrowsing: proc is active AND the user is viewing a session other than the one being streamed.
@@ -873,11 +914,11 @@ export async function handleResumeSession(s: SessionState, ws: WebSocket, channe
   // session, so without this a send from here has no way back to the session the user is
   // actually looking at, and lands in the running turn instead.
   channel.setBrowsing(ws, isBrowsing, isBrowsing ? id : undefined);
-  if ((channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId) !== id) return;
+  if ((channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId) !== id) return false;
   ws.send(JSON.stringify({ type: 'providerSelection', ...selectionFor(id, s.workspaceDir) }));
   target.sendLog('info', `Resuming session ${id} (${plural(messages.length, 'message')})`);
-  if (source && !isBrowsing && procRunning && channel.replayHistory(ws, messages, source)) return;
-  sendInitialPage(ws, id, messages, source);
+  if ((source || selectionRequestId !== undefined) && !isBrowsing && procRunning && channel.replayHistory(ws, messages, source, selectionRequestId)) return true;
+  sendInitialPage(ws, id, messages, source, selectionRequestId);
   if (!isBrowsing) {
     channel.replaySnapshot(ws);
     // Restore live token counts lost when sessionLoaded cleared the streaming state.
@@ -887,4 +928,5 @@ export async function handleResumeSession(s: SessionState, ws: WebSocket, channe
     const outputTokens = target.completedOutputTokens + Math.ceil(target.liveOutputChars / 4);
     ws.send(JSON.stringify({ type: 'token_update', inputTokens: target.liveInputTokens, outputTokens }));
   }
+  return true;
 }

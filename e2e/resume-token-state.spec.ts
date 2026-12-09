@@ -29,12 +29,13 @@ test('returning to a live session restores its token counts after snapshot repla
     state.liveOutputChars = 20;
     state.sendLog = () => {};
     const frames: Record<string, unknown>[] = [];
-    const ws = { send: (frame: string) => frames.push(JSON.parse(frame)) } as unknown as WebSocket;
+    const ws = { readyState: 1, send: (frame: string) => frames.push(JSON.parse(frame)) } as unknown as WebSocket;
     const channel = {
       attachToLiveSession: () => undefined,
       setBrowsing: () => {},
       getViewingSessionId: () => undefined,
       getClientState: () => state,
+      replayHistory: () => false,
       replaySnapshot: () => ws.send(JSON.stringify({ type: 'thinking_start', reused: true })),
     } as unknown as Channel;
 

@@ -144,7 +144,7 @@ export interface Channel {
   replaySnapshot(ws: WebSocket): void;
   /** Replay this client's entry (history + streaming snapshot). Returns false when the
    *  entry has nothing to replay, so the caller can fall back to loading from disk. */
-  replayHistory(ws: WebSocket, stored?: ReplayMessage[], source?: HistoryPageSource): boolean;
+  replayHistory(ws: WebSocket, stored?: ReplayMessage[], source?: HistoryPageSource, selectionRequestId?: string): boolean;
 }
 
 const registry = new Map<string, ChannelData>();
@@ -299,7 +299,9 @@ export function reapIdleCliProcs(idleMs: number, now: number = Date.now()): Reap
         const idle = now - entry.lastActivityAt;
         if (!st.runtime.active && idle >= idleMs) {
           const pid = st.runtime.pid ?? 0;
-          st.runtime.dispose(); st.runtime = undefined;
+          const runtime = st.runtime;
+          runtime.dispose();
+          if (!runtime.ownedRetirement || runtime.reconnectNeeded) st.runtime = undefined;
           st.sendLog?.('info', `Reaped idle CLI (pid ${pid}, idle ${Math.round(idle / 1000)}s) - the next message starts a fresh one`);
           reaped.push({ pid, sessionId: st.sessionId ?? '', workspacePath: cd.dir, idleMs: idle });
         }
@@ -308,6 +310,15 @@ export function reapIdleCliProcs(idleMs: number, now: number = Date.now()): Reap
       if (!st.currentProc || !st.cliDone) continue;
       const idle = now - entry.lastActivityAt;
       if (idle < idleMs) continue;
+
+      if (st.runtime?.ownedRetirement) {
+        const pid = st.currentProc.pid ?? 0;
+        const runtime = st.runtime;
+        runtime.dispose();
+        if (runtime.reconnectNeeded) st.runtime = undefined;
+        reaped.push({ pid, sessionId: st.sessionId ?? '', workspacePath: cd.dir, idleMs: idle });
+        continue;
+      }
 
       const proc = st.currentProc;
       // Detach before kill, as everywhere else here: the close event lands a beat later
@@ -527,6 +538,7 @@ function applyMsg(entry: SessionEntry, p: Record<string, unknown>): void {
 
 function createBroadcastForEntry(entry: SessionEntry): (msg: string) => void {
   return function broadcast(msg: string): void {
+    if (entry.state.stagedBroadcast) { entry.state.stagedBroadcast.push(msg); return; }
     let parsed: Record<string, unknown> | undefined;
     try { parsed = JSON.parse(msg) as Record<string, unknown>; } catch {}
     if (parsed) {
@@ -640,12 +652,30 @@ function mergeHistory(stored: ReplayMessage[], recent: ChannelMessage[], activeT
     const saved = savedMessages[savedMessages.length - overlap + index];
     return saved.role === message.role && sameText(saved.content, message.content);
   })) overlap--;
+  if (!overlap && recent.some(message => message.role === 'error')) {
+    const native = recent.filter(message => message.role !== 'error');
+    let count = Math.min(savedMessages.length, native.length);
+    while (count > 0 && !native.slice(0, count).every((message, index) => {
+      const saved = savedMessages[savedMessages.length - count + index];
+      return saved.role === message.role && sameText(saved.content, message.content);
+    })) count--;
+    if (count) {
+      const merged: Array<ReplayMessage | ChannelMessage> = savedMessages.slice(0, savedMessages.length - count);
+      let index = savedMessages.length - count, consumed = 0, end = 0;
+      while (end < recent.length && consumed < count) {
+        const message = recent[end++];
+        if (message.role === 'error') merged.push(message);
+        else { merged.push(savedMessages[index++]); consumed++; }
+      }
+      return [...merged, ...recent.slice(end)];
+    }
+  }
   return [...savedMessages, ...recent.slice(overlap)];
 }
 
-function replayToClient(entry: SessionEntry, ws: WebSocket, stored?: ReplayMessage[], source?: HistoryPageSource): void {
+function replayToClient(entry: SessionEntry, ws: WebSocket, stored?: ReplayMessage[], source?: HistoryPageSource, selectionRequestId?: string): void {
   const replaying = !!entry.snapshot && hasActiveTurn(entry);
-  if (replaying) { try { ws.send(JSON.stringify({ type: 'replay_start' })); } catch { return; } }
+  if (replaying) { try { ws.send(JSON.stringify({ type: 'replay_start', ...(selectionRequestId === undefined ? {} : { selectionRequestId }) })); } catch { return; } }
   try { ws.send(JSON.stringify({ type: 'providerSelection', ...entry.state.selection })); } catch { return; }
   if (entry.snapshot && hasActiveTurn(entry) && source?.cursor !== undefined && source.turnId && (source.cursorTurnId ?? source.turnId) === entry.state.runtime?.activeTurnId) {
     source = { ...source, cursor: source.previousTurnCursor };
@@ -660,14 +690,14 @@ function replayToClient(entry: SessionEntry, ws: WebSocket, stored?: ReplayMessa
   const history = trimmed ? [...(merged ?? entry.history), ...snapshot.earlier] : cached;
   rememberSessionReplay(ws, entry.state.sessionId, history, source);
   const before = replayPageBefore(ws, trimmed ? displaySegments(history).length : stored && page ? Math.min(page.before, displaySegments(cached).length) : 0);
-  try { ws.send(JSON.stringify({ type: 'sessionLoaded', id: entry.state.sessionId, messages: page?.messages ?? entry.history, before, hasMore: before > 0 })); } catch { return; }
+  try { ws.send(JSON.stringify({ type: 'sessionLoaded', id: entry.state.sessionId, messages: page?.messages ?? entry.history, before, hasMore: before > 0, ...(selectionRequestId === undefined ? {} : { selectionRequestId }) })); } catch { return; }
   replaySnapshotToClient(entry, ws, snapshot?.blocks, trimmed ? '' : entry.snapshot?.thinking);
   if (entry.snapshot && hasActiveTurn(entry)) {
     const outputTokens = entry.state.completedOutputTokens + Math.ceil(entry.state.liveOutputChars / 4);
     try { ws.send(JSON.stringify({ type: 'token_update', inputTokens: entry.state.liveInputTokens, outputTokens })); } catch { /* closing */ }
   }
   if (entry.state.interaction) ws.send(JSON.stringify({ type: 'interaction', request: entry.state.interaction }));
-  if (replaying) ws.send(JSON.stringify({ type: 'replay_end' }));
+  if (replaying) ws.send(JSON.stringify({ type: 'replay_end', ...(selectionRequestId === undefined ? {} : { selectionRequestId }) }));
 }
 
 // Pick the most recently active entry, or create a new one if none exist.
@@ -728,6 +758,11 @@ function scheduleEntryCleanup(cd: ChannelData, entry: SessionEntry): void {
         else cd.ownerLastSession.delete(owner);
       }
       if (entry.state.runtime?.active || entry.state.currentProc && !entry.state.cliDone) { scheduleEntryCleanup(cd, entry); return; }
+      if (entry.state.runtime?.ownedRetirement) {
+        const runtime = entry.state.runtime;
+        runtime.dispose();
+        if (!runtime.reconnectNeeded) { scheduleEntryCleanup(cd, entry); return; }
+      }
       cd.entries.delete(entry.key);
       notifyAgentGraph();
       entry.state.runtime?.dispose(); entry.state.runtime = undefined;
@@ -944,7 +979,7 @@ export function getOrCreateChannel(dir: string, daemonPort?: number): Channel {
         ws.send(JSON.stringify({ type: 'replay_end' }));
       }
     },
-    replayHistory(ws, stored, source) {
+    replayHistory(ws, stored, source, selectionRequestId) {
       const entry = _cd.clientEntry.get(ws);
       if (!entry) return false;
       // An entry can be bound to a session without ever having streamed it: opening a
@@ -952,7 +987,7 @@ export function getOrCreateChannel(dir: string, daemonPort?: number): Channel {
       // history empty. Replaying that empty history would clear the client's view, so
       // report "nothing to replay" and let the caller read the transcript instead.
       if (entry.history.length === 0 && !(entry.snapshot && hasActiveTurn(entry)) && !stored?.length) return false;
-      replayToClient(entry, ws, stored, source);
+      replayToClient(entry, ws, stored, source, selectionRequestId);
       return true;
     },
   };

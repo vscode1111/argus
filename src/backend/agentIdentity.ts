@@ -4,7 +4,7 @@ import { agentGraphService } from './agentGraphRequests';
 import { workspaceIdentity, type GraphNode, type WorkerBinding } from './agentGraphValidation';
 import type { GraphScope, StoredGraph } from './agentGraph';
 import { findAgentState, listAgentStates } from './channel';
-import { isLocalAddress } from './clients';
+import { isLocalServiceRequest } from './localServiceRequest';
 import { provider } from './providers/registry';
 import type { SessionState } from './sessionState';
 
@@ -61,7 +61,7 @@ function resolveAgentScope(state: SessionState, graph: StoredGraph, archived: Re
   }
   const own = eligibleWorker(node);
   if (own) return { status: 'verified', sessionId: id, company: own.scope.company, role: own.role, goal: own.scope.goal };
-  if (bindings.has(id) || node.role !== 'coordinator') return unknownScope;
+  if (bindings.has(id) || node.role !== 'orchestrator') return unknownScope;
 
   const supported = new Set<GraphScope>();
   for (const edge of graph.edges) {
@@ -71,7 +71,7 @@ function resolveAgentScope(state: SessionState, graph: StoredGraph, archived: Re
   }
   let match: AgentScope = unknownScope;
   for (const { company, goal, data } of supported) {
-    const coordinator = data?.coordinatorConfiguration?.sessionId;
+    const coordinator = data?.orchestratorConfiguration?.sessionId;
     if (node.company !== company || (coordinator === undefined ? node.goal !== goal : coordinator !== id)) continue;
     if (match.status === 'verified') return unknownScope;
     match = { status: 'verified', sessionId: id, company, role: 'orchestrator', goal };
@@ -90,8 +90,7 @@ export function serveAgentScope(req: IncomingMessage, res: ServerResponse): void
     res.end(JSON.stringify(value));
   };
   // A loopback Host also blocks browser requests arriving through DNS rebinding.
-  if (!isLocalAddress(req.socket.remoteAddress ?? '') || req.headers.origin !== undefined ||
-      !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host ?? '')) {
+  if (!isLocalServiceRequest(req)) {
     return reply(403, { error: 'Local agent scope access only' });
   }
   if (req.method !== 'GET') {

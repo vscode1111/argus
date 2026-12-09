@@ -15,6 +15,7 @@ export interface SessionState {
   runtime?: AgentSession;
   interaction?: ProviderInteraction | null;
   broadcast: (msg: string) => void;
+  stagedBroadcast?: string[];
   workspaceDir: string;
   // Server fallback only. Provider/model/effort/thinking belong to this entry's
   // selection; global config seeds new conversations rather than changing live ones.
@@ -50,6 +51,7 @@ export interface SessionState {
   stopKillTimer: NodeJS.Timeout | null;
   suppressCliOutput: boolean;
   pendingFollowUp: { answers: Record<string, string>; toolId: string; mode?: string } | undefined;
+  pendingFollowUpScheduled: number;
   // id -> the moment the task was launched. The timestamp is what lets a finished turn say
   // how long the work it left behind has been running; the ids alone could only say that it has.
   pendingBgTasks: Map<string, number>;
@@ -60,6 +62,7 @@ export interface SessionState {
   textAccum: string;
   staleTimer: ReturnType<typeof setTimeout> | null;
   lastMessage: { text: string; images?: Array<{ data: string; mediaType: string; name?: string }>; mode?: string } | null;
+  lastInputMode?: string;
   receivedDeltas: boolean;
   receivedThinkingDeltas: boolean;
   liveOutputChars: number;
@@ -110,6 +113,7 @@ export function createSessionState(workspaceDir: string): SessionState {
     stopKillTimer: null,
     suppressCliOutput: false,
     pendingFollowUp: undefined,
+    pendingFollowUpScheduled: 0,
     pendingBgTasks: new Map(),
     turnInputTokens: 0,
     turnOutputTokens: 0,

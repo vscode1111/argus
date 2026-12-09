@@ -1,0 +1,12 @@
+const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path'),fs=require('node:fs'),{spawnSync}=require('node:child_process');
+const fixture=path.join(__dirname,'fixtures/agent-turn-event-observer.cjs');
+function observe(provider){const result=spawnSync(process.execPath,[fixture,provider],{env:process.env,encoding:'utf8',windowsHide:true});assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout);}
+for(const provider of ['claude','codex'])test(`${provider}: distinct terminal turns lose identity and fresh processes generate unrelated journal IDs`,()=>{
+ const first=observe(provider),restart=observe(provider);assert.deepEqual(first.done,restart.done);assert.equal(first.done.length,provider==='claude'?4:2);assert.deepEqual(first.done[0],first.done.at(-1));assert.equal('turnId' in first.done[0],false);assert.equal('id' in first.done[0],false);assert.notEqual(first.journalId,restart.journalId);
+});
+test('actual worker-report publisher deduplicates only within one live state',t=>{
+ const out=process.env.ARGUS_TEST_OUT;require(path.join(out,'backend/providers/registry'));const {AgentGraph}=require(path.join(out,'backend/agentGraph')),{AgentDelivery}=require(path.join(out,'backend/agentDelivery')),{createSessionState}=require(path.join(out,'backend/sessionState'));
+ const dir=fs.mkdtempSync(path.join(process.env.TEMP,'turn-publisher-'));const graph=new AgentGraph(path.join(dir,'graph.sqlite')),parent='claude:parent',child='claude:child',node=id=>({id,role:'work',providerId:'claude',workspace:'D:/synthetic',company:'company',goal:'goal',title:'worker',createdAt:1,updatedAt:1});graph.link(parent,child,'delegates',[node(parent),node(child)]);
+ const state=createSessionState('D:/synthetic');state.sessionId=child;const deps={states:()=>[state],acquire:()=>{throw Error('not used')},send:async()=>{throw Error('not used')}};let delivery=new AgentDelivery(graph,deps,{coalesce:60000});t.after(()=>{delivery.dispose();fs.rmSync(dir,{recursive:true,force:true})});
+ delivery.observe(state,{type:'done'});delivery.observe(state,{type:'done'});assert.equal(delivery.stats().reports,1);assert.equal([...delivery.reports.values()][0].version,1);delivery.dispose();delivery=new AgentDelivery(graph,deps,{coalesce:60000});const restarted=createSessionState('D:/synthetic');restarted.sessionId=child;delivery.observe(restarted,{type:'done'});assert.equal(delivery.stats().reports,1);assert.equal([...delivery.reports.values()][0].version,1);
+});

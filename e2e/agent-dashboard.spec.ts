@@ -6,6 +6,7 @@ test('dashboard filters locally, retains all parents and closes hidden selection
   value.nodes.push({ ...node('dispatch', 'Dispatch verification with a complete descriptive title'), company: 'dispatch', goal: 'routes', live: false, status: null } as any);
   await sync(page, value); await page.getByRole('button', { name: 'Agent dashboard', exact: true }).click();
   const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
+  await dashboard.getByRole('button', { name: 'Table', exact: true }).click(); await dashboard.getByText('Filters', { exact: true }).click();
   await expect(dashboard).toContainText('4 matches'); await expect(dashboard).toContainText('Unknown');
   await dashboard.getByRole('combobox', { name: 'Company', exact: true }).selectOption('dispatch');
   await dashboard.getByRole('combobox', { name: 'Goal', exact: true }).selectOption('routes');
@@ -38,6 +39,7 @@ test('browser view entry, exit and history preserve session opening and shared g
   await page.getByRole('button', { name: 'Company goals', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Company goals' })).toContainText('Inventory delivery');
   await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'Table', exact: true }).click();
   await page.getByRole('button', { name: 'Open Stock worker', exact: true }).click();
   await expect(page.getByRole('main', { name: 'Agent dashboard' })).toHaveCount(0);
   expect((await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('child');
@@ -63,6 +65,7 @@ test('dashboard remains readable, keyboard reachable and bounded in dark and lig
   await setup(page); const value = snapshot(); value.nodes.push({ ...node('dispatch', 'Dispatch verification with a complete descriptive title'), company: 'dispatch', goal: 'routes', live: false, status: null } as any);
   await sync(page, value); await page.getByRole('button', { name: 'Agent dashboard', exact: true }).click();
   const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
+  await dashboard.getByRole('button', { name: 'Table', exact: true }).click();
   for (const theme of ['dark', 'light']) {
     if (theme === 'light') await page.evaluate(() => {
       const style = document.documentElement.style;

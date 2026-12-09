@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
-import { existsSync } from 'fs';
+import { requireWritableInput } from './nativeInput';
+import { existsSync, statSync } from 'fs';
 import * as path from 'path';
 import { killProc } from '../cli';
 import { resolveCodexBinary } from './executable';
@@ -9,6 +10,18 @@ import { agentEnvironment } from '../agentEnvironment';
 import type { SessionState } from '../sessionState';
 import { providerCommand, providerNetworkEnvironment, vpnMode } from '../providerVpn';
 import type { ProviderVpnMode } from '../../shared/providerVpn';
+import type { SupervisorEvidence } from '../supervisorEvidence';
+import { DurableSupervisorEvidence } from '../durableSupervisorEvidence';
+import type { SuperOwner, SuperOwnership } from '../superOwnership';
+import type { AgentSession } from './types';
+
+export interface CodexOwnershipBinding {
+  owner: Readonly<SuperOwner>;
+  evidence: SupervisorEvidence;
+  store: SuperOwnership;
+  onDispose?(state: SessionState, runtime: AgentSession): void;
+  deferDispose?(state: SessionState, runtime: AgentSession, finish: () => void): boolean;
+}
 
 // Full conversation replies include tool output and can exceed 32 MiB.
 const MAX_PROVIDER_FRAME_CHARS = 128 * 1024 * 1024;
@@ -38,7 +51,15 @@ export class AppServerRpc {
   launchMode?: ProviderVpnMode;
 
   constructor(private readonly binary = resolveCodexBinary(), private readonly args = ['app-server'],
-    private readonly agent?: Pick<SessionState, 'agentToken' | 'agentScopeToken' | 'daemonPort'>) {}
+    private readonly agent?: Pick<SessionState, 'agentToken' | 'agentScopeToken' | 'daemonPort' | 'sessionId'>,
+    private readonly ownership?: CodexOwnershipBinding) {}
+
+  private checkOwnership(): void {
+    if (this.ownership && (!this.agent || this.agent.sessionId !== this.ownership.owner.sessionId ||
+      !this.ownership.evidence.matches(this.ownership.owner) || !this.ownership.store.isActive(this.ownership.owner) ||
+      this.ownership.store.isInventoried(this.ownership.owner) && (!(this.ownership.evidence instanceof DurableSupervisorEvidence) ||
+        !this.ownership.evidence.matchesStore(this.ownership.store)))) throw new Error('Codex session ownership unavailable');
+  }
 
   start(): Promise<void> {
     if (this.ready) return this.ready;
@@ -48,6 +69,7 @@ export class AppServerRpc {
 
   private async initialize(): Promise<void> {
     if (this.closed) throw new Error('Provider connection is closed');
+    this.checkOwnership();
     const env = agentEnvironment(this.agent);
     if (process.platform === 'win32') {
       const gitBashDir = path.win32.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin');
@@ -58,7 +80,18 @@ export class AppServerRpc {
     }
     const mode = this.launchMode = vpnMode('codex');
     const command = providerCommand('codex', mode, this.binary, this.args);
-    this.proc = spawn(command.binary, command.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: command.shell, env: providerNetworkEnvironment(mode, env) });
+    const supervisor = process.platform === 'win32' ? process.env.ARGUS_CODEX_SUPERVISOR : undefined;
+    if (supervisor !== undefined) {
+      let available = false;
+      try { available = path.win32.isAbsolute(supervisor) && statSync(supervisor).isFile(); } catch { /* unavailable */ }
+      if (!available || command.shell) throw new Error('Configured Codex supervisor is unavailable');
+    }
+    if (this.ownership && (supervisor === undefined || command.shell)) throw new Error('Codex session ownership requires a Windows supervisor');
+    const options = { windowsHide: true, shell: supervisor !== undefined ? false : command.shell, env: providerNetworkEnvironment(mode, env) };
+    this.proc = this.ownership
+      ? this.ownership.evidence.spawn(supervisor!, command.binary, command.args, options)
+      : spawn(supervisor ?? command.binary, supervisor !== undefined ? [command.binary, ...command.args] : command.args,
+        { ...options, stdio: ['pipe', 'pipe', 'pipe'] });
     if (this.proc.pid) noteCliLaunch('codex');
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk: string) => {
@@ -82,7 +115,7 @@ export class AppServerRpc {
     this.write({ method: 'initialized' });
   }
 
-  request(method: string, params: JsonObject = {}): Promise<JsonObject> {
+  request(method: string, params: JsonObject = {}, beforeWrite?: () => void, afterWrite?: () => void): Promise<JsonObject> {
     if (this.closed) return Promise.reject(new Error('Provider connection is closed'));
     if ((method.startsWith('account/') || method === 'model/list') && this.launchMode !== vpnMode('codex')) {
       return Promise.reject(new Error('Codex VPN mode changed. Retry the provider request.'));
@@ -94,7 +127,7 @@ export class AppServerRpc {
         reject(new Error(`Provider request timed out: ${method}. Its execution status may be unknown.`));
       }, 30_000);
       this.pending.set(id, { resolve, reject, timer });
-      try { this.write({ id, method, params }); }
+      try { this.write({ id, method, params }, beforeWrite, afterWrite); }
       catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
     });
   }
@@ -102,9 +135,14 @@ export class AppServerRpc {
   respond(id: string | number, result: JsonObject): void { this.write({ id, result }); }
   reject(id: string | number): void { this.write({ id, error: { code: -32601, message: 'This interaction is not supported by Argus' } }); }
 
-  private write(message: JsonObject): void {
-    if (this.closed || !this.proc?.stdin.writable) throw new Error('Provider connection is closed');
-    this.proc.stdin.write(JSON.stringify(message) + '\n', error => { if (error) this.fail(new Error('Provider input pipe closed')); });
+  private write(message: JsonObject, beforeWrite?: () => void, afterWrite?: () => void): void {
+    this.checkOwnership();
+    const frame = JSON.stringify(message) + '\n';
+    if (this.closed || this.proc?.killed) throw new Error('Provider connection is closed');
+    const input = requireWritableInput(this.proc?.stdin);
+    beforeWrite?.();
+    input.write(frame, error => { if (error) this.fail(new Error('Provider input pipe closed')); });
+    afterWrite?.();
   }
 
   private receive(message: JsonObject): void {
@@ -131,13 +169,14 @@ export class AppServerRpc {
     this.onFailure(error);
   }
 
-  dispose(nonBlocking = false): void {
+  dispose(nonBlocking = false, graceful = false): void {
     if (this.closed) return;
     this.closed = true;
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('Provider connection closed')); }
     this.pending.clear();
     if (this.proc) {
-      if (nonBlocking && process.platform === 'win32' && this.proc.pid)
+      if (graceful) this.proc.stdin.end();
+      else if (nonBlocking && process.platform === 'win32' && this.proc.pid)
         execFile('taskkill', ['/T', '/F', '/PID', String(this.proc.pid)], { windowsHide: true }, () => {});
       else killProc(this.proc);
     }

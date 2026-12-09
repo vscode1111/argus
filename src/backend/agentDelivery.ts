@@ -1,6 +1,9 @@
 import type { AgentGraph, GraphEdge, GraphNode, StoredGraph } from './agentGraph';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
+import { AdmissionCancelled } from './providers/types';
+import { SuperInbox, type SuperNotice } from './superInbox';
+import type { SuperOwner } from './superOwnership';
 import { withAutomaticMarker } from './automaticMarker';
 import { projectAgentState, agentRetryPending } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
@@ -10,8 +13,11 @@ interface Dependencies {
   acquire(node: GraphNode, settled?: () => void): { state: SessionState; retain?(): boolean; release(force?: boolean): boolean | void };
   send(state: SessionState, input: TurnInput, admission: SendAdmission): Promise<void>;
   now?(): number;
+  // Must establish legacy exclusion and retain a single supervised launch group for the generation.
+  superAdmission?: { acquire(node: GraphNode): { owner: SuperOwner; valid(): boolean } | undefined };
 }
 const StateRef = (globalThis as unknown as { WeakRef: new<T extends object>(value: T) => { deref(): T | undefined } }).WeakRef;
+const DISPATCH_LOCK_RETRY_MS = 1000;
 interface Report { generation: object; source: { deref(): SessionState | undefined }; question?: string; error: boolean; end: boolean; milestone: boolean; due: number; version: number }
 const origins = new WeakMap<SessionState, boolean>();
 export const DELIVERY_LIMITS = { coalesce: 2000, interval: 5000, reports: 4000, concurrent: 4 };
@@ -31,6 +37,12 @@ export class AgentDelivery {
   private lastAttempt = new Map<string, number>();
   private turns = new WeakMap<SessionState, { ended: boolean; question?: string }>();
   private busy = new Map<string, string>();
+  private superInbox?: SuperInbox;
+  private superLockRetry?: NodeJS.Timeout;
+  private superPushes: SuperNotice[] = [];
+  private superTargets = new Map<string, GraphNode>();
+  private superRetryAt = new Map<string, number>();
+  private superInFlight = new Set<string>();
   private owners = new Map<SessionState, ReturnType<Dependencies['acquire']>>();
   private timer?: NodeJS.Timeout;
   private timerDue?: number;
@@ -38,9 +50,23 @@ export class AgentDelivery {
   private unsubscribe: () => void;
   private readonly now: () => number;
   private readonly limits;
-  constructor(readonly store: AgentGraph, private deps: Dependencies, limits: Partial<typeof DELIVERY_LIMITS> = {}) {
+  constructor(readonly store: AgentGraph, private deps: Dependencies, limits: Partial<typeof DELIVERY_LIMITS> = {},
+    private readonly dispatchSuper = false, intakeSuper = false) {
     this.limits = { ...DELIVERY_LIMITS, ...limits }; this.now = deps.now ?? Date.now;
     this.graph = store.snapshot(); this.sync(); this.unsubscribe = store.onChange(() => this.sync());
+    if (dispatchSuper || intakeSuper) this.ownSuperDispatch(new SuperInbox(store.file));
+  }
+  private ownSuperDispatch(inbox: SuperInbox) {
+    if (this.closed) return;
+    if (!inbox.tryOwnDispatch()) {
+      this.superLockRetry = setTimeout(() => this.ownSuperDispatch(inbox), DISPATCH_LOCK_RETRY_MS);
+      this.superLockRetry.unref();
+      return;
+    }
+    this.superInbox = inbox;
+    this.superPushes = inbox.pending();
+    this.refreshSuperTargets();
+    this.schedule();
   }
   private sync() {
     const before = new Map(this.graph.edges.map(e => [e.id, e])); this.graph = this.store.snapshot();
@@ -52,6 +78,7 @@ export class AgentDelivery {
       }
       if (this.graph.nodes.find(n => n.id === edge.from)?.userStopped) this.reports.delete(edge.id);
     }
+    this.refreshSuperTargets();
     this.schedule();
   }
   stop(state: SessionState) {
@@ -87,7 +114,7 @@ export class AgentDelivery {
     if (event.type === 'done') turn.ended = true;
     if (question && turn.question === question) { this.schedule(); return; }
     if (question) turn.question = question;
-    if (!question && !error && !end && !milestone) { if (['interaction', 'bgTasks', 'retry_status', 'clear', 'sessionId'].includes(String(event.type))) this.schedule(); return; }
+    if (!question && !error && !end && !milestone) { if (['interaction', 'bgTasks', 'retry_status', 'clear', 'sessionId', 'sessionAttached'].includes(String(event.type))) this.schedule(); return; }
     for (const edge of this.graph.edges) {
       if (edge.kind === 'peer' || edge.to !== child || this.graph.nodes.find(n => n.id === edge.from)?.userStopped) continue;
       const push = edge.push!; const q = !!question && push.questions, e = error && push.errors, d = end && push.turnEnd, m = milestone && push.milestones.includes('tool-failure');
@@ -122,8 +149,9 @@ export class AgentDelivery {
   }
   private schedule() {
     const states = this.deps.states();
-    const due = this.closed || !this.reports.size || this.busy.size >= this.limits.concurrent ? Infinity
-      : Math.min(...this.graph.edges.filter(e => this.reports.has(e.id) && this.readyParent(e.from, states))
+    const due = this.closed || (!this.reports.size && !this.superPushes.length) || this.busy.size >= this.limits.concurrent ? Infinity
+      : Math.min(...this.superPushes.filter(push => !this.superInFlight.has(push.id) && this.readySuper(this.superTargets.get(push.company), states))
+        .map(push => this.superRetryAt.get(push.id) ?? 0), ...this.graph.edges.filter(e => this.reports.has(e.id) && this.readyParent(e.from, states))
       .map(e => Math.max(this.reports.get(e.id)!.due, (this.lastAttempt.get(e.id) ?? -Infinity) + this.limits.interval)));
     if (this.timer && this.timerDue === due) return;
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
@@ -136,6 +164,73 @@ export class AgentDelivery {
     const state = states.find(s => s.sessionId === id);
     return !this.busy.has(id) && !this.graph.nodes.find(n => n.id === id)?.userStopped && !state?.interaction && !(state && scheduledRetry(state));
   }
+  private refreshSuperTargets() {
+    this.superTargets = this.superPushes.length ? this.store.superTargets() : new Map();
+  }
+  acceptSuper<T extends { id: string }>(batch: { company: string; batchId: string; items: T[] }, format: (items: T[]) => string) {
+    if (!this.superInbox || this.closed) return { error: 'delivery_unavailable', status: 503 };
+    const result = this.superInbox.accept(batch, () => {
+      const node = this.store.superTargets().get(batch.company);
+      if (!node) return;
+      // A receipt precedes ownership acquisition and native admission. Never report
+      // immediate readiness based only on the presence of an authority.
+      return { sessionId: node.id, queued: true };
+    }, format);
+    if (result.added) {
+      this.superPushes.push(result.added);
+      this.refreshSuperTargets();
+      this.schedule();
+    }
+    return result;
+  }
+  private readySuper(node: GraphNode | undefined, states: SessionState[]): node is GraphNode {
+    if (!this.dispatchSuper || !this.deps.superAdmission || !node || !this.readyParent(node.id, states)) return false;
+    const state = states.find(s => s.sessionId === node.id);
+    return !state || !(state.runtime?.active || state.currentProc && !state.cliDone);
+  }
+  private acquireTarget(node: GraphNode, live: SessionState | undefined) {
+    const cached = live && this.owners.get(live);
+    if (cached && (!cached.retain || cached.retain())) return cached;
+    const owned = this.deps.acquire(node, () => {
+      if (this.owners.get(owned.state) === owned) this.owners.delete(owned.state);
+    });
+    this.owners.set(owned.state, owned);
+    return owned;
+  }
+  private async flushSuper(push: SuperNotice, node: GraphNode, live: SessionState | undefined) {
+    this.busy.set(node.id, node.id);
+    this.superInFlight.add(push.id);
+    let owned: ReturnType<Dependencies['acquire']> | undefined;
+    let admitted = false;
+    let cancelled = false;
+    try {
+      const admission = this.deps.superAdmission?.acquire(node);
+      if (!admission || !admission.valid() || admission.owner.sessionId !== node.id || !admission.owner.active) return;
+      owned = this.acquireTarget(node, live);
+      const state = owned.state;
+      const valid = () => !this.closed && this.store.superTargets().get(push.company)?.id === node.id && state.sessionId === node.id &&
+        state.selection.providerId === node.providerId && sameWorkspace(state.workspaceDir, node.workspace) &&
+        !state.interaction && !scheduledRetry(state) && admission.valid();
+      await this.deps.send(state, { type: 'send', text: push.text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
+        automatic: true, nextTurnOnly: true, inboxOnly: true, valid, admitted: () => {
+          if (!this.superInbox?.admit(push, valid, admission.owner)) throw new AdmissionCancelled();
+          admitted = true;
+          origins.set(state, true);
+        },
+      });
+    } catch (error) {
+      cancelled = error instanceof AdmissionCancelled;
+    } finally {
+      if (owned && owned.release()) this.owners.delete(owned.state);
+      this.busy.delete(node.id);
+      this.superInFlight.delete(push.id);
+      if (admitted || (cancelled && !this.superInbox?.pending().some(notice => notice.id === push.id))) {
+        this.superPushes = this.superPushes.filter(notice => notice.id !== push.id);
+        this.superRetryAt.delete(push.id);
+      } else if (cancelled) this.refreshSuperTargets();
+      else this.superRetryAt.set(push.id, this.now() + this.limits.interval);
+    }
+  }
   private valid(edge: GraphEdge, report: Report) {
     return !this.closed && this.reports.get(edge.id) === report && this.generations.get(edge.id) === report.generation
       && !this.graph.nodes.find(n => n.id === edge.from)?.userStopped && (!report.source.deref() || report.source.deref()?.sessionId === edge.to);
@@ -147,11 +242,18 @@ export class AgentDelivery {
   async flush(): Promise<void> {
     if (this.closed) return;
     const states = this.deps.states();
+    const supers: Promise<void>[] = [];
+    for (const push of this.superPushes) {
+      if (this.busy.size >= this.limits.concurrent) break;
+      const node = this.superTargets.get(push.company);
+      if (this.superInFlight.has(push.id) || !this.readySuper(node, states) || (this.superRetryAt.get(push.id) ?? 0) > this.now()) continue;
+      supers.push(this.flushSuper(push, node, states.find(s => s.sessionId === node.id)));
+    }
     const parents = new Set(this.graph.edges.filter(e => {
       const report = this.reports.get(e.id);
       return report && this.readyParent(e.from, states) && report.due <= this.now() && (this.lastAttempt.get(e.id) ?? -Infinity) + this.limits.interval <= this.now();
     }).map(e => e.from));
-    await Promise.all([...parents].slice(0, Math.max(0, this.limits.concurrent - this.busy.size)).map(id => this.flushParent(id)));
+    await Promise.all([...supers, ...[...parents].slice(0, Math.max(0, this.limits.concurrent - this.busy.size)).map(id => this.flushParent(id))]);
     this.schedule();
   }
   private async flushParent(parent: string) {
@@ -169,10 +271,7 @@ export class AgentDelivery {
     selected = selected.filter(item => item.edge.to === selected[0].edge.to);
     this.busy.set(parent, selected[0].edge.to); let owned: ReturnType<Dependencies['acquire']> | undefined;
     try {
-      const cached = live && this.owners.get(live);
-      owned = cached && (!cached.retain || cached.retain()) ? cached : this.deps.acquire(node, () => {
-        if (owned && this.owners.get(owned.state) === owned) this.owners.delete(owned.state);
-      }); const state = owned.state; this.owners.set(state, owned);
+      owned = this.acquireTarget(node, live); const state = owned.state;
       const wasActive = !!(state.runtime?.active || state.currentProc && !state.cliDone);
       let admitted = false;
       const valid = () => state.sessionId === parent && sameWorkspace(state.workspaceDir, node.workspace) && !state.interaction && !scheduledRetry(state)
@@ -184,7 +283,7 @@ export class AgentDelivery {
         selected.some(i => i.report.end) && 'turn ended', selected.some(i => i.report.milestone) && 'tool failure'].filter(Boolean);
       const text = withAutomaticMarker(`${facts.join(', ')}. Details: watch --session ${child}`.slice(0, 1500));
       for (const { edge } of selected) this.lastAttempt.set(edge.id, this.now());
-      await this.deps.send(state, { type: 'send', text, mode: state.lastMessage?.mode }, { automatic: true, valid, admitted: () => {
+      await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, { automatic: true, valid, admitted: () => {
         admitted = true; if (!wasActive || state.autonomousTurn) origins.set(state, true);
         for (const { edge } of selected) this.reports.delete(edge.id);
       } });
@@ -198,5 +297,14 @@ export class AgentDelivery {
     finally { if (owned && owned.release()) this.owners.delete(owned.state); this.busy.delete(parent); }
   }
   stats() { return { reports: this.reports.size, bytes: [...this.reports.values()].reduce((n, r) => n + 256 + Buffer.byteLength(r.question ?? ''), 0), timers: this.timer ? 1 : 0, active: this.busy.size }; }
-  dispose() { this.closed = true; this.unsubscribe(); if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.timerDue = undefined; this.reports.clear(); this.generations.clear(); this.lastAttempt.clear(); for (const owned of this.owners.values()) owned.release(true); this.owners.clear(); }
+  dispose() {
+    this.closed = true;
+    if (this.superLockRetry) clearTimeout(this.superLockRetry);
+    this.superInbox?.releaseDispatch();
+    this.superInbox = undefined;
+    this.unsubscribe(); if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.timerDue = undefined;
+    this.reports.clear(); this.superPushes.length = 0; this.generations.clear(); this.lastAttempt.clear();
+    for (const owned of this.owners.values()) owned.release(true);
+    this.owners.clear();
+  }
 }

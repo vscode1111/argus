@@ -31,7 +31,8 @@ export function workspace(value: unknown): string {
 export function workspaceIdentity(value: string): string {
   return /^[a-zA-Z]:[\\/]|^\\\\/.test(value) ? path.win32.normalize(value).replace(/[\\/]+$/, '').toLowerCase() : path.posix.normalize(value);
 }
-export const roles = ['super', 'coordinator', 'work', 'review', 'other'] as const;
+export const roles = ['super', 'orchestrator', 'work', 'review', 'other'] as const;
+export function graphRole(value: unknown): typeof roles[number] { return choice(value === 'coordinator' ? 'orchestrator' : value, roles); }
 export const kinds = ['delegates', 'reviews', 'peer'] as const;
 export type EdgeKind = typeof kinds[number];
 export interface GraphNode { id: string; providerId: string; role: typeof roles[number]; title: string; company: string; goal: string; workspace: string; createdAt: number; updatedAt: number; userStopped?: boolean }
@@ -39,7 +40,7 @@ export function graphNode(value: unknown): GraphNode {
   const v = record(value); fields(v, ['id', 'providerId', 'role', 'title', 'company', 'goal', 'workspace', 'createdAt', 'updatedAt']);
   const id = sessionId(v.id), providerId = bounded(v.providerId, 40);
   if (providerForSession(id).descriptor.id !== providerId) throw Error('invalid_graph_provider');
-  return { id, providerId, role: choice(v.role, roles), title: bounded(v.title, 200, true), company: name(v.company), goal: name(v.goal),
+  return { id, providerId, role: graphRole(v.role), title: bounded(v.title, 200, true), company: name(v.company), goal: name(v.goal),
     workspace: workspace(v.workspace), createdAt: integer(v.createdAt), updatedAt: integer(v.updatedAt) };
 }
 export function selection(value: unknown) {
@@ -59,18 +60,19 @@ export function configuration(value: unknown): Record<string, unknown> {
   if (v.reason !== undefined) result.reason = bounded(v.reason, 512, true);
   return result;
 }
-export interface ScopeDocument { version: 1; goal: { title: string; status: string; profile: string; profileRevision: number; createdAt: number; updatedAt: number }; reviewCycles: { deliverable: string; count: number }[]; coordinatorConfiguration?: Record<string, unknown>; workers: Record<string, WorkerBinding> }
+export interface ScopeDocument { version: 1; goal: { title: string; status: string; profile: string; profileRevision: number; createdAt: number; updatedAt: number }; reviewCycles: { deliverable: string; count: number }[]; orchestratorConfiguration?: Record<string, unknown>; workers: Record<string, WorkerBinding> }
 export interface WorkerBinding { role: typeof roles[number]; providerId: string; workspace: string; title: string; profile: string; model: string; effort: string; sessionId: string | null; mode?: 'full-access' | 'edit' | 'plan' }
 export function worker(value: unknown): WorkerBinding {
   const v = record(value); fields(v, ['role', 'providerId', 'workspace', 'title', 'profile', 'model', 'effort', 'sessionId', 'mode']);
   const providerId = bounded(v.providerId, 40); provider(providerId); const id = v.sessionId === null ? null : sessionId(v.sessionId);
   if (id && providerForSession(id).descriptor.id !== providerId) throw Error('invalid_graph_provider');
-  return { role: choice(v.role, roles), providerId, workspace: workspace(v.workspace), title: bounded(v.title, 200, true),
+  return { role: graphRole(v.role), providerId, workspace: workspace(v.workspace), title: bounded(v.title, 200, true),
     profile: choice(v.profile, ['normal', 'important']), model: bounded(v.model, 200, true), effort: bounded(v.effort, 40, true), sessionId: id,
     ...(v.mode === undefined ? {} : { mode: choice(v.mode, ['full-access', 'edit', 'plan'] as const) }) };
 }
 export function scopeDocument(value: unknown): ScopeDocument {
-  const v = record(value); fields(v, ['version', 'goal', 'reviewCycles', 'coordinatorConfiguration', 'workers']);
+  const v = record(value); fields(v, ['version', 'goal', 'reviewCycles', 'coordinatorConfiguration', 'orchestratorConfiguration', 'workers']);
+  if (v.coordinatorConfiguration !== undefined && v.orchestratorConfiguration !== undefined && JSON.stringify(configuration(v.coordinatorConfiguration)) !== JSON.stringify(configuration(v.orchestratorConfiguration))) throw Error('invalid_graph_scope');
   if (v.version !== 1) throw Error('invalid_graph_version'); const g = record(v.goal);
   fields(g, ['title', 'status', 'profile', 'profileRevision', 'createdAt', 'updatedAt']);
   const goal = { title: bounded(g.title, 150), status: choice(g.status, ['active', 'blocked', 'done']), profile: choice(g.profile, ['normal', 'important']),
@@ -86,6 +88,7 @@ export function scopeDocument(value: unknown): ScopeDocument {
     name(key); const binding = worker(raw[key]); if (binding.sessionId && sessions.has(binding.sessionId)) throw Error('invalid_graph_duplicate_session');
     if (binding.sessionId) sessions.add(binding.sessionId); workers[key] = binding;
   }
-  const result: ScopeDocument = { version: 1, goal, reviewCycles, workers, ...(v.coordinatorConfiguration === undefined ? {} : { coordinatorConfiguration: configuration(v.coordinatorConfiguration) }) };
+  const config = v.orchestratorConfiguration !== undefined ? v.orchestratorConfiguration : v.coordinatorConfiguration;
+  const result: ScopeDocument = { version: 1, goal, reviewCycles, workers, ...(config === undefined ? {} : { orchestratorConfiguration: configuration(config) }) };
   if (Buffer.byteLength(JSON.stringify(result)) > 65536) throw Error('invalid_graph_scope_size'); return result;
 }

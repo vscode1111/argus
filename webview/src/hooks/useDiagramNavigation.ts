@@ -6,7 +6,7 @@ interface Camera extends Point { scale: number }
 export function useDiagramNavigation(points: Point[]) {
   const svg = useRef<SVGSVGElement>(null), pointers = useRef(new Map<number, Point>()), dragged = useRef(false);
   const gestureStart = useRef<Point>({ x: 0, y: 0 });
-  const [size, setSize] = useState({ width: 800, height: 500 }), [camera, setCamera] = useState<Camera>({ x: 0, y: 0, scale: 1 });
+  const [size, setSize] = useState({ width: 0, height: 0 }), [camera, setCamera] = useState<Camera>({ x: 0, y: 0, scale: 1 });
   const initialized = useRef(false);
   useEffect(() => {
     const element = svg.current;
@@ -22,8 +22,9 @@ export function useDiagramNavigation(points: Point[]) {
     if (!points.length) return;
     const left = Math.min(...points.map(p => p.x)) - 160, top = Math.min(...points.map(p => p.y)) - 120;
     const width = Math.max(...points.map(p => p.x)) + 160 - left, height = Math.max(...points.map(p => p.y)) + 120 - top;
-    const scale = Math.min(1, size.width / width, size.height / height);
-    setCamera({ scale, x: (size.width - width * scale) / 2 - left * scale, y: (size.height - height * scale) / 2 - top * scale });
+    const topInset = Math.min(64, size.height / 4), availableHeight = size.height - topInset;
+    const scale = Math.min(1, size.width / width, availableHeight / height);
+    setCamera({ scale, x: (size.width - width * scale) / 2 - left * scale, y: topInset + (availableHeight - height * scale) / 2 - top * scale });
   }, [points, size]);
   useEffect(() => { if (!initialized.current && points.length && size.width > 0) { fit(); initialized.current = true; } }, [fit, points, size]);
   useEffect(() => {

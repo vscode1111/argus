@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, useContext } from 'react';
 import { ToolCallData } from '../types';
 import { postMessage } from '../vscode';
 import { useSettings } from '../contexts/SettingsContext';
@@ -9,6 +9,7 @@ import { usePreview, type PreviewRequest } from '../contexts/PreviewContext';
 import { ShellIcon } from './ShellIcon';
 import styles from './ToolCall.module.css';
 import { QuestionForm } from './QuestionForm';
+import { TranscriptTarget } from '../contexts/TranscriptTarget';
 
 // The CLI can deliver AskUserQuestion's `questions` as a JSON string rather than the
 // declared array, so every reader has to parse it - a throw here unmounts the whole React
@@ -84,6 +85,7 @@ function FileChangeIcon() {
 }
 
 export function ToolCall({ call, sessionDone, count = 1 }: Props) {
+  const transcriptTarget = useContext(TranscriptTarget);
   const { verboseTools, showOutput } = useSettings();
   const { input, result, error } = call;
   const name = call.kind === 'command' ? 'Bash' : call.name;
@@ -204,10 +206,11 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
     const questions = parseAskQuestions(input.questions) as AskQuestion[];
 
     const isPending = !result;
-    if (isPending) return <QuestionForm questions={questions.map((q,index) => ({...q,id:String(index),options:q.options.map(o=>o.label),optionDescriptions:q.options.map(o=>o.description ?? '')}))} onCancel={() => postMessage({type:'toolAnswer',id:call.id,answers:{}})} onSubmit={answers => {
+    const target = transcriptTarget?.sessionId && transcriptTarget.workspace ? { expectedSessionId: transcriptTarget.sessionId, expectedWorkspace: transcriptTarget.workspace } : null;
+    if (isPending) return <QuestionForm disabled={!target} questions={questions.map((q,index) => ({...q,id:String(index),options:q.options.map(o=>o.label),optionDescriptions:q.options.map(o=>o.description ?? '')}))} onCancel={() => { if (target) postMessage({type:'toolAnswer',id:call.id,answers:{},...target}); }} onSubmit={answers => {
       const formatted: Record<string,string> = {};
       questions.forEach((q,index) => { const value=answers[String(index)]; formatted[q.question]=Array.isArray(value)?value.join(', '):value; });
-      postMessage({type:'toolAnswer',id:call.id,answers:formatted});
+      if (target) postMessage({type:'toolAnswer',id:call.id,answers:formatted,...target});
     }} />;
 
     let answeredMap: Record<string, string> = {}, isCancelled = false;

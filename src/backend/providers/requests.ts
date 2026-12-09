@@ -22,7 +22,7 @@ function saveDefaultSelection(selection: ProviderSelection): void {
 const handled = new Set(['getProviders', 'getSessionControl', 'queueSessionConfiguration', 'switchProvider', 'configureSession', 'saveProviderDefault', 'switchModel', 'switchEffort', 'switchThinking',
   'getModels', 'getAccountUsage', 'getSkills', 'listSessions', 'renameSession', 'deleteSession', 'providerResponse']);
 
-export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg: Record<string, unknown>, init: (s: SessionState) => void, authorize = () => {}, admitted = () => {}): Promise<boolean> {
+export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg: Record<string, unknown>, init: (s: SessionState) => void, authorize = () => {}, admitted = () => {}, deleted = (_id: string, _workspace: string) => {}): Promise<boolean> {
   const type = string(msg.type);
   let state = channel.getClientState(ws);
   const viewing = channel.getViewingSessionId(ws);
@@ -145,7 +145,7 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
         }
         else {
           if (listActiveSessions().some(s => s.id === id)) throw new Error('Stop the conversation before deleting it');
-          await owner.remove(id, state.workspaceDir); forgetSession(id);
+          await owner.remove(id, state.workspaceDir); deleted(id, state.workspaceDir); forgetSession(id);
           deleteSessionStats(id);
           if (state.sessionId === id) { state.runtime?.dispose(); state.runtime = undefined; state.sessionId = undefined; }
         }

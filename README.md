@@ -31,6 +31,12 @@ first use; native provider transcripts and credentials remain with their runtime
 `ARGUS_CONFIG`, `ARGUS_AUTH_FILE`, and `ARGUS_DAEMON_FILE` still override the
 default paths.
 
+Set `ARGUS_SUPER_NOTIFY_MODE=queue-only` in the daemon's environment to accept
+and persist Workday Hub super notices without dispatching them to a native
+session. Existing validation, replay and per-company backlog limits still apply.
+The setting takes effect when the daemon starts; it does not establish writer
+ownership or exclude older hosts. Without the setting, daemon behavior is unchanged.
+
 For Codex, install the CLI on the **server machine** and sign in there with
 `codex login`. Argus uses that login. If the executable is not on PATH, set
 `ARGUS_CODEX_BIN` to its executable path before starting the server. The adapter

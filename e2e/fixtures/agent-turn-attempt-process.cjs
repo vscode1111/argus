@@ -1,0 +1,2 @@
+const path=require('node:path');const {TurnAttemptStore}=require(path.join(process.env.ARGUS_TEST_OUT,'backend/agentTurnAttempt'));const store=new TurnAttemptStore(process.argv[2]),attempt=JSON.parse(process.argv[4]);
+try{const result=process.argv[3]==='admit'?store.admit(attempt):process.argv[3]==='report'?store.terminalReport(attempt,process.argv[5],JSON.parse(process.argv[6])):store.terminal(attempt,process.argv[5]);process.stdout.write(JSON.stringify(result));}catch(error){process.stderr.write(String(error));process.exitCode=1;}

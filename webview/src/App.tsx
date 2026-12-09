@@ -8,6 +8,7 @@ import { OrchestratorGoalsModal } from './components/OrchestratorGoalsModal';
 import { AgentConnections } from './components/AgentConnections';
 import { AgentDashboard } from './components/AgentDashboard';
 import { useAgentGraph } from './hooks/useAgentGraph';
+import { TranscriptTarget } from './contexts/TranscriptTarget';
 import { AccountUsageModal } from './components/AccountUsageModal';
 import { WorkspaceMenu } from './components/WorkspaceMenu';
 import { UsageIndicator } from './components/UsageIndicator';
@@ -29,6 +30,7 @@ import noticeStyles from './components/ProviderNotice.module.css';
 import action from './components/shared/actionButton.module.css';
 import { showWebNotification } from './utils/webNotification';
 import { canonicalSessionId } from '../../src/shared/sessionId';
+import { SessionPreviewCache, type SessionPreview } from './utils/sessionPreviewCache';
 import { ensurePushSubscription, dropPushSubscription } from './utils/webPush';
 
 function playCompletionSound(): void {
@@ -79,12 +81,14 @@ function AppInner() {
   const graph = useAgentGraph(state.wsConnected);
   const composerDraft = useRef<InputDraft>({ text: '', images: [] });
   const [agentsView, setAgentsView] = React.useState(() => ((window as Window & { argusInitialView?: string }).argusInitialView ?? new URLSearchParams(window.location.search).get('view')) === 'agents');
+  const [dashboardSession, setDashboardSession] = React.useState<string | null>(null);
   useEffect(() => {
     const changed = () => setAgentsView(new URLSearchParams(window.location.search).get('view') === 'agents');
     window.addEventListener('popstate', changed);
     return () => window.removeEventListener('popstate', changed);
   }, []);
   function showAgents(visible: boolean) {
+    setDashboardSession(visible && !pendingSessionId.current ? sessionId : null);
     const url = new URL(window.location.href);
     if (visible) url.searchParams.set('view', 'agents'); else url.searchParams.delete('view');
     window.history.pushState(null, '', url.toString()); setAgentsView(visible);
@@ -113,6 +117,8 @@ function AppInner() {
   // Spinner overlay shown while an initial load, session resume or workspace switch is in flight
   // (a big transcript replay or a WS reconnect can take a few seconds).
   const [loadingSession, setLoadingSession] = React.useState(!!initialSessionId);
+  const previewCache = useRef(new SessionPreviewCache());
+  const [sessionPreview, setSessionPreview] = React.useState<SessionPreview | null>(null);
   // Known content size (line count) of the session being resumed, shown beside the
   // spinner (e.g. "Loading… 17k lines"); 0 when unknown (a plain workspace switch).
   const [loadSize, setLoadSize] = React.useState(0);
@@ -122,12 +128,17 @@ function AppInner() {
   const [inputFocusRequest, setInputFocusRequest] = React.useState(0);
   const [sessionTitle, setSessionTitle] = React.useState('');
   const [sessionId, setSessionId] = React.useState<string | null>(null);
+  const transcriptTarget = React.useMemo(() => ({ sessionId, workspace: state.workspacePath }), [sessionId, state.workspacePath]);
   const sessionIdRef = React.useRef(sessionId);
   sessionIdRef.current = sessionId;
   const isStreamingRef = React.useRef(state.isStreaming);
   isStreamingRef.current = state.isStreaming;
   const routeRecoveryId = React.useRef<string | null>(null);
   const pendingSessionId = React.useRef<string | null>(initialSessionId);
+  const pendingSelectionRequest = React.useRef<string | null>(null);
+  const selectionInstance = React.useRef(crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`);
+  const selectionSequence = React.useRef(0);
+  const newSessionPending = React.useRef(false);
   const previousActivitySessionId = React.useRef(sessionId);
   useEffect(() => {
     if (previousActivitySessionId.current && previousActivitySessionId.current !== sessionId) setActivityOpen(false);
@@ -188,18 +199,42 @@ function AppInner() {
       'bgTasks', 'bg_notice', 'auth_required',
     ]);
     let replay: AppAction[] | null = null;
+    let discardReplay = false;
+    let replayRequestId: string | undefined;
+    let replayPage: { id?: string; selectionRequestId?: string } | null = null;
+    const matchesSelection = (page: { id?: string; selectionRequestId?: string }) => !pendingSessionId.current ||
+      page.id === pendingSessionId.current && (pendingSelectionRequest.current === null || page.selectionRequestId === pendingSelectionRequest.current);
+    const confirmPage = (page: { id?: string; selectionRequestId?: string }) =>
+      window.dispatchEvent(new MessageEvent('message', { data: { ...page, type: 'sessionReplayApplied' } }));
     function handleMessage(event: MessageEvent) {
       const data = event.data;
-      if (data?.type === 'replay_start') { replay = []; return; }
-      if (data?.type === 'replay_end') {
-        if (replay) dispatch({ type: 'replay', actions: replay });
-        replay = null;
+      if (data?.type === 'replay_start') {
+        replay = []; replayPage = null;
+        replayRequestId = typeof data.selectionRequestId === 'string' ? data.selectionRequestId : undefined;
+        discardReplay = !!pendingSelectionRequest.current && replayRequestId !== undefined && replayRequestId !== pendingSelectionRequest.current;
         return;
       }
-      if (data?.type === 'ws_status' && !data.connected) replay = null;
+      if (data?.type === 'replay_end') {
+        if (!replay || replayRequestId !== undefined && data.selectionRequestId !== replayRequestId) return;
+        if (replayPage && !matchesSelection(replayPage)) discardReplay = true;
+        if (!discardReplay) { dispatch({ type: 'replay', actions: replay }); if (replayPage) confirmPage(replayPage); }
+        replay = null;
+        discardReplay = false;
+        replayRequestId = undefined;
+        replayPage = null;
+        return;
+      }
+      if (data?.type === 'ws_status' && !data.connected) { replay = null; discardReplay = false; replayRequestId = undefined; replayPage = null; }
       if (data?.type === 'providerNotice') setProviderNotice({ message: String(data.message || ''), error: data.error === true });
       if (data?.type === 'providerSelection') setProviderNotice(null);
-      if (data?.type === 'sessionLoaded' && pendingSessionId.current && data.id !== pendingSessionId.current) return;
+      if (data?.type === 'sessionLoaded') {
+        if (!matchesSelection(data) || replayRequestId !== undefined && data.selectionRequestId !== replayRequestId) { if (replay) discardReplay = true; return; }
+        if (discardReplay) return;
+        if (replay) { replay.push(data as AppAction); replayPage = data; }
+        else { dispatch(data as AppAction); confirmPage(data); }
+        return;
+      }
+      if (discardReplay) return;
       if (data?.type === 'historyPage' && data.prefetch === true) return;
       if (data && typeof data.type === 'string' && VALID_TYPES.has(data.type)) {
         if (replay) replay.push(data as AppAction);
@@ -359,9 +394,10 @@ function AppInner() {
         setSessionId(effectiveId ?? null);
         setSessionLines(cur?.lines ?? 0);
         endSessionLoad(); // a fresh list means a workspace reconnect finished
-      } else if (t === 'sessionLoaded') {
-        if (pendingSessionId.current && e.data.id !== pendingSessionId.current) return;
+      } else if (t === 'sessionReplayApplied') {
+        if (pendingSessionId.current && (e.data.id !== pendingSessionId.current || pendingSelectionRequest.current !== null && e.data.selectionRequestId !== pendingSelectionRequest.current)) return;
         pendingSessionId.current = null;
+        pendingSelectionRequest.current = null;
         if (typeof e.data.id === 'string') {
           loadedSessionId.current = e.data.id;
           sessionIdRef.current = e.data.id;
@@ -369,15 +405,9 @@ function AppInner() {
         }
         postMessage({ type: 'listSessions' });
         endSessionLoad(); // the resumed transcript has been replayed
-      } else if (t === 'sessionRefreshRejected' && e.data.requestedId === pendingSessionId.current) {
-        pendingSessionId.current = null;
+      } else if (t === 'sessionRefreshRejected' && e.data.requestedId === pendingSessionId.current && (pendingSelectionRequest.current === null || e.data.selectionRequestId === pendingSelectionRequest.current)) {
         setProviderNotice({ message: 'The open conversation changed. Select the one you want in Session History.', error: true });
-        const currentId = typeof e.data.currentId === 'string' ? e.data.currentId : null;
-        loadedSessionId.current = currentId;
-        sessionIdRef.current = currentId;
-        setSessionId(currentId);
-        postMessage({ type: 'listSessions' });
-        endSessionLoad();
+        setLoadTimedOut(true);
       } else if (t === 'sessionId' && typeof e.data.id === 'string') {
         routeRecoveryId.current = null;
         loadedSessionId.current = null;
@@ -386,6 +416,12 @@ function AppInner() {
       } else if (t === 'sessionRenamed' && e.data.id === sessionIdRef.current && typeof e.data.title === 'string') {
         setSessionTitle(e.data.title);
       } else if (t === 'clear') {
+        if (newSessionPending.current) {
+          newSessionPending.current = false;
+          pendingSessionId.current = null;
+          pendingSelectionRequest.current = null;
+          endSessionLoad();
+        }
         routeRecoveryId.current = null;
         loadedSessionId.current = null;
         sessionIdRef.current = null;
@@ -526,6 +562,7 @@ function AppInner() {
   }
   function endSessionLoad() {
     setLoadingSession(false);
+    setSessionPreview(null);
     if (focusAfterLoad.current) {
       focusAfterLoad.current = false;
       setInputFocusRequest(value => value + 1);
@@ -537,7 +574,9 @@ function AppInner() {
   // slate, point the header at the new path, then have the WS bridge tear down the
   // socket and reopen it with the new ?dir= (a fresh server-side session).
   function switchWorkspace(path: string) {
+    setSessionPreview(null);
     pendingSessionId.current = null;
+    pendingSelectionRequest.current = null;
     beginSessionLoad();
     dispatch({ type: 'clear' });
     dispatch({ type: 'workspaceInfo', path });
@@ -555,10 +594,17 @@ function AppInner() {
   // flushes `resumeSession` to the new connection, whose workspaceDir matches the
   // session, so the transcript replays and the next send spawns with `--resume`.
   function resumeWorkspaceSession(path: string, id: string, lines = 0) {
+    if (!pendingSessionId.current && sessionId && state.historySessionId === sessionId && state.workspacePath) {
+      previewCache.current.put(state.workspacePath, sessionId, { messages: state.messages, streaming: state.streaming });
+    }
+    setSessionPreview(previewCache.current.get(path, id) ?? null);
     pendingSessionId.current = id;
+    newSessionPending.current = false;
+    const selectionRequestId = `${selectionInstance.current}:${++selectionSequence.current}`;
+    pendingSelectionRequest.current = selectionRequestId;
     beginSessionLoad(lines);
     if (path === state.workspacePath) {
-      postMessage({ type: 'resumeSession', id });
+      postMessage({ type: 'resumeSession', id, selectionRequestId });
       return;
     }
     dispatch({ type: 'clear' });
@@ -568,7 +614,7 @@ function AppInner() {
     setSessionId(null);
     setEditingName(false);
     postMessage({ type: 'switchWorkspace', dir: path });
-    postMessage({ type: 'resumeSession', id }); // queued, flushed after reconnect for the new ws
+    postMessage({ type: 'resumeSession', id, selectionRequestId }); // queued, flushed after reconnect for the new ws
   }
 
   const logPanel = <LogPanel logs={state.logs} onClear={() => dispatch({ type: 'clearLogs' })} onClose={() => setShowLogs(false)} />;
@@ -619,7 +665,7 @@ function AppInner() {
             className="btn-icon"
             title="New chat"
             aria-label="New chat"
-            onClick={() => postMessage({ type: 'newSession' })}
+            onClick={() => { newSessionPending.current = true; postMessage({ type: 'newSession' }); }}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
@@ -632,7 +678,7 @@ function AppInner() {
             title="Refresh current session"
             aria-label="Refresh current session"
             disabled={!sessionId}
-            onClick={() => { if (sessionId) { pendingSessionId.current = sessionId; beginSessionLoad(sessionLines); postMessage({ type: 'refreshSession', id: sessionId }); } }}
+            onClick={() => { if (sessionId) { pendingSessionId.current = sessionId; const selectionRequestId = `${selectionInstance.current}:${++selectionSequence.current}`; pendingSelectionRequest.current = selectionRequestId; beginSessionLoad(sessionLines); postMessage({ type: 'refreshSession', id: sessionId, selectionRequestId }); } }}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M3 3v5h5" />
@@ -711,7 +757,7 @@ function AppInner() {
       if (id !== sessionId) composerDraft.current = { ...composerDraft.current, text: '', images: [] };
       showAgents(false); resumeWorkspaceSession(workspace, id);
     };
-    return <div className="app"><AgentDashboard graph={graph} connected={state.wsConnected} onBack={() => showAgents(false)} onGoals={() => setGoalsOpen(true)} onOpenSession={open} />
+    return <div className="app"><AgentDashboard graph={graph} connected={state.wsConnected} workspace={state.workspacePath} initialSessionId={dashboardSession} onBack={() => showAgents(false)} onGoals={() => setGoalsOpen(true)} onOpenSession={open} />
       {goalsOpen && <OrchestratorGoalsModal graph={graph} onOpenSession={open} onClose={() => setGoalsOpen(false)} />}
     </div>;
   }
@@ -722,8 +768,7 @@ function AppInner() {
         <span className={noticeStyles.message}>{providerNotice.message}</span>
         <button className={noticeStyles.dismiss} type="button" aria-label="Dismiss provider notice" title="Dismiss notice" onClick={() => setProviderNotice(null)}>&times;</button>
       </div>}
-      {state.interaction && <ProviderInteraction key={state.interaction.id} request={state.interaction} />}
-      {historyOpen && <SessionHistoryModal currentPath={state.workspacePath} currentId={sessionId ?? undefined} activeIds={activeIds} onResumeWorkspaceSession={resumeWorkspaceSession} onClose={() => setHistoryOpen(false)} />}
+      {historyOpen && <SessionHistoryModal currentPath={state.workspacePath} currentId={sessionId ?? undefined} activeIds={activeIds} onResumeWorkspaceSession={resumeWorkspaceSession} onDeleteSession={(workspace, id) => previewCache.current.delete(workspace, id)} onClose={() => setHistoryOpen(false)} />}
       {goalsOpen && <OrchestratorGoalsModal graph={graph} onOpenSession={resumeWorkspaceSession} onClose={() => setGoalsOpen(false)} />}
       {activityOpen && <SessionActivityModal parentId={sessionId} activity={activity} onClose={() => setActivityOpen(false)} />}
       {accountUsageTab && <AccountUsageModal key={state.providerId} initialTab={accountUsageTab} providerId={state.providerId} currentModel={state.currentModel} currentEffort={state.currentEffort} thinkingEnabled={state.thinkingEnabled} onClose={() => setAccountUsageTab(null)} />}
@@ -738,23 +783,27 @@ function AppInner() {
         <div className={showSessionBar ? 'chatPane sessionBarExpanded' : 'chatPane'}>
           {topRightActions}
           <AgentConnections graph={graph} sessionId={loadingSession ? null : sessionId} visible={showSessionBar} toggleHost={agentToggleHost} onOpenSession={resumeWorkspaceSession} />
-          <MarkdownBreaksContext.Provider value={hardLineBreaks}>
+          <div className="transcriptRegion" ref={element => { if (element) element.inert = loadingSession; }}><TranscriptTarget.Provider value={transcriptTarget}><MarkdownBreaksContext.Provider value={hardLineBreaks}>
             <MessageList ref={messageListRef} messages={state.messages} streaming={state.streaming} login={state.login} logCount={state.logs.length} historySessionId={state.historySessionId} historyBefore={state.historyBefore} historyRevision={state.historyRevision} onLoadEarlier={(id, before, revision, prefetch) => postMessage({ type: 'loadEarlier', id, before, revision, prefetch })} />
-          </MarkdownBreaksContext.Provider>
-          <InputArea draft={composerDraft} providerId={state.providerId} isStreaming={state.isStreaming} prefill={state.prefill} workspacePath={state.workspacePath} version={state.version} contextUsage={state.contextUsage} bgTasks={state.bgTasks} wsConnected={state.wsConnected} wsCloseReason={state.wsCloseReason} currentModel={state.currentModel} currentEffort={state.currentEffort} thinkingEnabled={state.thinkingEnabled} onSend={scrollToBottom} onStop={() => dispatch({ type: 'stop' })} focusRequest={inputFocusRequest} />
+          </MarkdownBreaksContext.Provider>{state.interaction && !state.interaction.sourceToolId && !loadingSession && <div className="transcriptPrompt"><ProviderInteraction key={`${sessionId}:${state.interaction.id}`} request={state.interaction} sessionId={sessionId} workspace={state.workspacePath} /></div>}</TranscriptTarget.Provider></div>
+          <div ref={element => { if (element) element.inert = loadingSession; }}><InputArea draft={composerDraft} providerId={state.providerId} isStreaming={state.isStreaming} prefill={state.prefill} workspacePath={state.workspacePath} version={state.version} contextUsage={state.contextUsage} bgTasks={state.bgTasks} wsConnected={state.wsConnected} wsCloseReason={state.wsCloseReason} currentModel={state.currentModel} currentEffort={state.currentEffort} thinkingEnabled={state.thinkingEnabled} onSend={scrollToBottom} onStop={() => dispatch({ type: 'stop' })} focusRequest={inputFocusRequest} /></div>
           {loadingSession && (
-            <div className="sessionLoader" role="status" aria-live="polite" aria-busy={!loadTimedOut} aria-label="Loading session">
+            <div className={`sessionLoader${sessionPreview ? ' sessionLoaderCached' : ''}`} role="status" aria-live="polite" aria-busy={!loadTimedOut} aria-label="Loading session">
+              <button className={`${action.button} ${action.secondary}`} type="button" onClick={() => setHistoryOpen(true)}>Choose another session</button>
+              {sessionPreview && <div className="sessionPreview" ref={element => { if (element) element.inert = true; }}><MessageList messages={sessionPreview.messages} streaming={sessionPreview.streaming} login={state.login} logCount={0} historySessionId={null} historyBefore={0} historyRevision={0} onLoadEarlier={() => {}} /></div>}
               {loadTimedOut ? (
                 <>
                   <div className="sessionLoaderText">The selected conversation has not loaded.</div>
                   <button className={`${action.button} ${action.secondary}`} type="button" onClick={() => {
                     if (!pendingSessionId.current) return;
                     const id = pendingSessionId.current;
+                    const selectionRequestId = `${selectionInstance.current}:${++selectionSequence.current}`;
+                    pendingSelectionRequest.current = selectionRequestId;
                     beginSessionLoad(loadSize);
-                    postMessage({ type: 'resumeSession', id });
+                    postMessage({ type: 'resumeSession', id, selectionRequestId });
                   }}>Retry loading</button>
                 </>
-              ) : <div className="sessionSpinner" />}
+              ) : sessionPreview ? <div className="sessionLoaderText">Showing saved view while loading</div> : <div className="sessionSpinner" />}
               {!loadTimedOut && loadSize > 0 && (
                 <div className="sessionLoaderText">Loading recent messages… {fmtLineCount(loadSize)} lines in full transcript</div>
               )}

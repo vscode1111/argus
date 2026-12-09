@@ -8,7 +8,7 @@ export interface AgentLayout { slots: Slot[]; placements: Record<string, Slot>; 
 export const BODY = { super: { width: 232, height: 152 }, coordinator: { width: 220, height: 120 }, worker: { width: 180, height: 104 } };
 export const COORDINATOR = [[-110, 0], [-85, -60], [85, -60], [110, 0], [85, 60], [-85, 60]];
 const BRANCH_GAP = 250, CLEAR_X = 272, CLEAR_Y = 194;
-const roleOrder = ['super', 'coordinator', 'work', 'review'];
+const roleOrder = ['super', 'orchestrator', 'work', 'review'];
 const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const roleRank = (role: string) => roleOrder.includes(role) ? roleOrder.indexOf(role) : roleOrder.length;
 const compare = (a: Node, b: Node) => roleRank(a.role) - roleRank(b.role) || compareText(a.title, b.title) || compareText(a.id, b.id);
@@ -95,7 +95,7 @@ export function bodyBoundary(role: string, toward: Point): Point {
   const length = Math.hypot(toward.x, toward.y), ux = toward.x / length, uy = toward.y / length;
   let distance: number;
   if (role === 'super') distance = 1 / Math.hypot(ux / (BODY.super.width / 2), uy / (BODY.super.height / 2));
-  else if (role !== 'coordinator') distance = Math.min((BODY.worker.width / 2) / Math.abs(ux), (BODY.worker.height / 2) / Math.abs(uy));
+  else if (role !== 'orchestrator') distance = Math.min((BODY.worker.width / 2) / Math.abs(ux), (BODY.worker.height / 2) / Math.abs(uy));
   else {
     distance = Infinity;
     for (let i = 0; i < COORDINATOR.length; i++) {

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { setup, sync, emit, requests } from './fixtures/agent-graph-ui';
+import { setup, sync, emit, requests, completeResume } from './fixtures/agent-graph-ui';
 
 const imageData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII=';
 const draftText = '  Check the inventory photo\nbefore dispatch.  ';
@@ -47,9 +47,10 @@ for (const viaHistory of [false, true]) test(`same-session dashboard ${viaHistor
 
 test('intentional opening of another dashboard session keeps the established empty composer behavior', async ({ page }) => {
   await prepare(page); await page.getByRole('button', { name: 'Agent dashboard', exact: true }).click();
+  await page.getByRole('button', { name: 'Table', exact: true }).click();
   await page.getByRole('button', { name: 'Open Stock worker', exact: true }).click();
   expect((await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('child');
-  await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
+  await completeResume(page, 'child');
   await expect(page.getByPlaceholder('Ask Argus')).toHaveValue('');
   await expect(page.getByRole('button', { name: 'Remove all attachments' })).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).draftEffects)).toEqual([]);
@@ -78,8 +79,9 @@ for (const newWhileOpen of [false, true]) test(`submitted prefill stays consumed
   await expect(page.getByRole('button', { name: 'Remove all attachments' })).toHaveCount(0);
   await page.getByRole('button', { name: 'Agent dashboard', exact: true }).click();
   if (newWhileOpen) await emit(page, { type: 'prefill', text: 'Check dispatch labels' });
+  await page.getByRole('button', { name: 'Table', exact: true }).click();
   await page.getByRole('button', { name: 'Open Stock worker', exact: true }).click();
-  await emit(page, { type: 'sessionLoaded', id: 'child', messages: [] });
+  await completeResume(page, 'child');
   await expect(page.getByPlaceholder('Ask Argus')).toHaveValue(newWhileOpen ? 'Check dispatch labels\n' : '');
   await expect(page.getByRole('button', { name: 'Remove all attachments' })).toHaveCount(0);
   expect((await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('child');

@@ -274,3 +274,24 @@ export function readRequestStats(sessionId: string): RequestStat[] {
     JOIN workspaces w ON w.id = s.workspace_id JOIN models m ON m.id = r.model_id
     WHERE r.session_id = ? ORDER BY r.started_at_ms, r.rowid`).all(sessionId) as unknown as RequestStat[];
 }
+
+export interface SessionTotals { requests: number; durationMs: number; running: boolean; sampledAt?: number }
+
+// These are recorded requests, not a claim that history predating this store is complete.
+export function readSessionTotals(sessionIds: readonly string[], states: readonly SessionState[]): Record<string, SessionTotals> {
+  const ids = [...new Set(sessionIds.map(canonicalSessionId).filter(Boolean))];
+  const totals: Record<string, SessionTotals> = Object.create(null);
+  if (!ids.length) return totals;
+  const rows = getDatabase().prepare(`SELECT session_id AS sessionId, COUNT(*) AS requests, SUM(duration_ms) AS durationMs
+    FROM requests WHERE session_id IN (SELECT value FROM json_each(?)) GROUP BY session_id`).all(JSON.stringify(ids)) as Array<{ sessionId: string; requests: number; durationMs: number }>;
+  for (const row of rows) totals[row.sessionId] = { requests: row.requests, durationMs: row.durationMs, running: false };
+  const included = new Set(ids), seen = new Set<string>();
+  for (const state of states) {
+    const id = canonicalSessionId(state.sessionId), request = pending.get(state);
+    if (!id || !included.has(id) || !request || seen.has(id)) continue;
+    seen.add(id);
+    const previous = totals[id] ?? { requests: 0, durationMs: 0, running: false };
+    totals[id] = { requests: previous.requests + 1, durationMs: previous.durationMs + Math.max(0, Math.round(performance.now() - request.startedMonotonic)), running: true, sampledAt: Date.now() };
+  }
+  return totals;
+}

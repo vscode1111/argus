@@ -363,7 +363,7 @@ test('archive admission checks authority and worker activity before removing ide
   assert.equal((await archive({}, 'before-workers')).ok, true);
   const preWorker = await cmd('unarchiveAgentScope', 'inventory', 'before-workers');
   assert.equal(preWorker.ok, true);
-  assert.deepEqual(preWorker.scope.data, configured);
+  assert.deepEqual(preWorker.scope.data, { ...configured, orchestratorConfiguration: configured.coordinatorConfiguration });
 });
 
 test('the pinned caller-scope client does not fall through to another live goal after archive', async t => {

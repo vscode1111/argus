@@ -46,9 +46,14 @@ test.describe('session history (integration)', () => {
     // Scope to the replayed message bubbles: the resumed session's title also
     // renders the city name in the header rename button, which would otherwise make
     // a bare getByText match two elements (strict-mode violation).
+    // The click first shows an inert preview of the cached conversation while the
+    // server replays it, and the composer stays inert until the replay is confirmed.
+    // Text typed then is dropped, so wait for the replayed transcript itself.
+    await expect(page.locator('.sessionPreview')).toHaveCount(0, { timeout: 10_000 });
     await expect(
-      page.locator('[class*="messageContent"]').filter({ hasText: 'scub-harbor-7731' }).first()
+      page.locator('.transcriptRegion [class*="messageContent"]').filter({ hasText: 'scub-harbor-7731' }).first()
     ).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('[inert]').filter({ has: page.getByPlaceholder('Ask Argus') })).toHaveCount(0);
 
     // 4. Continue the conversation. Because resume spawns the CLI with
     //    `--resume <sessionId>`, the model must still know the earlier city name.

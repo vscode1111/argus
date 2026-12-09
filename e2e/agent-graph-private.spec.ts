@@ -45,7 +45,9 @@ test('private graph pushes project real registry questions and navigate linked l
     await parentLinks.getByRole('button').click(); await expect(page).toHaveURL(new RegExp('session=' + parentId));
     await expect(panel.getByRole('img', { name: 'Needs input' })).toBeVisible();
     await page.getByRole('button', { name: 'Company goals' }).click();
-    const goals = page.getByRole('dialog', { name: 'Company goals' }); await expect(goals).toContainText('Coordinator'); await expect(goals).toContainText('Inventory delivery');
+    const goals = page.getByRole('dialog', { name: 'Company goals' });
+    await expect(goals.getByRole('button', { name: /^Orchestrator/ })).toHaveCount(1);
+    await expect(goals).toContainText('Inventory delivery');
     parent.send({ type: 'getAgentScope', requestId: 'read-scope', company: 'inventory', goal: 'stock' });
     const scope = (await parent.wait(f => f.requestId === 'read-scope')).scope; scope.data.goal.title = 'Inventory revision';
     parent.send({ type: 'updateAgentScope', requestId: 'update-scope', company: 'inventory', goal: 'stock', expectedRevision: scope.revision, data: scope.data });

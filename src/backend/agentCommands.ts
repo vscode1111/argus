@@ -11,6 +11,10 @@ import { onAgentGraphChange } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
 
 interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; token?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; revision?: number; off?: () => void; close(): void }
+function legacyScope(scope: GraphScope | null | undefined) {
+  if (!scope?.data?.orchestratorConfiguration) return scope ?? null;
+  return { ...scope, data: { ...scope.data, coordinatorConfiguration: scope.data.orchestratorConfiguration } };
+}
 const reservations = new Map<string, Reservation>();
 const bySocket = new WeakMap<WebSocket, Reservation>();
 interface CommandOwner { lease: ReturnType<typeof acquireSessionEntry>; borrowers: Map<object, () => void> }
@@ -83,7 +87,7 @@ function requireScopeCoordinator(scope: GraphScope, graph: StoredGraph, archived
       node.goal === scope.goal && node.providerId === worker.providerId && sameWorkspace(node.workspace, worker.workspace));
   // Coordinator configuration is editable metadata. Require graph provenance:
   // the goal's coordinator node with a matching child, or a parent of all bindings.
-  const coordinator = parent.role === 'coordinator' && parent.goal === scope.goal && bound.some(provenChild);
+  const coordinator = parent.role === 'orchestrator' && parent.goal === scope.goal && bound.some(provenChild);
   const allWorkers = bound.length > 0 && bound.every(provenChild);
   if (!coordinator && !allWorkers) throw Error('graph_scope_archive_forbidden');
 }
@@ -103,10 +107,19 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
   const type = String(msg.type);
   const freshLink = type === 'linkAgents' && msg.child === null;
   const lifecycle = ['archiveAgentScope', 'unarchiveAgentScope', 'listArchivedAgentScopes'].includes(type);
-  if (!freshLink && !lifecycle && !['getAgentScope', 'filterLegacyAgentGoals', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn'].includes(type)) return false;
+  if (!freshLink && !lifecycle && !['registerAgentSuper', 'getAgentScope', 'filterLegacyAgentGoals', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn'].includes(type)) return false;
   const reply = (value: object) => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId: msg.requestId, ...value })); };
   try {
     if (typeof msg.requestId !== 'string' || !msg.requestId || msg.requestId.length > 128) throw Error('graph_invalid_request');
+    if (type === 'registerAgentSuper') {
+      if (strictTarget) throw Error('graph_super_registration_forbidden');
+      const caller = findScopeCaller(msg.agentToken);
+      if (!caller?.sessionId) throw Error('agent_forbidden');
+      const sessionId = canonicalSessionId(caller.sessionId);
+      store.registerSuper(name(msg.company), sessionId, caller.selection.providerId, caller.workspaceDir);
+      reply({ ok: true, sessionId });
+      return true;
+    }
     if (type === 'releaseAgentTurn') { cancelAgentClaim(ws); reply({ ok: true }); return true; }
     if (lifecycle) {
       if (strictTarget) throw Error('graph_scope_archive_forbidden');
@@ -124,9 +137,9 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
           return caller?.sessionId ?? null;
         }) });
       } else if (type === 'unarchiveAgentScope') {
-        reply({ ok: true, scope: store.unarchiveScope(name(company), name(msg.goal), caller
+        reply({ ok: true, scope: legacyScope(store.unarchiveScope(name(company), name(msg.goal), caller
           ? (scope, graph, archived) => requireScopeCoordinator(scope, graph, archived, caller)
-          : undefined) });
+          : undefined)) });
       } else {
         reply({ ok: true, archived: store.listArchivedScopes(company) });
       }
@@ -139,7 +152,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
       return true;
     }
     const goal = name(msg.goal);
-    if (type === 'getAgentScope') { reply({ ok: true, scope: store.readScope(company, goal) ?? null }); return true; }
+    if (type === 'getAgentScope') { reply({ ok: true, scope: legacyScope(store.readScope(company, goal)) }); return true; }
     const caller = msg.agentToken === undefined ? undefined : agentCaller(msg.agentToken);
     if (type === 'updateAgentScope') {
       const data = msg.data === null ? null : scopeDocument(msg.data);
@@ -156,9 +169,9 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
             if (!next.sessionId || !graph.edges.some(e => e.from === caller.sessionId && e.to === next.sessionId && e.kind !== 'peer')) throw Error('agent_forbidden');
           }
         }
-        if (data?.coordinatorConfiguration?.sessionId && data.coordinatorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
+        if (data?.orchestratorConfiguration?.sessionId && data.orchestratorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
       }
-      reply({ ok: true, scope: store.updateScope(company, goal, data, integer(msg.expectedRevision)) }); return true;
+      reply({ ok: true, scope: legacyScope(store.updateScope(company, goal, data, integer(msg.expectedRevision))) }); return true;
     }
     const key = name(msg.key), id = keyOf(company, goal, key);
     if (type === 'reserveAgentTurn') {
@@ -204,13 +217,13 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         if (r.caller && agentCaller(r.token) !== r.caller) throw Error('agent_forbidden');
         const previous = store.snapshot().nodes.find(n => n.id === parentId);
         const now = Date.now();
-        const parent: GraphNode = previous ?? { id: parentId, providerId: r.caller?.selection.providerId ?? String(msg.parentProviderId), role: 'coordinator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? state.workspaceDir, createdAt: now, updatedAt: now };
+        const parent: GraphNode = previous ?? { id: parentId, providerId: r.caller?.selection.providerId ?? String(msg.parentProviderId), role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? state.workspaceDir, createdAt: now, updatedAt: now };
         const child: GraphNode = { id: state.sessionId, providerId: binding.providerId, role: binding.role, title: binding.title, company, goal, workspace: binding.workspace, createdAt: now, updatedAt: now };
         const bound = store.bindWorker(company, goal, key, parent, child, r.revision!);
         ownWorker(r);
         store.recordForward(parent.id, child.id, 'Parent input');
         r.off?.(); watchSettlement(r, channel);
-        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentRegistration', ok: true, key, sessionId: state.sessionId, scope: bound }));
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentRegistration', ok: true, key, sessionId: state.sessionId, scope: legacyScope(bound) }));
       } catch (error) {
         const message = error instanceof Error ? error.message : '';
         const reason = /^(?:graph_|invalid_graph_)[a-z_]{1,64}$/.test(message) || message === 'agent_forbidden'
@@ -221,7 +234,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentRegistration', ok: false, error: { code: 'graph_assignment_failed', message: 'Cannot register worker' } }));
       }
     });
-    reply({ ok: true, pending: true, scope: saved });
+    reply({ ok: true, pending: true, scope: legacyScope(saved) });
   } catch (error) { reply({ ok: false, error: { code: error instanceof Error ? error.message : 'graph_command_failed', message: 'Cannot apply controller command' } }); }
   return true;
 }

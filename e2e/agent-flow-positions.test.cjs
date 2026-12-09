@@ -1,0 +1,51 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const ts = require('typescript');
+const vm = require('node:vm');
+const output = {};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(require('node:path').resolve(__dirname, '../webview/src/utils/agentFlowPositions.ts'), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports: output });
+const { positionKey, readPositions, writePosition, writeGoalPosition, goalIdentity, clearPositions, identity } = output;
+const store = () => { const data = new Map(); return { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) }; };
+const agent = { id: 'codex:one', providerId: 'codex', workspace: '/a', company: 'A', goal: 'G', role: 'work', createdAt: 1 };
+test('Windows workspace scope ignores case and slash spelling, without folding POSIX paths', () => {
+  assert.equal(positionKey('graph', 'D:\\Work\\Inventory'), positionKey('graph', 'd:/work/inventory'));
+  assert.equal(positionKey('graph', '\\\\HOST\\Shared\\Project\\'), positionKey('graph', '\\\\host\\shared\\project'));
+  assert.notEqual(positionKey('graph', '/Work/Inventory'), positionKey('graph', '/work/inventory'));
+  assert.notEqual(positionKey('graph', 'D:/work/inventory'), positionKey('graph', 'D:/work/dispatch'));
+});
+test('only explicit positions persist in a bounded workspace and graph scope', () => {
+  const storage = store(), a = positionKey('graph', '/a'), b = positionKey('graph', '/b'), c = positionKey('other', '/a');
+  assert.equal(readPositions(storage, a).length, 0);
+  writePosition(storage, a, agent, 'parent', { x: 32, y: 50 });
+  assert.equal(readPositions(storage, a)[0].identity, identity(agent));
+  assert.equal(readPositions(storage, b).length, 0);
+  assert.equal(readPositions(storage, c).length, 0);
+  clearPositions(storage, b);
+  assert.equal(readPositions(storage, a).length, 1);
+  clearPositions(storage, a);
+  assert.equal(readPositions(storage, a).length, 0);
+});
+test('goal positions share bounded scope without colliding with agent records', () => {
+  const storage = store(), a = positionKey('graph', '/a'), b = positionKey('graph', '/b');
+  writePosition(storage, a, agent, 'goal', { x: 10, y: 50 });
+  writeGoalPosition(storage, a, 'A', 'G', 'company', { x: 30, y: 60 });
+  assert.equal(readPositions(storage, a).length, 2);
+  assert.equal(readPositions(storage, a).find(item => item.identity === goalIdentity('A', 'G')).parent, 'company');
+  assert.equal(readPositions(storage, b).length, 0);
+  writeGoalPosition(storage, a, 'A', 'G', 'company', { x: 35, y: 60 });
+  assert.equal(readPositions(storage, a).length, 2);
+  clearPositions(storage, b); assert.equal(readPositions(storage, a).length, 2);
+});
+test('invalid and oversized records are rejected; recreated identities differ', () => {
+  const storage = store(), key = positionKey('graph', '/a');
+  storage.setItem(key, '{bad'); assert.equal(readPositions(storage, key).length, 0);
+  writePosition(storage, key, agent, 'parent', { x: Infinity, y: 1 });
+  assert.equal(readPositions(storage, key).length, 0);
+  assert.notEqual(identity(agent), identity({ ...agent, createdAt: 2 }));
+  for (let i = 0; i < 310; i++) writePosition(storage, key, { ...agent, id: `codex:${i}` }, 'parent', { x: i, y: 50 });
+  assert.equal(readPositions(storage, key).length, 300);
+  const unavailable = { getItem() { throw Error(); }, setItem() { throw Error(); }, removeItem() { throw Error(); } };
+  assert.equal(readPositions(unavailable, key).length, 0);
+  assert.doesNotThrow(() => writePosition(unavailable, key, agent, 'parent', { x: 1, y: 50 }));
+});

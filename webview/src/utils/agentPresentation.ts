@@ -20,7 +20,7 @@ export function settingsText(node: GraphNode) {
 export function statusText(node: GraphNode) {
   return `${statusIcon(node)} ${agentStatus(node)}`;
 }
-export function roleText(role: GraphNode['role']) { return ({super:'◎ Super',coordinator:'⬡ Coordinator',review:'✓ Review',work:'▣ Work',other:'◇ Other'})[role]; }
+export function roleText(role: GraphNode['role']) { return ({super:'◎ Super',orchestrator:'⬡ Orchestrator',review:'✓ Review',work:'▣ Work',other:'◇ Other'})[role]; }
 export function exchangeState(edge: GraphSnapshot['edges'][number], direction: 'forward' | 'reverse', now: number) {
   const exchange = edge[direction];
   const elapsed = exchange && Number.isFinite(exchange.time) && exchange.time <= now ? now - exchange.time : Infinity;

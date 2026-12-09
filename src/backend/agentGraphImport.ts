@@ -62,9 +62,12 @@ export function readAgentImport(options: ImportOptions): Candidate {
   let goalData: Record<string, unknown> | undefined; const workers: Record<string, unknown> = Object.create(null);
   for (const item of records) {
     if (item.file.endsWith('.goal.json')) {
+      const legacy = item.data.coordinatorConfiguration, current = item.data.orchestratorConfiguration;
+      const cleanConfig = (value: unknown) => configuration(pick(record(value), ['operationId', 'sourceTurnId', 'activeTurnId', 'sessionId', 'status', 'selection', 'sourceSelection', 'profileRevision', 'verifiedAt', 'reason']));
+      if (legacy !== undefined && current !== undefined && JSON.stringify(cleanConfig(legacy)) !== JSON.stringify(cleanConfig(current))) throw Error('graph_import_conflict');
+      const selected = current !== undefined ? current : legacy;
       const clean = { ...pick(item.data, ['title', 'status', 'profile', 'profileRevision', 'createdAt', 'updatedAt']),
-        reviewCycles: item.data.reviewCycles ?? [], ...(item.data.coordinatorConfiguration === undefined ? {} : {
-          coordinatorConfiguration: configuration(pick(record(item.data.coordinatorConfiguration), ['operationId', 'sourceTurnId', 'activeTurnId', 'sessionId', 'status', 'selection', 'sourceSelection', 'profileRevision', 'verifiedAt', 'reason'])) }) };
+        reviewCycles: item.data.reviewCycles ?? [], ...(selected === undefined ? {} : { orchestratorConfiguration: cleanConfig(selected) }) };
       if (goalData && JSON.stringify(goalData) !== JSON.stringify(clean)) throw Error('graph_import_conflict'); goalData = clean;
     } else {
       const key = name(item.data.key);
@@ -76,8 +79,8 @@ export function readAgentImport(options: ImportOptions): Candidate {
     }
   }
   if (!goalData) throw Error('graph_import_goal_mapping_required');
-  const { reviewCycles, coordinatorConfiguration, ...goalValue } = goalData;
-  const data = scopeDocument({ version: 1, goal: goalValue, reviewCycles, workers, ...(coordinatorConfiguration === undefined ? {} : { coordinatorConfiguration }) });
+  const { reviewCycles, orchestratorConfiguration, ...goalValue } = goalData;
+  const data = scopeDocument({ version: 1, goal: goalValue, reviewCycles, workers, ...(orchestratorConfiguration === undefined ? {} : { orchestratorConfiguration }) });
   const nodes: GraphNode[] = Object.values(data.workers).filter(w => w.sessionId).map(w => ({ id: w.sessionId!, providerId: w.providerId, role: w.role,
     workspace: w.workspace, title: w.title, company, goal, createdAt: data.goal.createdAt, updatedAt: data.goal.updatedAt }));
   // A coordinator checkpoint alone supplies no verified workspace/parent grant.
@@ -91,7 +94,7 @@ export function commitAgentImport(graph: AgentGraph, candidate: Candidate, isAct
   const fresh = readAgentImport(candidate.options);
   if (fresh.receipt !== candidate.receipt) throw Error('graph_import_source_changed');
   return graph.importSnapshot(fresh, () => {
-    const ids = [...fresh.nodes.map(n => n.id), fresh.data.coordinatorConfiguration?.sessionId].filter((id): id is string => typeof id === 'string');
+    const ids = [...fresh.nodes.map(n => n.id), fresh.data.orchestratorConfiguration?.sessionId].filter((id): id is string => typeof id === 'string');
     if (ids.some(isActive)) throw Error('graph_import_target_active');
     if (readAgentImport(fresh.options).receipt !== fresh.receipt) throw Error('graph_import_source_changed');
   });

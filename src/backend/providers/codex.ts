@@ -2,15 +2,17 @@ import { randomUUID } from 'crypto';
 import { checkAdmission, AdmissionCancelled, type SendAdmission } from './types';
 import type { AgentProvider, AgentSession, AgentEvent, TurnInput, DeferredConfigurationRequest, DeferredConfigurationStatus, SessionControl } from './types';
 import type { SessionState } from '../sessionState';
-import { codexSessionMeta, type ReplayMessage } from '../sessions';
+import { createCodexSessionMetaReader, type ReplayMessage } from '../sessions';
 import type { RateLimitInfo } from '../accountUsage';
 import { AppServerRpc, ProviderRequestError, object, array, string, type JsonObject } from './rpc';
+import { stageInputEvents } from './nativeInput';
 import { records, sessionRecord, saveSession, forgetSession, sameWorkspace } from './store';
 import type { ProviderInteraction, ProviderModel, ProviderSelection } from '../../shared/provider';
 import { readConfig } from '../config';
 import { noteCodexUsage } from '../sessionStats';
 import { readHistoryItems } from './codexHistory';
 import { vpnMode } from '../providerVpn';
+import { retirementSettled } from '../superRetirementState';
 
 function nativeId(id: string): string {
   if (!/^codex:[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('Invalid conversation id');
@@ -249,8 +251,13 @@ export class CodexSession implements AgentSession {
   get activeTurnId(): string | undefined { return this.turnId; }
   get pid(): number | undefined { return this.rpc.pid; }
   get reconnectNeeded(): boolean { return this.closed; }
+  get ownedRetirement(): boolean { return !!this.ownership; }
 
-  constructor(private readonly state: SessionState, private rpc = new AppServerRpc(undefined, undefined, state), private readonly validate = codexProvider.validate) {
+  private rpc: AppServerRpc;
+  constructor(private readonly state: SessionState, rpc?: AppServerRpc, private readonly validate = codexProvider.validate,
+    private readonly ownership?: import('./rpc').CodexOwnershipBinding) {
+    if (rpc && ownership) throw new Error('Owned Codex session requires its own RPC launch');
+    this.rpc = rpc ?? new AppServerRpc(undefined, undefined, state, ownership);
     this.pendingAsyncQuestion = state.interaction?.async ? state.interaction : undefined;
     this.bindRpc();
   }
@@ -402,6 +409,7 @@ export class CodexSession implements AgentSession {
       else throw new Error('This provider accepts text and images. Convert this attachment to text before sending.');
     }
     if (this.busy) {
+      if (admission?.nextTurnOnly) throw new AdmissionCancelled();
       if (this.rpc.launchMode !== undefined && this.rpc.launchMode !== vpnMode('codex')) {
         throw new Error('Codex VPN mode changed. Wait for the current turn to finish, then send again.');
       }
@@ -415,7 +423,7 @@ export class CodexSession implements AgentSession {
     }
     if (this.rpc.launchMode !== undefined && this.rpc.launchMode !== vpnMode('codex')) {
       this.rpc.dispose(true);
-      this.rpc = new AppServerRpc(undefined, undefined, this.state);
+      this.rpc = new AppServerRpc(undefined, undefined, this.state, this.ownership);
       this.bindRpc();
       this.threadId = undefined;
     }
@@ -427,7 +435,8 @@ export class CodexSession implements AgentSession {
     this.measuredInputTokens = 0;
     this.lastUsageOutputTotal = undefined;
     this.state.liveInputTokens = 0; this.state.completedOutputTokens = 0; this.state.liveOutputChars = 0;
-    this.state.lastMessage = { text: input.text || '', images: input.images, mode: input.mode };
+    this.state.lastMessage = admission?.inboxOnly ? null : { text: input.text || '', images: input.images, mode: input.mode };
+    this.state.lastInputMode = input.mode;
     if (!admission) this.announceInput(input);
     this.armIdleTimer();
     this.startPending = this.startTurn(input, content, selection, this.startingConfiguration, admission);
@@ -488,16 +497,17 @@ export class CodexSession implements AgentSession {
     saveSession({ id: this.state.sessionId!, cwd: this.state.workspaceDir, selection: { ...this.state.selection },
       title: old?.title || (input.text || 'New conversation').slice(0, 100), updatedAt: Date.now() });
     if (configuration) configuration.submitted = true;
-    checkAdmission(admission, true);
     if (this.rpc.launchMode !== undefined && this.rpc.launchMode !== vpnMode('codex')) {
       throw new Error('Codex VPN mode changed while starting the turn. Retry with the new mode.');
     }
+    if (!admission?.inboxOnly) checkAdmission(admission, true);
     if (input.expectedInteractionId !== undefined && this.state.interaction?.id === input.expectedInteractionId) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
-    if (admission) this.announceInput(input);
+    const publish = admission?.inboxOnly ? stageInputEvents(this.state, () => this.announceInput(input)) : undefined;
+    if (admission && !admission.inboxOnly) this.announceInput(input);
     const response = await this.rpc.request('turn/start', { threadId: this.threadId, input: content,
       ...(selection.model ? { model: selection.model } : {}), ...(selection.effort ? { effort: selection.effort } : {}),
       approvalPolicy, sandboxPolicy,
-    });
+    }, admission?.inboxOnly ? () => checkAdmission(admission, true) : undefined, publish);
     if (this.busy) { this.turnId = string(object(response.turn).id) || this.turnId; this.configurationStarted(); }
   }
 
@@ -698,10 +708,18 @@ export class CodexSession implements AgentSession {
     if (this.pendingConfiguration) this.updateConfiguration(this.pendingConfiguration, 'failed', error.message);
     this.emit({ type: 'error', text: error.message });
     if (this.busy) this.finish();
-    this.dispose();
+    this.finishDispose(true);
   }
 
   dispose(): void {
+    if (this.closed) return;
+    if (this.ownership?.deferDispose?.(this.state, this, () => this.finishDispose(false))) return;
+    this.finishDispose(false);
+  }
+
+  private finishDispose(force: boolean): void {
+    if (this.closed) return;
+    const graceful = !force && !!this.ownership && retirementSettled(this.state) && !this.pendingConfiguration;
     for (const id of this.interactions.keys()) this.emit({ type: 'interaction_resolved', id, reason: 'superseded' });
     this.clearAsyncQuestion('superseded');
     this.interactions.clear(); this.pendingInteractionIds = []; this.showInteraction();
@@ -710,7 +728,8 @@ export class CodexSession implements AgentSession {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.closed = true; this.busy = false; this.state.cliDone = true;
     this.turnId = undefined; this.activeSelection = undefined; this.activeMode = undefined;
-    this.interruptSettled?.(); this.rpc.dispose();
+    this.interruptSettled?.(); this.rpc.dispose(false, graceful);
+    this.ownership?.onDispose?.(this.state, this);
   }
 }
 
@@ -751,6 +770,7 @@ export const codexProvider: AgentProvider = {
     });
   },
   async list(cwd) {
+    const codexSessionMeta = createCodexSessionMetaReader();
     return records().filter(r => r.selection.providerId === 'codex' && sameWorkspace(r.cwd, cwd))
       .map(r => ({ id: r.id, title: r.title, lastPrompt: '', updatedAt: r.updatedAt, ...codexSessionMeta(r.id), providerId: 'codex' }));
   },

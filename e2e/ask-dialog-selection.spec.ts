@@ -65,6 +65,8 @@ const MULTI_TAB_INPUT = {
 };
 
 const TOOL_ID = 'tool-sel-1';
+const SESSION_ID = 'claude:44444444-4444-4444-8444-444444444444';
+const WORKSPACE = 'D:/inventory';
 
 function captureToolAnswers(page: Page): Promise<Record<string, unknown>[]> {
   return page.evaluate(() => {
@@ -88,7 +90,9 @@ function getCapturedAnswers(page: Page): Promise<Record<string, unknown>[]> {
 }
 
 async function setupDialog(page: Page, input: object, toolId = TOOL_ID) {
-  await send(page, { type: 'message', message: { id: '1', role: 'user', content: 'scub selection test' } });
+  await send(page, { type: 'workspaceInfo', path: WORKSPACE });
+  await send(page, { type: 'sessionId', id: SESSION_ID });
+  await send(page, { type: 'message', message: { id: '1', role: 'user', content: 'Choose an inventory option' } });
   await send(page, { type: 'thinking_start' });
   await send(page, { type: 'tool_start', call: { id: toolId, name: 'AskUserQuestion', input } });
   const dialog = page.locator('[class*="askDialog"]');
@@ -121,6 +125,7 @@ test.describe('AskUserQuestion option selection', () => {
     expect(answers).toHaveLength(1);
     expect(answers[0].type).toBe('toolAnswer');
     expect(answers[0].id).toBe(TOOL_ID);
+    expect(answers[0]).toMatchObject({ expectedSessionId: SESSION_ID, expectedWorkspace: WORKSPACE });
     const ansMap = answers[0].answers as Record<string, string>;
     expect(ansMap['Which approach should we use?']).toBe('Option C');
   });

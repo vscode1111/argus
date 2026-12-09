@@ -42,3 +42,21 @@ test('company goals retain worker opening and pending-worker state on a narrow v
   await expect.poll(async () => (await requests(page)).filter(m => m.type === 'resumeSession').at(-1)?.id).toBe('child');
   await expect(dialog).toBeHidden();
 });
+
+test('super registration preserves the goal coordinator link and session count', async ({ page }) => {
+  await setup(page);
+  const graph = snapshot();
+  await sync(page, graph);
+  await page.getByRole('button', { name: 'Company goals' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Company goals' });
+  const coordinator = dialog.getByRole('button', { name: /Inventory coordinator/ });
+  await expect(coordinator).toBeVisible();
+  await expect(dialog.getByRole('status')).toHaveText('1 goal · 1 active · 3 sessions');
+  await emit(page, { type: 'agentGraph', baseRevision: graph.revision, revision: { epoch: 'inventory', seq: 2 },
+    upsert: { nodes: [{ ...graph.nodes[0], role: 'super', title: 'Inventory supervisor' }], edges: [], scopes: [] }, remove: { nodes: [], edges: [], scopes: [] } });
+  const promoted = dialog.getByRole('button', { name: /Inventory supervisor/ });
+  await expect(promoted).toBeVisible();
+  await expect(dialog.getByRole('status')).toHaveText('1 goal · 1 active · 3 sessions');
+  await promoted.click();
+  await expect.poll(async () => (await requests(page)).filter(message => message.type === 'resumeSession').at(-1)?.id).toBe(graph.nodes[0].id);
+});
