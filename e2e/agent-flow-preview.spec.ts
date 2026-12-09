@@ -1,5 +1,9 @@
 import { test, expect } from '@playwright/test';
-import { setup, sync, emit, node, snapshot, requests, completeResume } from './fixtures/agent-graph-ui';
+import { setup, sync, emit, node, snapshot, requests, completeResume, failBackendXhrInPage } from './fixtures/agent-graph-ui';
+
+let backendXhr: string[] = [];
+test.beforeEach(async ({ page }) => { backendXhr = await failBackendXhrInPage(page); });
+test.afterEach(() => expect(backendXhr, 'cross-origin XHR reached a route handler and can block teardown').toEqual([]));
 
 async function openPreview(page: import('@playwright/test').Page, graph = snapshot()) {
   await page.setViewportSize({ width: 1024, height: 768 });
@@ -166,8 +170,12 @@ test('explicit drag is scoped, restored and reset on a large graph', async ({ pa
   const original = await frame.getAttribute('style');
   const box = await target.boundingBox(); expect(box).toBeTruthy();
   await page.mouse.move(box!.x + 10, box!.y + 10); await page.mouse.down(); await page.mouse.move(box!.x - 20, box!.y + 10, { steps: 8 }); await page.mouse.up();
-  await expect.poll(() => frame.getAttribute('style')).not.toBe(original);
-  const moved = await frame.getAttribute('style');
+  // Each pointer step renders its own frame, so the first changed style can be an intermediate
+  // step. Wait for the drag stop to be saved and the frame to settle before recording `moved`.
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage).some(key => key.includes('argus.agent-flow.positions')))).toBe(true);
+  let moved: string | null = null;
+  await expect.poll(async () => { const previous = moved; moved = await frame.getAttribute('style'); return previous !== null && previous === moved; }).toBe(true);
+  expect(moved).not.toBe(original);
   const records = await page.evaluate(() => Object.keys(localStorage).filter(key => key.includes('argus.agent-flow.positions')).map(key => ({ key, value: localStorage.getItem(key) })));
   expect(records).toHaveLength(1); expect(JSON.parse(records[0].value!)).toHaveLength(1);
   await page.getByRole('button', { name: 'Full overview', exact: true }).click(); await page.getByRole('button', { name: 'Diagram', exact: true }).click();

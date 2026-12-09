@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { setup, sync, emit, node, snapshot, requests } from './fixtures/agent-graph-ui';
+import { setup, sync, emit, node, snapshot, requests, failBackendXhrInPage } from './fixtures/agent-graph-ui';
 import path from 'node:path';
 
 const fixtureNow = Date.UTC(2026, 11, 6, 12);
@@ -13,13 +13,32 @@ function largeGraph() {
   return graph;
 }
 
+let backendXhr: string[] = [];
+test.afterEach(() => expect(backendXhr, 'cross-origin XHR reached a route handler and can block teardown').toEqual([]));
 test.beforeEach(async ({ page }) => {
+  backendXhr = await failBackendXhrInPage(page);
   await page.setViewportSize({ width: 1024, height: 768 });
   await page.clock.setFixedTime(fixtureNow);
   await page.route('**/*', route => new URL(route.request().url()).origin === new URL(page.url()).origin || page.url() === 'about:blank' ? route.continue() : route.abort());
   await page.routeWebSocket(/.*/, () => {});
-  await page.addInitScript(() => { setInterval(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'ws_status', connected: true } })), 100); });
+  // The backend is unreachable here, so the bridge retries on its 1/2/4/8/10 s backoff and each
+  // attempt dispatches ws_status disconnected. That clears the mocked graph and re-requests it,
+  // which nothing answers; under load a retry lands mid-test and the dashboard empties. Keep the
+  // simulated connection steady, as agent-flow-preview does.
+  await page.addInitScript(() => { const dispatch = window.dispatchEvent.bind(window); window.dispatchEvent = event => event instanceof MessageEvent && event.data?.type === 'ws_status' && !event.data.connected ? true : dispatch(event); setInterval(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'ws_status', connected: true } })), 100); });
   await setup(page);
+});
+
+test('a bridge reconnect attempt keeps the mocked dashboard', async ({ page }) => {
+  let reconnects = 0;
+  page.on('console', message => { if (message.text().startsWith('[argus-ws] reconnecting')) reconnects++; });
+  await page.goto('/?mock=1&view=agents'); await expect.poll(async () => (await requests(page)).filter(m => m.type === 'getAgentGraph').length).toBeGreaterThan(0); await sync(page, largeGraph());
+  const dashboard = page.getByRole('main', { name: 'Agent dashboard' });
+  await expect(dashboard).toContainText('208 sessions');
+  const before = reconnects;
+  await expect.poll(() => reconnects, { timeout: 12000 }).toBeGreaterThan(before);
+  await expect(dashboard).toContainText('208 sessions');
+  expect((await requests(page)).filter(m => m.type === 'getAgentGraph')).toHaveLength(1);
 });
 
 test('direct tablet entry groups the large graph and exposes controls', async ({ page }) => {

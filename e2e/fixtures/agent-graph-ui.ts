@@ -6,6 +6,27 @@ export const snapshot = () => ({ storeId: 'inventory', storeRevision: 1, revisio
   nodes: [node('parent', 'Inventory coordinator', 'orchestrator'), node('second', 'Quality coordinator', 'orchestrator'), { ...node('child', 'Stock worker'), status: 'needs-input', pendingInteraction: { title: 'Choose section' } }],
   edges: [{ id: 'a', from: 'parent', to: 'child', kind: 'delegates' }, { id: 'b', from: 'second', to: 'child', kind: 'reviews' }, { id: 'c', from: 'parent', to: 'child', kind: 'reviews' }],
   scopes: [{ company: 'inventory', goal: 'stock', owned: true, revision: 1, data: { version: 1, goal: { title: 'Inventory delivery', status: 'active', profile: 'important' }, workers: { work: { sessionId: 'child', title: 'Stock worker', workspace: 'D:/inventory', role: 'work' } } } }] });
+// Specs that abort every cross-origin request leave the bridge polling the backend's /nonce
+// with a synchronous XHR. Parked on a Node route handler, that XHR blocks the renderer as
+// soon as context.close() starts: Playwright stops serving routes once closing begins, but
+// it still takes the failure screenshot first, which then waits for the blocked page until
+// the fixture teardown times out. Failing those requests inside the page keeps the same
+// "backend unreachable" path without a Node round trip. Returns the cross-origin XHRs that
+// still reached the network, so a spec can assert that none did.
+export async function failBackendXhrInPage(page: Page) {
+  const reached: string[] = [];
+  page.on('request', request => {
+    if (request.resourceType() === 'xhr' && page.url() !== 'about:blank' && new URL(request.url()).origin !== new URL(page.url()).origin) reached.push(request.url().replace(/auth=[^&]+/, 'auth=*'));
+  });
+  await page.addInitScript(() => {
+    const open = XMLHttpRequest.prototype.open as (this: XMLHttpRequest, ...args: any[]) => void;
+    XMLHttpRequest.prototype.open = function (this: XMLHttpRequest, ...args: any[]) {
+      if (new URL(String(args[1]), location.href).origin !== location.origin) throw new DOMException('The backend is unreachable in this test', 'NetworkError');
+      return open.apply(this, args);
+    } as typeof XMLHttpRequest.prototype.open;
+  });
+  return reached;
+}
 export async function emit(page: Page, data: object) { await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), data); }
 export async function requests(page: Page) { return page.evaluate(() => (window as any).graphRequests as any[]); }
 export async function completeResume(page: Page, id: string) {

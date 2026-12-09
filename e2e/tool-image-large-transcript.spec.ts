@@ -32,9 +32,23 @@ let mod: SessionsModule;
 let fixture: string;
 const TOOL_USE_ID = 'toolu_01scubLargeTranscriptTarget';
 const FIXTURE_MB = 100;
-// Comfortably between the pre-fix (362-523ms measured) and post-fix (73-120ms
-// measured) ranges on this fixture shape.
-const MAX_MS = 250;
+// A fixed wall-clock limit flaked under the parallel suite: in a full run the miss case,
+// which never decodes anything, took 376-519ms against ~55ms alone, because reading 100 MB
+// competes with the browser workers. So time against the regressed approach's own floor,
+// decoding the whole file as UTF-8, measured alongside under the same load. The fixed scan
+// measured 0.29-0.57 of that decode, alone and with 8 browser workers; a build that decodes
+// first cannot go below 1.0 (measured 1.09-1.55). Best of 3 trims one-off stalls.
+const MAX_DECODE_RATIO = 0.8;
+function bestMs(fn: () => unknown, runs = 3): number {
+  let best = Infinity;
+  for (let i = 0; i < runs; i++) {
+    const start = process.hrtime.bigint();
+    fn();
+    best = Math.min(best, Number(process.hrtime.bigint() - start) / 1e6);
+  }
+  return best;
+}
+const decodeMs = () => bestMs(() => fs.readFileSync(fixture, 'utf8').length);
 
 function imageBase64(sizeBytes: number): string {
   return Buffer.alloc(sizeBytes, 'A').toString('base64').slice(0, sizeBytes);
@@ -97,9 +111,8 @@ test.afterAll(() => {
 
 test.describe('image preview on a large transcript', () => {
   test('finds the image and does not re-decode the whole file to do it', () => {
-    const start = process.hrtime.bigint();
     const img = mod.scanTranscriptForImage(fixture, TOOL_USE_ID);
-    const tookMs = Number(process.hrtime.bigint() - start) / 1e6;
+    const tookMs = bestMs(() => mod.scanTranscriptForImage(fixture, TOOL_USE_ID));
 
     expect(img).not.toBeNull();
     expect(img!.mediaType).toBe('image/png');
@@ -108,18 +121,17 @@ test.describe('image preview on a large transcript', () => {
 
     // The regression: a build that reads the whole file as a UTF-8 string before
     // searching it takes 362-523ms on this fixture (measured); this must not.
-    expect(tookMs).toBeLessThan(MAX_MS);
+    expect(tookMs).toBeLessThan(decodeMs() * MAX_DECODE_RATIO);
   });
 
   test('a tool_use_id with no matching tool_result returns null promptly', () => {
-    const start = process.hrtime.bigint();
     const img = mod.scanTranscriptForImage(fixture, 'toolu_01scubDoesNotExist00000');
-    const tookMs = Number(process.hrtime.bigint() - start) / 1e6;
+    const tookMs = bestMs(() => mod.scanTranscriptForImage(fixture, 'toolu_01scubDoesNotExist00000'));
 
     expect(img).toBeNull();
     // The control: a build that fell back to scanning every line for a miss (instead
     // of Buffer.indexOf returning -1 immediately) would still be slow here even after
     // the fix above passes, since this id never occurs at all.
-    expect(tookMs).toBeLessThan(MAX_MS);
+    expect(tookMs).toBeLessThan(decodeMs() * MAX_DECODE_RATIO);
   });
 });
