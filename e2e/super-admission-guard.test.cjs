@@ -96,22 +96,6 @@ test('two servers keep a notice pending when writer ownership is unknown', { tim
   fs.copyFileSync(path.join(retained, 'super-admission-two-server.cjs'), path.join(dir, 'e2e/admission-recheck.test.cjs'));
   const compiled = cp.spawnSync(process.execPath, [path.resolve(__dirname, '../node_modules/typescript/bin/tsc'), '--outDir', path.join(dir, 'out')], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8', windowsHide: true });
   assert.equal(compiled.status, 0, compiled.stdout || compiled.stderr);
-  if (process.env.ARGUS_ADMISSION_NEGATIVE === '1') {
-    const deliveryFile = path.join(dir, 'out/backend/agentDelivery.js');
-    let delivery = fs.readFileSync(deliveryFile, 'utf8');
-    const old = 'if (!this.deps.superAdmission || !node || !this.readyParent(node.id, states))';
-    assert.ok(delivery.includes(old));
-    delivery = delivery.replace(old, 'if (!node || !this.readyParent(node.id, states))');
-    const acquisition = 'const admission = this.deps.superAdmission?.acquire(node);';
-    assert.ok(delivery.includes(acquisition));
-    delivery = delivery.replace(acquisition, "const admission = { owner: { sessionId: node.id, active: true, generation: 'test', owner: 'test' }, valid: () => true };");
-    fs.writeFileSync(deliveryFile, delivery);
-    const inboxFile = path.join(dir, 'out/backend/superInbox.js');
-    let inbox = fs.readFileSync(inboxFile, 'utf8');
-    assert.ok(inbox.includes("if (!db.prepare('SELECT 1 FROM super_session_ownership"));
-    inbox = inbox.replace("if (!db.prepare('SELECT 1 FROM super_session_ownership", "if (false && !db.prepare('SELECT 1 FROM super_session_ownership");
-    fs.writeFileSync(inboxFile, inbox);
-  }
   const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;
   const run = cp.spawnSync(process.execPath, ['--test', '--test-force-exit', 'e2e/admission-recheck.test.cjs'], { cwd: dir, env, encoding: 'utf8', windowsHide: true, timeout: 20000 });
   if (process.env.ARGUS_ADMISSION_NEGATIVE === '1') process.stdout.write(run.stdout + run.stderr);

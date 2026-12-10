@@ -7,7 +7,7 @@ const { randomUUID, createHash } = require('node:crypto');
 const { setTimeout: pause } = require('node:timers/promises');
 const { WebSocket } = require('ws');
 
-test('characterize idle daemon duplicate while standalone owns an active native turn', { timeout: 20000 }, async t => {
+test('opt-in supervised dispatch refuses while exclusion is unavailable', { timeout: 20000 }, async t => {
   const root = path.resolve(__dirname, '../tmp');
   fs.mkdirSync(root, { recursive: true });
   const dir = fs.mkdtempSync(path.join(root, 'admission-review-'));
@@ -23,7 +23,12 @@ test('characterize idle daemon duplicate while standalone owns an active native 
   const { listAgentStates, destroyChannel } = require('../out/backend/channel');
   const { agentGraphService } = require('../out/backend/agentGraphRequests');
   const { provider } = require('../out/backend/providers/registry');
-  const server = await startServer({ port: 0, dispatchSuper: true });
+  const { SuperRuntimeOwnership } = require('../out/backend/superRuntimeOwnership');
+  const server = await startServer({
+    port: 0, dispatchSuper: true,
+    superRuntimeOwnership: process.env.ARGUS_ADMISSION_NEGATIVE === '1'
+      ? undefined : new SuperRuntimeOwnership(agentGraphService().store, () => false),
+  });
   let child;
   const sockets = [];
   t.after(async () => {

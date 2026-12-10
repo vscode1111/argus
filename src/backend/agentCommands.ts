@@ -3,7 +3,7 @@ import type { WebSocket } from 'ws';
 import type { Channel } from './channel';
 import { findAgentState, listAgentStates, acquireSessionEntry } from './channel';
 import type { SessionState } from './sessionState';
-import type { AgentGraph, GraphNode, GraphScope, StoredGraph } from './agentGraph';
+import { ownsTaskScope, type AgentGraph, type GraphNode, type GraphScope, type StoredGraph } from './agentGraph';
 import { findScopeCaller } from './agentIdentity';
 import { hasAgentDeliveryFor, hasQueuedAgentPush, scheduledRetry } from './agentDelivery';
 import { validProtectedGraphLease } from './graphRuntimeLease';
@@ -16,7 +16,7 @@ import { name, bounded, scopeDocument, worker, integer, type WorkerBinding } fro
 import { onAgentGraphChange } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
 
-interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; token?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; revision?: number; off?: () => void; close(): void }
+interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; revision?: number; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
 function legacyScope(scope: GraphScope | null | undefined) {
   if (!scope?.data?.orchestratorConfiguration) return scope ?? null;
   return { ...scope, data: { ...scope.data, coordinatorConfiguration: scope.data.orchestratorConfiguration } };
@@ -55,6 +55,31 @@ const keyOf = (company: string, goal: string, key: string) => JSON.stringify([co
 export function agentCaller(token: unknown): SessionState {
   const caller = findAgentState(token); if (!caller?.sessionId) throw Error('agent_forbidden'); return caller;
 }
+function callerIdentity(caller: SessionState) {
+  const id = canonicalSessionId(caller.sessionId);
+  if (!id) throw Error('agent_forbidden');
+  return { id, providerId: caller.selection.providerId, workspace: caller.workspaceDir };
+}
+function taskCaller(caller: SessionState | undefined, scopeToken: unknown): SessionState {
+  if (!caller?.sessionId || findScopeCaller(scopeToken) !== caller) throw Error('graph_task_scope_credential_required');
+  return caller;
+}
+function requireTaskGoal(store: AgentGraph, caller: SessionState | undefined, company: string, goal: string) {
+  store.identitySnapshot((graph, archived) => checkTaskGoal(graph, archived, caller, company, goal));
+}
+function checkTaskGoal(graph: StoredGraph, archived: ReadonlySet<string>, caller: SessionState | undefined, company: string, goal: string) {
+  if (caller?.sessionId && archived.has(caller.sessionId) &&
+    graph.nodes.some(node => node.id === caller.sessionId && node.role === 'orchestrator')) {
+    throw Error('graph_task_goal_owner_required');
+  }
+  for (const scope of graph.scopes) {
+    const task = Object.values(scope.data?.workers ?? {}).find(binding => binding.role === 'orchestrator');
+    if (!task) continue;
+    const sameGoal = scope.company === company && scope.goal === goal;
+    if (caller && task.sessionId === caller.sessionId && !sameGoal) throw Error('graph_task_goal_owner_required');
+    if (sameGoal && (!caller || !ownsTaskScope(scope, graph, callerIdentity(caller)))) throw Error('graph_task_goal_owner_required');
+  }
+}
 export function authorizeAgent(store: AgentGraph, token: unknown, state: SessionState, target: string | undefined, self = false): void {
   if (token === undefined) return;
   const caller = agentCaller(token);
@@ -63,12 +88,37 @@ export function authorizeAgent(store: AgentGraph, token: unknown, state: Session
   if (target && target !== caller.sessionId && graph.nodes.some(n => n.id === target && sameWorkspace(n.workspace, state.workspaceDir) && n.providerId === state.selection.providerId)
     && graph.edges.some(e => e.from === caller.sessionId && e.to === target && e.kind !== 'peer')) return;
   const claim = [...reservations.values()].find(r => r.state === state && r.token === token && r.fresh && r.registered && !state.sessionId && r.caller === caller);
-  if (!target && claim) return;
+  if (!target && claim) {
+    if (claim.binding?.role === 'orchestrator') {
+      if (claim.binding.providerId !== state.selection.providerId || claim.binding.model !== state.selection.model ||
+        claim.binding.effort !== state.selection.effort) throw Error('graph_worker_conflict');
+      store.requireTaskLaunch(claim.company, claim.goal, callerIdentity(taskCaller(caller, claim.scopeToken)), claim.revision);
+    } else {
+      requireTaskGoal(store, caller, claim.company, claim.goal);
+    }
+    return;
+  }
   throw Error('agent_forbidden');
 }
 export function cancelAgentClaim(ws: WebSocket) { bySocket.get(ws)?.close(); }
+// Capture the exact reservation before the provider can await admission. A turn
+// started through another socket must not inherit an unused reservation.
+export function reservedAgentTurnAdmission(ws: WebSocket, state: SessionState, token: unknown, input: 'send' | 'providerResponse') {
+  const r = bySocket.get(ws);
+  if (r && r.state === state && r.token === token) return () => {
+    if (bySocket.get(ws) !== r) return;
+    if (input === 'send') r.inputAdmitted = true;
+    else r.turnStarted = true; // An accepted synchronous answer resumes without a new thinking_start.
+  };
+}
+function recordTurnStart(r: Reservation, event?: Record<string, unknown>) {
+  if (event?.type !== 'thinking_start') return;
+  r.turnStarted = r.inputAdmitted === true;
+  r.inputAdmitted = false;
+}
 function watchSettlement(r: Reservation, channel: Channel) {
   r.off = onAgentGraphChange((state, event) => {
+    if (state === r.state) recordTurnStart(r, event);
     if (channel.getClientState(r.ws) !== r.state || state === r.state && (event?.type === 'done' || event?.type === 'error' || event?.type === 'interaction' && event.request)) r.close();
   });
 }
@@ -83,17 +133,23 @@ function requireScopeCoordinator(scope: GraphScope, graph: StoredGraph, archived
     throw Error('graph_scope_archive_forbidden');
   }
   const owner = scope.data?.orchestratorConfiguration?.sessionId;
-  const children = new Set(graph.edges.filter(edge => edge.from === id && edge.kind !== 'peer').map(edge => edge.to));
   const bound = Object.values(scope.data?.workers ?? {}).filter(worker => worker.sessionId);
   const otherClaims = new Set(graph.scopes.filter(other => other.company !== scope.company || other.goal !== scope.goal)
     .flatMap(other => Object.values(other.data?.workers ?? {}).map(worker => worker.sessionId)));
+  const competingClaim = (worker: WorkerBinding) => worker.sessionId !== null &&
+    (archived.has(worker.sessionId) || otherClaims.has(worker.sessionId));
+  if ((!owner || owner === id) && ownsTaskScope(scope, graph, callerIdentity(caller))) {
+    if (bound.some(competingClaim)) throw Error('graph_scope_archive_forbidden');
+    return;
+  }
   if (bound.some(worker => worker.sessionId === parent.id)) throw Error('graph_scope_archive_forbidden');
-  const provenChild = (worker: WorkerBinding) => worker.sessionId !== null && !archived.has(worker.sessionId) &&
-    !otherClaims.has(worker.sessionId) && children.has(worker.sessionId) &&
+  const children = new Set(graph.edges.filter(edge => edge.from === id && edge.kind !== 'peer').map(edge => edge.to));
+  const provenChild = (worker: WorkerBinding) => worker.sessionId !== null && !competingClaim(worker) && children.has(worker.sessionId) &&
     graph.nodes.some(node => node.id === worker.sessionId && node.role === worker.role && node.company === scope.company &&
       node.goal === scope.goal && node.providerId === worker.providerId && sameWorkspace(node.workspace, worker.workspace));
   if (owner) {
-    if (owner !== id || parent.role !== 'orchestrator' || bound.some(worker => worker.sessionId && (archived.has(worker.sessionId) || otherClaims.has(worker.sessionId))) || (parent.goal !== scope.goal && !(bound.length > 0 && bound.every(provenChild)))) throw Error('graph_scope_archive_forbidden');
+    if (owner !== id || parent.role !== 'orchestrator' || bound.some(competingClaim) ||
+      (parent.goal !== scope.goal && !(bound.length > 0 && bound.every(provenChild)))) throw Error('graph_scope_archive_forbidden');
     return;
   }
   // Coordinator configuration is editable metadata. Require graph provenance:
@@ -103,15 +159,25 @@ function requireScopeCoordinator(scope: GraphScope, graph: StoredGraph, archived
   if (!coordinator && !allWorkers) throw Error('graph_scope_archive_forbidden');
 }
 
-function archiveAdmission(scope: GraphScope): void {
+function archiveAdmission(scope: GraphScope, caller?: SessionState): void {
   const status = scope.data?.goal.status;
   if (status !== 'done' && status !== 'active' && status !== 'blocked') throw Error('graph_scope_archive_ineligible');
-  const workers = new Set(Object.values(scope.data?.workers ?? {}).flatMap(worker => worker.sessionId ? [worker.sessionId] : []));
-  if (listAgentStates().some(state => state.sessionId && workers.has(state.sessionId) &&
-    (state.runtime?.active || state.currentProc && !state.cliDone || state.interaction || scheduledRetry(state) ||
-      state.pendingBgTasks.size))) throw Error('graph_scope_archive_worker_busy');
-  if ([...reservations.values()].some(r => r.company === scope.company && r.goal === scope.goal)) throw Error('graph_scope_archive_worker_busy');
-  if (hasQueuedAgentPush(workers)) throw Error('graph_scope_archive_push_pending');
+  const bindings = Object.entries(scope.data?.workers ?? {});
+  const members = new Set(bindings.flatMap(([, binding]) => binding.sessionId ? [binding.sessionId] : []));
+  const ownerKey = caller && bindings.find(([, binding]) =>
+    binding.role === 'orchestrator' && binding.sessionId === caller.sessionId)?.[0];
+  const finalizingOwner = ownerKey ? caller : undefined;
+  const activeTurn = (state: SessionState) => !!(state.runtime?.active || state.currentProc && !state.cliDone);
+  if (listAgentStates().some(state => state.sessionId && members.has(state.sessionId) &&
+    (state.interaction || scheduledRetry(state) || state.pendingBgTasks.size ||
+      state !== finalizingOwner && activeTurn(state)))) {
+    throw Error('graph_scope_archive_worker_busy');
+  }
+  if ([...reservations.values()].some(r => r.company === scope.company && r.goal === scope.goal &&
+    !(r.state === finalizingOwner && r.key === ownerKey && r.turnStarted && activeTurn(r.state)))) {
+    throw Error('graph_scope_archive_worker_busy');
+  }
+  if (hasQueuedAgentPush(members)) throw Error('graph_scope_archive_push_pending');
 }
 
 /** Internal only. No operator route calls this until identity and deployment proof exist. */
@@ -175,7 +241,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         if (msg.expectedStatus !== undefined && msg.expectedStatus !== 'done') throw Error('graph_invalid_request');
         reply({ ok: true, archived: store.archiveScope(name(company), name(msg.goal), (scope, graph, archived) => {
           if (caller) requireScopeCoordinator(scope, graph, archived(), caller);
-          archiveAdmission(scope);
+          archiveAdmission(scope, caller);
           if (msg.expectedStatus === 'done' && scope.data?.goal.status !== 'done') throw Error('graph_scope_archive_status_changed');
           return caller?.sessionId ?? null;
         }) });
@@ -199,8 +265,9 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     const caller = msg.agentToken === undefined ? undefined : agentCaller(msg.agentToken);
     if (type === 'updateAgentScope') {
       const data = msg.data === null ? null : scopeDocument(msg.data);
-      const admit = caller ? (graph: StoredGraph) => {
+      const admit = caller ? (graph: StoredGraph, archived: () => ReadonlySet<string>) => {
         if (agentCaller(msg.agentToken) !== caller) throw Error('agent_forbidden');
+        checkTaskGoal(graph, archived(), caller, company, goal);
         const current = graph.scopes.find(scope => scope.company === company && scope.goal === goal)?.data;
         // Metadata updates cannot manufacture worker/control grants or remove bindings.
         const before = current?.workers ?? {}, after = data?.workers ?? {};
@@ -239,12 +306,23 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
       if (bySocket.has(ws) || reservations.has(id) || reservations.size >= 256) throw Error('graph_command_busy');
       const scope = store.readScope(company, goal); if (!scope?.data) throw Error('graph_scope_missing');
       let state = channel.getClientState(ws); const fresh = msg.fresh === true;
-      if (fresh) {
+      const binding = fresh ? worker(msg.worker) : undefined;
+      if (binding) {
         if (caller?.sessionId && store.isTransferEnrolled(caller.sessionId)) throw Error('agent_forbidden');
         if (caller && scope.data.orchestratorConfiguration?.sessionId && scope.data.orchestratorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
+        if (binding.role === 'orchestrator') {
+          if (strictTarget) throw Error('agent_forbidden');
+          store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, msg.scopeToken)));
+          if ([...reservations.values()].some(r => r.company === company && r.goal === goal && r.binding?.role === 'orchestrator')) {
+            throw Error('graph_task_orchestrator_exists');
+          }
+        } else if (caller || Object.values(scope.data.workers).some(worker => worker.role === 'orchestrator')) {
+          requireTaskGoal(store, caller, company, goal);
+        }
         if (scope.data.workers[key]) throw Error('graph_worker_exists');
-        const binding = worker(msg.worker);
-        if (!['work', 'review'].includes(binding.role) || binding.sessionId !== null || Object.values(scope.data.workers).some(w => w.role === binding.role) || Object.keys(scope.data.workers).length >= 2
+        if (!['work', 'review', 'orchestrator'].includes(binding.role) || binding.sessionId !== null ||
+          Object.values(scope.data.workers).filter(w => w.role !== 'orchestrator').length >= 2 ||
+          Object.values(scope.data.workers).some(w => w.role === binding.role)
           || [...reservations.values()].some(r => r.company === company && r.goal === goal && r.fresh && r.binding?.role === binding.role)) throw Error('graph_worker_conflict');
         state = channel.moveToNewSession(ws); init(state);
         if (!sameWorkspace(state.workspaceDir, binding.workspace)) throw Error('graph_worker_conflict');
@@ -253,7 +331,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         if (!binding?.sessionId || binding.sessionId !== state.sessionId || channel.getViewingSessionId(ws)) throw Error('graph_target_mismatch');
         authorizeAgent(store, msg.agentToken, state, state.sessionId);
       }
-      const r: Reservation = { ws, state, caller, token: msg.agentToken, company, goal, key, fresh, binding: fresh ? worker(msg.worker) : undefined, registered: false, close() {
+      const r: Reservation = { ws, state, caller, token: msg.agentToken, scopeToken: binding?.role === 'orchestrator' ? msg.scopeToken : undefined, company, goal, key, fresh, binding, registered: false, close() {
         if (reservations.get(id) !== r) return; reservations.delete(id); bySocket.delete(ws); r.off?.(); ws.removeListener('close', r.close);
         r.releaseOwner?.();
       } };
@@ -271,12 +349,20 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     if (!scope?.data || JSON.stringify(binding) !== JSON.stringify(r.binding) || binding.sessionId !== null || binding.providerId !== r.state.selection.providerId || binding.model !== r.state.selection.model || binding.effort !== r.state.selection.effort
       || !sameWorkspace(binding.workspace, r.state.workspaceDir)) throw Error('graph_worker_conflict');
     if (scope.data.workers[key] || Object.values(scope.data.workers).some(w => w.role === binding.role)) throw Error('graph_worker_conflict');
-    const saved = store.updateScope(company, goal, { ...scope.data, workers: { ...scope.data.workers, [key]: binding } }, integer(msg.expectedRevision));
+    const expected = integer(msg.expectedRevision);
+    const task = binding.role === 'orchestrator';
+    if (task) {
+      store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, r.scopeToken)), expected);
+    } else if (caller || Object.values(scope.data.workers).some(worker => worker.role === 'orchestrator')) {
+      requireTaskGoal(store, caller, company, goal);
+    }
+    const saved = task ? scope : store.updateScope(company, goal, { ...scope.data, workers: { ...scope.data.workers, [key]: binding } }, expected);
     r.registered = true; r.binding = binding; r.revision = saved.revision;
     const parentId = canonicalSessionId(String(msg.parent));
     r.off = onAgentGraphChange((state, event) => {
       if (state !== r.state) return;
       if (r.state !== channel.getClientState(ws) || event?.type === 'clear') { r.close(); return; }
+      recordTurnStart(r, event);
       if (event?.type !== 'sessionId' || !state.sessionId) return;
       try {
         if (r.caller && agentCaller(r.token) !== r.caller) throw Error('agent_forbidden');
@@ -287,7 +373,9 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         const now = Date.now();
         const parent: GraphNode = previous ?? { id: parentId, providerId: r.caller?.selection.providerId ?? String(msg.parentProviderId), role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? state.workspaceDir, createdAt: now, updatedAt: now };
         const child: GraphNode = { id: state.sessionId, providerId: binding.providerId, role: binding.role, title: binding.title, company, goal, workspace: binding.workspace, createdAt: now, updatedAt: now };
-        const bound = store.bindWorker(company, goal, key, parent, child, r.revision!);
+        const bound = task
+          ? store.bindTaskOrchestrator(company, goal, key, callerIdentity(taskCaller(r.caller, r.scopeToken)), child, binding, r.revision!)
+          : store.bindWorker(company, goal, key, parent, child, r.revision!);
         ownWorker(r);
         store.recordForward(parent.id, child.id, 'Parent input');
         r.off?.(); watchSettlement(r, channel);
@@ -299,7 +387,9 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         console.warn('[argus] Worker registration failed (%s/%s/%s): %s', company, goal, key, reason);
         r.close();
         state.runtime?.dispose();
-        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentRegistration', ok: false, error: { code: 'graph_assignment_failed', message: 'Cannot register worker' } }));
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentRegistration', ok: false, error: {
+          code: task && reason.startsWith('graph_task_') ? reason : 'graph_assignment_failed', message: 'Cannot register worker',
+        } }));
       }
     });
     reply({ ok: true, pending: true, scope: legacyScope(saved) });

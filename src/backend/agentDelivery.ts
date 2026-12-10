@@ -13,7 +13,7 @@ interface Dependencies {
   acquire(node: GraphNode, settled?: () => void): { state: SessionState; retain?(): boolean; release(force?: boolean): boolean | void };
   send(state: SessionState, input: TurnInput, admission: SendAdmission): Promise<void>;
   now?(): number;
-  // Must establish legacy exclusion and retain a single supervised launch group for the generation.
+  // Optional supervised dispatch. When supplied, an unavailable owner leaves the notice pending.
   superAdmission?: { acquire(node: GraphNode): { owner: SuperOwner; valid(): boolean } | undefined };
 }
 const StateRef = (globalThis as unknown as { WeakRef: new<T extends object>(value: T) => { deref(): T | undefined } }).WeakRef;
@@ -174,8 +174,7 @@ export class AgentDelivery {
     const result = this.superInbox.accept(batch, () => {
       const node = this.store.superTargets().get(batch.company);
       if (!node) return;
-      // A receipt precedes ownership acquisition and native admission. Never report
-      // immediate readiness based only on the presence of an authority.
+      // A durable receipt acknowledges intake before the provider admits the turn.
       return { sessionId: node.id, queued: true };
     }, format);
     if (result.added) {
@@ -186,7 +185,7 @@ export class AgentDelivery {
     return result;
   }
   private readySuper(node: GraphNode | undefined, states: SessionState[]): node is GraphNode {
-    if (!this.dispatchSuper || !this.deps.superAdmission || !node || !this.readyParent(node.id, states)) return false;
+    if (!this.dispatchSuper || !node || !this.readyParent(node.id, states)) return false;
     const state = states.find(s => s.sessionId === node.id);
     return !state || !(state.runtime?.active || state.currentProc && !state.cliDone);
   }
@@ -207,15 +206,16 @@ export class AgentDelivery {
     let cancelled = false;
     try {
       const admission = this.deps.superAdmission?.acquire(node);
-      if (!admission || !admission.valid() || admission.owner.sessionId !== node.id || !admission.owner.active) return;
+      if (this.deps.superAdmission && (!admission || !admission.valid() ||
+        admission.owner.sessionId !== node.id || !admission.owner.active)) return;
       owned = this.acquireTarget(node, live);
       const state = owned.state;
       const valid = () => !this.closed && this.store.superTargets().get(push.company)?.id === node.id && state.sessionId === node.id &&
         state.selection.providerId === node.providerId && sameWorkspace(state.workspaceDir, node.workspace) &&
-        !state.interaction && !scheduledRetry(state) && admission.valid();
+        !state.interaction && !scheduledRetry(state) && (!admission || admission.valid());
       await this.deps.send(state, { type: 'send', text: push.text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
         automatic: true, nextTurnOnly: true, inboxOnly: true, valid, admitted: () => {
-          if (!this.superInbox?.admit(push, valid, admission.owner)) throw new AdmissionCancelled();
+          if (!this.superInbox?.admit(push, valid, admission?.owner)) throw new AdmissionCancelled();
           admitted = true;
           origins.set(state, true);
         },

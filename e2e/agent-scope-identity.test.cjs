@@ -341,21 +341,42 @@ test('archive admission checks authority and worker activity before removing ide
   graph.updateScope('inventory', exactGoal, exactData, 0);
   graph.link(exactParent, exactWorker, 'delegates');
 
+  const taskGoal = 'stock-delegated';
+  const supervisor = node(`claude:${randomUUID()}`, 'orchestrator', 'inventory');
+  const task = { ...node(`claude:${randomUUID()}`, 'orchestrator', 'inventory'), goal: taskGoal };
+  const taskReview = { ...node(`claude:${randomUUID()}`, 'review', 'inventory'), goal: taskGoal };
+  graph.putNodes([supervisor, taskReview]);
+  graph.registerSuper('inventory', supervisor.id, supervisor.providerId, supervisor.workspace);
+  const taskData = scope('review');
+  const taskBinding = { ...taskData.workers.review, role: 'orchestrator' };
+  taskData.workers = {};
+  const initialTask = graph.updateScope('inventory', taskGoal, taskData, 0);
+  const boundTask = graph.bindTaskOrchestrator('inventory', taskGoal, 'task', supervisor, task, taskBinding, initialTask.revision);
+  boundTask.data.workers.review = { ...scope('review').workers.review, sessionId: taskReview.id };
+  boundTask.data.orchestratorConfiguration = { sessionId: task.id };
+  graph.updateScope('inventory', taskGoal, boundTask.data, boundTask.revision);
+  graph.link(task.id, taskReview.id, 'reviews');
+
   const { DatabaseSync } = require('node:sqlite');
   const archiveRows = () => {
     const db = new DatabaseSync(graph.file, { readOnly: true });
     try { return db.prepare('SELECT * FROM graph_scope_archive ORDER BY company, goal').all(); }
     finally { db.close(); }
   };
-  for (const [target, actor, child] of [[goal, parentState.agentScopeToken, work], [retry, parentCredential, first], [exactGoal, token(exactParent), exactWorker]]) {
-    const duplicate = scope('work');
-    duplicate.workers.work.sessionId = child;
+  for (const [target, actor, child, role = 'work'] of [
+    [goal, parentState.agentScopeToken, work],
+    [retry, parentCredential, first],
+    [exactGoal, token(exactParent), exactWorker],
+    [taskGoal, token(task.id), taskReview.id, 'review'],
+  ]) {
+    const duplicate = scope(role);
+    duplicate.workers[role].sessionId = child;
     const alias = `${target}-duplicate`;
     graph.updateScope('inventory', alias, duplicate, 0);
     const rejectWithoutMove = async type => {
       const before = graph.snapshot(), archived = archiveRows();
       const response = await cmd(type, 'inventory', target, { agentToken: actor });
-      assert.equal(response.error?.code, 'graph_scope_archive_forbidden');
+      assert.equal(response.error?.code, 'graph_scope_archive_forbidden', `${type} of ${target} with a competing ${role} claim`);
       assert.deepEqual(graph.snapshot(), before);
       assert.deepEqual(archiveRows(), archived);
     };

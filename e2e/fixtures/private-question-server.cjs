@@ -12,9 +12,12 @@ async function privateQuestionServer(options = {}) {
   fs.writeFileSync(config, JSON.stringify({ defaultProvider: 'claude', watchdogEnabled: false, errorRetryEnabled: false }));
   const env = { ...process.env, ARGUS_CONFIG: config, ARGUS_AUTH_FILE: path.join(dir, 'auth.json'),
     ARGUS_STATS_FILE: path.join(dir, 'stats.jsonl'), ARGUS_STATS_DB: path.join(dir, 'stats.sqlite'), ARGUS_GRAPH_DB: path.join(dir, 'graph.sqlite'),
-    ARGUS_DAEMON_FILE: discovery, ARGUS_ORCHESTRATOR_RUNS: path.join(dir, 'runs'), ARGUS_ENTRY_GRACE_MS: '100' };
+    ARGUS_DAEMON_FILE: discovery, ARGUS_ORCHESTRATOR_RUNS: path.join(dir, 'runs'), ARGUS_ENTRY_GRACE_MS: String(options.entryGraceMs ?? 100) };
   if (options.controllerScript) env.ARGUS_TEST_CONTROLLER = options.controllerScript;
-  for (const key of Object.keys(env)) if (/^(CODEX_|CLAUDE|ANTHROPIC_|VSCODE_|ARGUS_AGENT_TOKEN$|ARGUS_DAEMON_PORT$)/.test(key)) delete env[key];
+  if (options.modelCatalog) env.ARGUS_TEST_MODEL_CATALOG = JSON.stringify(options.modelCatalog);
+  if (options.answerDelayMs !== undefined) env.ARGUS_TEST_ANSWER_DELAY_MS = String(options.answerDelayMs);
+  if (options.captureIdentity) env.ARGUS_TEST_CAPTURE_IDENTITY = '1';
+  for (const key of Object.keys(env)) if (/^(CODEX_|CLAUDE|ANTHROPIC_|VSCODE_|ARGUS_AGENT_(?:SCOPE_)?TOKEN$|ARGUS_DAEMON_PORT$)/.test(key)) delete env[key];
   const preload = process.env.ARGUS_TEST_SERVER_PRELOAD;
   const server = spawn(process.execPath, ['--require', path.join(__dirname, 'private-runtime-home.cjs'), ...(preload ? ['--require', preload] : []), '--require', options.providerPreload || path.join(__dirname, 'question-spawn.cjs'),
     path.join(__dirname, 'identity-server.cjs'), discovery], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });

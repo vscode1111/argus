@@ -11,7 +11,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (!rpc) {
     if (value.type === 'control_response') {
       emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: turn, content: 'Synthetic selection recorded.' }] } });
-      setTimeout(() => finish(), 200); return;
+      setTimeout(() => finish(), Number(process.env.ARGUS_TEST_ANSWER_DELAY_MS ?? 200)); return;
     }
     if (value.type !== 'user') return;
     const text = value.message.content.filter(c => c.type === 'text').map(c => c.text).join('').replace(/^🤖\s*/, '');
@@ -48,7 +48,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     return;
   }
   const { method, id, params = {} } = value;
-  if (method === 'model/list') { emit({ id, result: { data: [{ id: 'inventory-model', model: 'inventory-model', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }] } }); return; }
+  if (method === 'model/list') {
+    const catalog = JSON.parse(process.env.ARGUS_TEST_MODEL_CATALOG || '[]');
+    const data = [{ id: 'inventory-model', model: 'inventory-model', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+      ...catalog.map(model => ({ id: model, model, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }))];
+    emit({ id, result: { data } });
+    return;
+  }
   if (method === 'thread/start' || method === 'thread/resume') { session = params.threadId || session; emit({ id, result: { thread: { id: session } } }); return; }
   if (method === 'turn/start') {
     turn = randomUUID(); emit({ id, result: { turn: { id: turn } } });

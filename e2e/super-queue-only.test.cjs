@@ -6,7 +6,7 @@ const { once } = require('node:events');
 const { setTimeout: pause } = require('node:timers/promises');
 const { DatabaseSync } = require('node:sqlite');
 
-test('queue-only daemon accepts the real Hub sender, survives restart and never writes natively', { timeout: 60000 }, async t => {
+test('queue-only daemon retains real Hub receipts and dispatch resumes once after restart', { timeout: 60000 }, async t => {
   const repo = path.resolve(__dirname, '..');
   // Point this at a retained source export, not a development checkout; the test compiles its real sender.
   assert.ok(process.env.ARGUS_TEST_HUB_SNAPSHOT, 'Set ARGUS_TEST_HUB_SNAPSHOT to an explicit frozen Hub source snapshot with its dependencies');
@@ -28,7 +28,12 @@ test('queue-only daemon accepts the real Hub sender, survives restart and never 
   assert.equal(argusBuild.status, 0, argusBuild.stderr || argusBuild.stdout);
   if (process.env.ARGUS_QUEUE_NEGATIVE === 'dispatch') {
     const file = path.join(out, 'backend/agentDelivery.js'), original = fs.readFileSync(file, 'utf8');
-    const changed = original.replace('!this.dispatchSuper || !this.deps.superAdmission', '!this.deps.superAdmission');
+    const changed = original.replace('!this.dispatchSuper || !node', '!node');
+    assert.notEqual(changed, original); fs.writeFileSync(file, changed);
+  }
+  if (process.env.ARGUS_QUEUE_NEGATIVE === 'ownership') {
+    const file = path.join(out, 'backend/agentDelivery.js'), original = fs.readFileSync(file, 'utf8');
+    const changed = original.replace('!this.dispatchSuper || !node', '!this.dispatchSuper || !this.deps.superAdmission || !node');
     assert.notEqual(changed, original); fs.writeFileSync(file, changed);
   }
   if (process.env.ARGUS_QUEUE_NEGATIVE === 'intake') {
@@ -37,6 +42,11 @@ test('queue-only daemon accepts the real Hub sender, survives restart and never 
     assert.notEqual(changed, original); fs.writeFileSync(file, changed);
   }
   const hubDir = path.join(dir, 'hub'); fs.mkdirSync(path.join(hubDir, 'config'), { recursive: true });
+  const fixtures = path.join(dir, 'e2e', 'fixtures');
+  fs.mkdirSync(fixtures, { recursive: true });
+  for (const fixture of ['delivery-spawn.cjs', 'delivery-provider.cjs']) {
+    fs.copyFileSync(path.join(repo, 'e2e', 'fixtures', fixture), path.join(fixtures, fixture));
+  }
   fs.writeFileSync(path.join(hubDir, 'config/companies.json'), JSON.stringify([{ name: 'inventory', trackerSync: false }]));
   fs.symlinkSync(path.join(hub, 'node_modules'), path.join(hubDir, 'node_modules'), 'junction');
   const hubBuild = run(process.execPath, [path.join(hub, 'node_modules/typescript/bin/tsc'), '-p', path.join(hub, 'tsconfig.json'), '--outDir', path.join(hubDir, '.build')], hub);
@@ -59,7 +69,7 @@ test('queue-only daemon accepts the real Hub sender, survives restart and never 
     ARGUS_GRAPH_DB: graphFile, ARGUS_DAEMON_FILE: discovery, ARGUS_DAEMON_PORT: '0', ARGUS_AUTH_FILE: path.join(dir, 'auth.json'),
     ARGUS_STATS_DB: path.join(dir, 'stats.sqlite'), ARGUS_ACCESS_LOG_DB: path.join(dir, 'access.sqlite'), ARGUS_USAGE_POLL: '0', ARGUS_MODEL_REFRESH: '0',
     ARGUS_SUPER_NOTIFY_MODE: 'queue-only', QUEUE_TEST_OUT: out, QUEUE_TEST_REPORT: report,
-    NODE_OPTIONS: `--require "${path.join(repo, 'e2e/fixtures/super-queue-only-preload.cjs').replace(/\\/g, '/')}"` };
+  };
   const ledger = new Ledger(path.join(dir, 'hub.sqlite')); closeLedger = () => ledger.close();
   const now = Date.now(), iso = new Date(now).toISOString();
   ledger.success({ company: 'inventory', source: 'telegram', key: 'fixture', interval: 1000, timeout: 1000 },
@@ -72,8 +82,17 @@ test('queue-only daemon accepts the real Hub sender, survives restart and never 
   };
   const wait = async (fn, label, ms = 10000) => { const end = Date.now() + ms; while (!fn()) { assert.ok(Date.now() < end, label); await pause(25); } };
   let daemon, second, alternate, errors = '';
+  const providerSpawns = [], nativeNotices = [];
   const launch = override => {
-    const child = spawn(process.execPath, [path.join(out, 'backend/daemon.js')], { cwd: repo, env: { ...env, ...override }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [
+      '--require', path.join(fixtures, 'delivery-spawn.cjs'),
+      '--require', path.join(repo, 'e2e/fixtures/super-queue-only-preload.cjs'),
+      path.join(out, 'backend/daemon.js'),
+    ], { cwd: repo, env: { ...env, ...override }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    child.on('message', event => {
+      if (event.type === 'fakeSpawn') providerSpawns.push(event);
+      if (event.type === 'nativeNotice') nativeNotices.push(event.session);
+    });
     child.stdout.resume(); child.stderr.on('data', data => { errors += data; }); return child;
   };
   const start = async () => {
@@ -102,7 +121,11 @@ test('queue-only daemon accepts the real Hub sender, survives restart and never 
     assert.equal(nonlocalStatus, 403);
     const duplicate = await post(info, frozen.body, { 'x-argus-nonce': info.nonce });
     assert.equal(duplicate.status, 202); const receipt = await duplicate.json(); assert.equal(receipt.queued, true);
-    const extra = JSON.parse(frozen.body); extra.batchId = 'different-batch'; extra.items[0].id = 'a'.repeat(24); extra.items[0].link = `https://example.test/notifications/item/${extra.items[0].id}`;
+    const extra = JSON.parse(frozen.body);
+    extra.batchId = 'different-batch';
+    extra.items[0].id = 'a'.repeat(24);
+    extra.items[0].created = iso;
+    extra.items[0].link = `https://example.test/notifications/item/${extra.items[0].id}`;
     const limited = await post(info, JSON.stringify(extra), { 'x-argus-nonce': info.nonce });
     assert.equal(limited.status, 429); assert.ok(Number(limited.headers.get('retry-after')) > 0);
     second = launch({}); const exited = once(second, 'exit'); const [code] = await exited;
@@ -137,11 +160,6 @@ test('queue-only daemon accepts the real Hub sender, survives restart and never 
     assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='super_session_ownership'").get().n, 0);
     db.close();
     await stop(daemon); daemon = undefined;
-    const defaultReport = path.join(dir, 'default-mode.json');
-    daemon = launch({ ARGUS_SUPER_NOTIFY_MODE: '', QUEUE_TEST_REPORT: defaultReport });
-    await wait(() => { try { return JSON.parse(fs.readFileSync(discovery, 'utf8')).pid === daemon.pid; } catch { return daemon.exitCode !== null; } }, `default daemon startup failed: ${errors}`);
-    assert.deepEqual(JSON.parse(fs.readFileSync(defaultReport, 'utf8')), { dispatch: true, intake: false, authority: false });
-    await stop(daemon); daemon = undefined;
     let acquisitions = 0, writes = 0;
     const delivery = new AgentDelivery(graph, { states: () => [], acquire: () => { throw Error('native acquisition forbidden'); },
       send: async () => { writes++; }, superAdmission: { acquire: () => { acquisitions++; throw Error('authority must not run'); } } }, {}, false, true);
@@ -151,6 +169,23 @@ test('queue-only daemon accepts the real Hub sender, survives restart and never 
       await delivery.flush(); await pause(50); assert.equal(acquisitions, 0); assert.equal(writes, 0); assert.equal(pending().length, 1);
     }
     finally { delivery.dispose(); }
+
+    assert.equal(providerSpawns.length, 0, 'queue-only daemons did not start a native provider');
+    const defaultReport = path.join(dir, 'default-mode.json');
+    daemon = launch({ ARGUS_SUPER_NOTIFY_MODE: '', QUEUE_TEST_REPORT: defaultReport });
+    await wait(() => { try { return JSON.parse(fs.readFileSync(discovery, 'utf8')).pid === daemon.pid; } catch { return daemon.exitCode !== null; } }, `default daemon startup failed: ${errors}`);
+    assert.deepEqual(JSON.parse(fs.readFileSync(defaultReport, 'utf8')), { dispatch: true, intake: false, authority: false });
+    info = JSON.parse(fs.readFileSync(discovery, 'utf8'));
+    await wait(() => pending().length === 0 && nativeNotices.length > 0, 'default daemon submits the persisted notice', 6000);
+    assert.deepEqual(nativeNotices, [id.replace(/^claude:/, '')]);
+    assert.equal(providerSpawns.length, 1);
+    assert.equal(providerSpawns[0].daemonPort, String(info.port));
+    const duplicateAfterDispatch = await post(info, frozen.body, { 'x-argus-nonce': info.nonce });
+    assert.equal(duplicateAfterDispatch.status, 202);
+    assert.deepEqual(await duplicateAfterDispatch.json(), receipt);
+    await pause(250);
+    assert.equal(pending().length, 0);
+    assert.equal(nativeNotices.length, 1);
   } finally {
     try { await stop(second); await stop(alternate); await stop(daemon); } catch (error) { safe = false; throw error; }
   }

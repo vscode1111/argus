@@ -3,6 +3,7 @@ import { canonicalSessionId } from '../shared/sessionId';
 import { agentGraphService } from './agentGraphRequests';
 import { workspaceIdentity, type GraphNode, type WorkerBinding } from './agentGraphValidation';
 import type { GraphScope, StoredGraph } from './agentGraph';
+import { ownsTaskScope } from './agentGraph';
 import { findAgentState, listAgentStates } from './channel';
 import { isLocalServiceRequest } from './localServiceRequest';
 import { provider } from './providers/registry';
@@ -61,6 +62,10 @@ function resolveAgentScope(state: SessionState, graph: StoredGraph, archived: Re
   }
   const own = eligibleWorker(node);
   if (own) return { status: 'verified', sessionId: id, company: own.scope.company, role: own.role, goal: own.scope.goal };
+  const task = bindings.get(id);
+  if (task && ownsTaskScope(task.scope, graph, { id, providerId: state.selection.providerId, workspace: state.workspaceDir })) {
+    return { status: 'verified', sessionId: id, company: task.scope.company, role: 'orchestrator', goal: task.scope.goal };
+  }
   if (bindings.has(id) || node.role !== 'orchestrator') return unknownScope;
 
   const supported = new Set<GraphScope>();

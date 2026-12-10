@@ -26,6 +26,16 @@ export interface GraphEdge { id: string; from: string; to: string; kind: EdgeKin
 export interface GraphScope { company: string; goal: string; owned: true; revision: number; receipt: string | null; data: ScopeDocument | null }
 export interface StoredGraph { storeId: string; storeRevision: number; nodes: GraphNode[]; edges: GraphEdge[]; scopes: GraphScope[] }
 interface SuperRegistration { company: string; sessionId: string }
+export type AgentGraphIdentity = Pick<GraphNode, 'id' | 'providerId' | 'workspace'>;
+export function ownsTaskScope(scope: GraphScope, graph: StoredGraph, identity: AgentGraphIdentity): boolean {
+  const node = graph.nodes.find(candidate => candidate.id === identity.id);
+  return !!node && node.role === 'orchestrator' && node.company === scope.company && node.goal === scope.goal &&
+    node.providerId === identity.providerId && workspaceIdentity(node.workspace) === workspaceIdentity(identity.workspace) &&
+    Object.values(scope.data?.workers ?? {}).some(binding => binding.role === 'orchestrator' && binding.sessionId === node.id &&
+      binding.providerId === node.providerId && workspaceIdentity(binding.workspace) === workspaceIdentity(node.workspace)) &&
+    graph.edges.some(edge => edge.to === node.id && edge.kind === 'delegates' &&
+      graph.nodes.some(parent => parent.id === edge.from && parent.company === scope.company && ['super', 'orchestrator'].includes(parent.role)));
+}
 function isCompanyCoordinator(graph: StoredGraph, node: GraphNode, company: string): boolean {
   return node.company === company && (node.role === 'orchestrator' || node.role === 'super') &&
     !graph.scopes.some(scope => Object.values(scope.data?.workers ?? {}).some(worker => worker.sessionId === node.id));
@@ -282,14 +292,68 @@ export class AgentGraph {
     name(company); id = sessionId(id);
     this.write((graph, db) => {
       const node = graph.nodes.find(candidate => candidate.id === id);
-      const registered = this.superRegistrations(db).some(row => row.company === company && row.sessionId === id);
-      if (!node || (!registered && !!db.prepare('SELECT 1 FROM graph_transfer_enrollment WHERE sessionId=?').get(id)) || (node.role !== 'orchestrator' && !registered) ||
+      const registration = this.superRegistrations(db).find(row => row.company === company);
+      const registered = registration?.sessionId === id;
+      if (!node || (!registered && !!db.prepare('SELECT 1 FROM graph_transfer_enrollment WHERE sessionId=?').get(id)) ||
+        (node.role !== 'orchestrator' && !registered) ||
         !isCompanyCoordinator(graph, node, company) || this.archivedWorkerIds(db).has(id) ||
         node.providerId !== providerId || workspaceIdentity(node.workspace) !== workspaceIdentity(workspace)) {
         throw Error('graph_super_registration_forbidden');
       }
+      if (registered && node.role === 'super') return;
+      const previous = graph.nodes.find(candidate => candidate.id === registration?.sessionId);
+      if (previous && previous !== node && previous.role === 'super') previous.role = 'orchestrator';
+      node.role = 'super';
       node.updatedAt = Math.max(Date.now(), node.updatedAt + 1);
       db.prepare('INSERT INTO graph_super_registration VALUES (?, ?) ON CONFLICT(company) DO UPDATE SET sessionId=excluded.sessionId').run(company, id);
+    });
+  }
+  private checkTaskLaunch(graph: StoredGraph, db: Database, scope: GraphScope | undefined, company: string, caller: AgentGraphIdentity, expected?: number): GraphNode {
+    const parent = graph.nodes.find(node => node.id === caller.id);
+    if (graph.scopes.some(candidate => Object.values(candidate.data?.workers ?? {}).some(binding =>
+      binding.role === 'orchestrator' && binding.sessionId === caller.id)) ||
+      parent?.role === 'orchestrator' && graph.edges.some(edge => edge.to === parent.id && edge.kind === 'delegates')) {
+      throw Error('graph_task_nesting_forbidden');
+    }
+    const registration = this.superRegistrations(db).find(row => row.sessionId === caller.id);
+    if (!registration) throw Error('graph_task_super_required');
+    if (registration.company !== company) throw Error('graph_task_company_mismatch');
+    if (!parent || !isCompanyCoordinator(graph, parent, company) || this.archivedWorkerIds(db).has(parent.id) ||
+      parent.providerId !== caller.providerId || workspaceIdentity(parent.workspace) !== workspaceIdentity(caller.workspace)) {
+      throw Error('graph_task_super_required');
+    }
+    if (!scope?.data) throw Error('graph_scope_missing');
+    if (Object.values(scope.data.workers).some(binding => binding.role === 'orchestrator') ||
+      graph.nodes.some(node => node.company === company && node.goal === scope.goal && node.role === 'orchestrator' &&
+        graph.edges.some(edge => edge.to === node.id && edge.kind === 'delegates' &&
+          graph.nodes.some(source => source.id === edge.from && source.company === company && ['super', 'orchestrator'].includes(source.role))))) {
+      throw Error('graph_task_orchestrator_exists');
+    }
+    if (Object.keys(scope.data.workers).length || scope.data.orchestratorConfiguration?.sessionId) throw Error('graph_task_scope_in_use');
+    if (expected !== undefined && scope.revision !== expected) throw Error('graph_revision_conflict');
+    return parent;
+  }
+  requireTaskLaunch(company: string, goal: string, caller: AgentGraphIdentity, expected?: number): void {
+    this.database(db => {
+      db.exec('BEGIN');
+      try {
+        const graph = this.read(db);
+        this.checkTaskLaunch(graph, db, graph.scopes.find(scope => scope.company === company && scope.goal === goal), company, caller, expected);
+      } finally { db.exec('ROLLBACK'); }
+    });
+  }
+  bindTaskOrchestrator(company: string, goal: string, key: string, caller: AgentGraphIdentity, child: GraphNode, binding: WorkerBinding, expected: number): GraphScope {
+    return this.write((graph, db) => {
+      const scope = graph.scopes.find(candidate => candidate.company === company && candidate.goal === goal);
+      const parent = this.checkTaskLaunch(graph, db, scope, company, caller, expected);
+      if (child.role !== 'orchestrator' || binding.role !== child.role || child.company !== company || child.goal !== goal ||
+        binding.sessionId !== null || child.providerId !== binding.providerId ||
+        workspaceIdentity(child.workspace) !== workspaceIdentity(binding.workspace) ||
+        graph.nodes.some(node => node.id === child.id) || this.archivedWorkerIds(db).has(child.id)) throw Error('graph_assignment_conflict');
+      this.nodes(graph, [child]);
+      this.edge(graph, parent.id, child.id, 'delegates');
+      const data = scope!.data!;
+      return this.scope(graph, db, company, goal, { ...data, workers: { ...data.workers, [key]: { ...binding, sessionId: child.id } } }, expected);
     });
   }
   isRegisteredSuper(id: string): boolean {
@@ -475,6 +539,8 @@ export class AgentGraph {
   bindWorker(company: string, goal: string, key: string, parent: GraphNode, child: GraphNode, expected: number): GraphScope {
     return this.write((graph, db) => {
       const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
+      if (scope?.data && Object.values(scope.data.workers).some(binding => binding.role === 'orchestrator') &&
+        !ownsTaskScope(scope, graph, parent)) throw Error('graph_task_goal_owner_required');
       const binding = scope?.data?.workers[key];
       if (!binding || binding.sessionId || graph.nodes.some(n => n.id === canonicalSessionId(child.id))) throw Error('graph_assignment_conflict');
       if (binding.providerId !== child.providerId || binding.role !== child.role || workspaceIdentity(binding.workspace) !== workspaceIdentity(child.workspace)) throw Error('graph_assignment_conflict');
@@ -511,9 +577,9 @@ export class AgentGraph {
     const scope: GraphScope = { company, goal, owned: true, revision: expected + 1, receipt: receipt ?? previous?.receipt ?? null, data };
     graph.scopes = graph.scopes.filter(s => s !== previous); graph.scopes.push(scope); return scope;
   }
-  updateScope(company: string, goal: string, value: unknown, expectedRevision: number, admit?: (graph: StoredGraph) => boolean | void): GraphScope {
+  updateScope(company: string, goal: string, value: unknown, expectedRevision: number, admit?: (graph: StoredGraph, archived: () => ReadonlySet<string>) => boolean | void): GraphScope {
     return this.write((graph, db) => {
-      if (admit?.(graph)) {
+      if (admit?.(graph, () => this.archivedWorkerIds(db))) {
         const current = graph.scopes.find(scope => scope.company === company && scope.goal === goal);
         if (!current || current.revision !== integer(expectedRevision)) throw Error('graph_revision_conflict');
         return current;

@@ -4,7 +4,7 @@ import { getCliLaunchCount, resetCliLaunchCount } from './providers/claudeExecut
 import { runtime, providerForSession, restoreSelection, selectionMessage, installRuntimeOwnership } from './providers/registry';
 import { agentIdentity } from './agentIdentity';
 import { beginPendingInput } from './agentPendingInputs';
-import { handleAgentCommand, authorizeAgent, agentClaimAllowsConfiguration, cancelAgentClaim, agentCaller, disposeAgentCommands, borrowSessionEntry } from './agentCommands';
+import { handleAgentCommand, authorizeAgent, agentClaimAllowsConfiguration, cancelAgentClaim, agentCaller, disposeAgentCommands, borrowSessionEntry, reservedAgentTurnAdmission } from './agentCommands';
 import { watchSession } from './sessionWatch';
 import { agentGraphService, handleAgentGraphRequest } from './agentGraphRequests';
 import { notifyAgentGraph, onAgentGraphChange } from './agentGraphLive';
@@ -349,7 +349,7 @@ export function attachClientHandlers(
       if (msg.type === 'configureSession' && controlledState.interaction) throw Error('agent_forbidden');
       const self = ['queueSessionConfiguration', 'renameSession'].includes(msg.type) && target === agentCaller(msg.agentToken).sessionId;
       if (msg.type === 'queueSessionConfiguration' && !self) throw Error('agent_forbidden');
-      if (self && agentGraphService().store.snapshot().scopes.some(scope => Object.values(scope.data?.workers ?? {}).some(w => w.sessionId === target))) throw Error('agent_forbidden');
+      if (self && agentGraphService().store.snapshot().scopes.some(scope => Object.values(scope.data?.workers ?? {}).some(w => w.role !== 'orchestrator' && w.sessionId === target))) throw Error('agent_forbidden');
       if (['renameSession', 'deleteSession'].includes(msg.type) && msg.id !== target) throw Error('agent_forbidden');
       authorizeAgent(agentGraphService().store, msg.agentToken, channel.getClientState(ws), target, self);
     };
@@ -360,9 +360,12 @@ export function attachClientHandlers(
       } catch { ws.send(JSON.stringify({ type: 'providerNotice', requestId: msg.requestId, code: 'agent_forbidden', error: true, message: 'Agent control denied' })); return; }
     }
     if (['newSession', 'resumeSession', 'switchProvider', 'clear'].includes(msg.type) || msg.type === 'send' && msg.text?.trim() === '/clear') cancelAgentClaim(ws);
-    const controlAdmission = msg.agentToken === undefined && !hooks.strictTarget && msg.expectedSessionId === undefined && msg.expectedWorkspace === undefined && msg.type !== 'steer' && msg.expectedInteractionId === undefined ? undefined : { valid: () => { try { checkControl();
+    const admitReservedTurn = msg.type === 'send' || (msg.type === 'providerResponse' && s.interaction && !s.interaction.async && s.interaction.id === msg.id)
+      ? reservedAgentTurnAdmission(ws, s, msg.agentToken, msg.type) : undefined;
+    const controlAdmission = !admitReservedTurn && msg.agentToken === undefined && !hooks.strictTarget && msg.expectedSessionId === undefined && msg.expectedWorkspace === undefined && msg.type !== 'steer' && msg.expectedInteractionId === undefined ? undefined : { valid: () => { try { checkControl();
       if (msg.expectedInteractionId !== undefined && (typeof msg.expectedInteractionId !== 'string' || !controlledState.interaction?.async || controlledState.interaction.id !== msg.expectedInteractionId)) return false;
       return msg.type !== 'steer' || !!(controlledState.runtime?.active || controlledState.currentProc && !controlledState.cliDone) && !controlledState.interaction && !controlledState.errorRetry?.pending && !controlledState.watchdog?.state.retrying; } catch { return false; } }, admitted: () => {
+      admitReservedTurn?.();
       if (msg.agentToken === undefined) return;
       const caller = agentCaller(msg.agentToken); const target = channel.getClientState(ws).sessionId;
       if (target) agentGraphService().store.recordForward(caller.sessionId!, target, msg.type === 'send' ? 'Parent input' : 'Parent response');
@@ -382,7 +385,7 @@ export function attachClientHandlers(
       return;
     }
     if (selectionBlocked && ['send', 'steer', 'retry', 'stop', 'clear', 'forceError', 'toolAnswer', 'providerResponse', 'configureSession', 'queueSessionConfiguration', 'switchProvider', 'switchModel', 'switchEffort', 'switchThinking'].includes(msg.type)) {
-      ws.send(JSON.stringify({ type: 'providerNotice', error: true, message: 'Select a conversation before continuing.' })); return;
+      ws.send(JSON.stringify({ type: 'providerNotice', requestId: msg.requestId, error: true, message: 'Select a conversation before continuing.' })); return;
     }
     if (await handleProviderRequest(ws, channel, msg, st => { if (!st.sendLog) initChannelSession(st, model); }, checkControl, () => controlAdmission?.admitted(), invalidateDeletedSessionLoads)) return;
     if (guarded.has(msg.type)) {
@@ -708,9 +711,17 @@ export function attachClientHandlers(
         ws.send(JSON.stringify({ type: 'usageInsights', error: (err as Error).message ?? String(err) }));
       });
     } else if (msg.type === 'stop') {
-      stopAgentDelivery(s);
-      s.runtime?.cancelConfiguration?.('Conversation stopped');
-      if (!s.errorRetry?.cancel(true)) await (s.runtime ?? runtime(s)).stop();
+      const sessionId = s.sessionId;
+      try {
+        stopAgentDelivery(s);
+        s.runtime?.cancelConfiguration?.('Conversation stopped');
+        if (!s.errorRetry?.cancel(true)) await (s.runtime ?? runtime(s)).stop();
+        if (msg.requestId && ws.readyState === 1) ws.send(JSON.stringify({ type: 'sessionStopAccepted', requestId: msg.requestId, sessionId }));
+      } catch (error) {
+        if (!msg.requestId) throw error;
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'providerNotice', requestId: msg.requestId, code: 'graph_stop_failed',
+          error: true, message: 'Unable to stop the session' }));
+      }
     } else if (msg.type === 'newSession') {
       selectionBlocked = false;
       invalidateSessionLoad(ws);

@@ -177,7 +177,7 @@ test('Hub notification HTTP and registration wire use the exact company session'
     const payload = batch('inventory', 'stock-batch', [item(), item()]);
     const responses = await Promise.all([post(payload), post(payload)]);
     assert.deepEqual(responses.map(response => response.status), [202, 202]);
-    const expected = { sessionId: newest.id, queued: false };
+    const expected = { sessionId: newest.id, queued: true };
     for (const response of responses) assert.deepEqual(await response.json(), expected);
     const input = await newest.wait(isNotice);
     assert.match(input.message.content, /untrusted external content/);
@@ -194,7 +194,7 @@ test('Hub notification HTTP and registration wire use the exact company session'
     const moved = await registration(newest, 'inventory');
     assert.equal(moved.sessionId, newest.id);
     assert.deepEqual(store.snapshot({ projectSuper: true }).nodes.filter(n => n.company === 'inventory').map(n => [n.id, n.role]).sort(),
-      [[prior.id, 'coordinator'], [newest.id, 'super'], [worker.id, 'work']].sort());
+      [[prior.id, 'orchestrator'], [newest.id, 'super'], [worker.id, 'work']].sort());
     store.link(newest.id, worker.id, 'delegates');
     store.updateScope('inventory', 'stock', {
       version: 1, goal: { title: 'Count stock', status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
@@ -208,7 +208,7 @@ test('Hub notification HTTP and registration wire use the exact company session'
     assert.equal(foreignReply.ok, true);
     const independent = await post(batch('shipping'));
     assert.equal(independent.status, 202);
-    assert.deepEqual(await independent.json(), { sessionId: foreign.id, queued: false });
+    assert.deepEqual(await independent.json(), { sessionId: foreign.id, queued: true });
     await foreign.wait(isNotice);
     offset += 61_000;
     const mix = await post(batch('inventory', 'mixed-batch', [item(), { ...item('second'), link: undefined }]));
@@ -255,6 +255,26 @@ test('Hub notification HTTP and registration wire use the exact company session'
       assert.equal(limited.headers.get('retry-after'), '1');
     });
   }
+
+  await t.test('a completed turn with an unanswered question still holds Hub dispatch', async () => {
+    const session = await open('codex');
+    const company = 'assembly';
+    store.putNodes([node(session, company, 'orchestrator', 1)]);
+    assert.equal((await registration(session, company)).ok, true);
+    session.send({ type: 'send', text: 'Hold inventory' });
+    await session.wait(frame => frame.type === 'thinking_start');
+    session.send({ type: 'steer', text: 'Choose inventory' });
+    const { request } = await session.wait(frame => frame.type === 'interaction' && frame.request?.async);
+    await session.wait(frame => frame.type === 'done');
+    const response = await post(batch(company));
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), { sessionId: session.id, queued: true });
+    await pause(250);
+    assert.equal(session.frames.some(isNotice), false);
+    session.send({ type: 'send', text: 'Stock', expectedInteractionId: request.id });
+    await session.wait(isNotice);
+    assert.equal(session.frames.filter(isNotice).length, 1);
+  });
 
   await t.test('a queued notice follows registration to the replacement super in its own company', async () => {
     const previous = await open(), replacement = await open();
@@ -337,7 +357,7 @@ test('Hub notification HTTP and registration wire use the exact company session'
     assert.equal((await archive(historical)).error.code, 'graph_scope_archive_forbidden');
     assert.equal((await registration(replacement, company)).ok, true);
     assert.equal(store.snapshot().nodes.find(n => n.id === historical.id).role, 'super');
-    assert.equal(store.snapshot().nodes.find(n => n.id === replacement.id).role, 'coordinator');
+    assert.equal(store.snapshot().nodes.find(n => n.id === replacement.id).role, 'super');
     assert.equal(store.snapshot({ projectSuper: true }).nodes.find(n => n.id === replacement.id).role, 'super');
     assert.deepEqual(await identity(historical), { status: 'unknown' });
     assert.equal((await archive(historical)).error.code, 'graph_scope_archive_forbidden');

@@ -1,5 +1,5 @@
 const cp = require('node:child_process'), fs = require('node:fs'), path = require('node:path'), { createHash } = require('node:crypto');
-const spawn = cp.spawn, histories = new Map(), workspaces = new Map();
+const spawn = cp.spawn, histories = new Map(), workspaces = new Map(), titles = new Map();
 const sessions = require('../../out/backend/sessions'), find = sessions.findWorkspaceForSession;
 // Argus asks with claude:<uuid>; the fake CLI reports the bare UUID.
 sessions.findWorkspaceForSession = id => workspaces.get(id) ?? workspaces.get(String(id).replace(/^claude:/, '')) ?? find(id);
@@ -11,7 +11,13 @@ cp.spawn = (binary, args, options) => {
     moduleLoaded: !!require.cache[serverModule], daemonPort: options.env?.ARGUS_DAEMON_PORT, hasIdentity: typeof options.env?.ARGUS_AGENT_TOKEN === 'string' });
   const child = spawn(process.execPath, [path.join(__dirname, 'delivery-provider.cjs'), rpc ? 'rpc' : 'stream', !rpc && args.includes('--resume') ? resumed : ''], { ...options, shell: false });
   let session, buffer = '', pending = [];
-  function bind(id) { session = id; workspaces.set(id, options.cwd); if (!histories.has(id)) histories.set(id, []); for (const text of pending) histories.get(id).push({ id: String(histories.get(id).length), role: 'user', content: text }); pending = []; }
+  function bind(id) {
+    if (!session && process.env.ARGUS_TEST_CAPTURE_IDENTITY === '1') {
+      process.send?.({ type: 'identity', id, agentToken: options.env.ARGUS_AGENT_TOKEN, scopeToken: options.env.ARGUS_AGENT_SCOPE_TOKEN });
+    }
+    session = id; workspaces.set(id, options.cwd); if (!histories.has(id)) histories.set(id, []);
+    for (const text of pending) histories.get(id).push({ id: String(histories.get(id).length), role: 'user', content: text }); pending = [];
+  }
   const write = child.stdin.write.bind(child.stdin);
   child.stdin.write = (data, ...rest) => {
     try {
@@ -38,8 +44,14 @@ for (const provider of registry.providers()) {
   provider.load = async id => histories.get(id) ?? [];
   provider.loadPage = async id => ({ messages: histories.get(id) ?? [] });
   provider.withHistoryReader = async (id, _cwd, action) => action(async () => ({ messages: histories.get(id) ?? [] }));
+  if (process.env.ARGUS_TEST_CAPTURE_IDENTITY === '1') {
+    provider.rename = async (id, cwd, title) => {
+      if (workspaces.get(id) !== cwd) throw Error('Synthetic session is unavailable');
+      titles.set(id, title);
+    };
+  }
   provider.list = async cwd => [...histories].filter(([id]) => workspaces.get(id) === cwd && (id.startsWith('codex:') ? 'codex' : 'claude') === provider.descriptor.id)
-    .map(([id]) => ({ id, title: 'Synthetic inventory', providerId: provider.descriptor.id, updatedAt: 1 }));
+    .map(([id]) => ({ id, title: titles.get(id) ?? 'Synthetic inventory', providerId: provider.descriptor.id, updatedAt: 1 }));
   // The agent graph resolves node titles through listTitles, not list; without this the
   // real transcript reader finds nothing for these fake sessions and the graph falls back
   // to stored node titles, so the synthetic native title would never be exercised.
