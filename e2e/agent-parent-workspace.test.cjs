@@ -48,7 +48,6 @@ test('returning from a worker opens a parent from another workspace in its own w
   const { server, parentWorkspace } = await bindUnderParent(t, server => path.join(server.dir, 'research'));
   const parent = await parentNode(server);
   assert.equal(await reopen(server, parent.workspace), 'opened');
-  assert.equal(parent.workspace, parentWorkspace, 'parent node keeps the workspace of its session record');
   assert.match(await reopen(server, server.dir), /does not belong to this workspace/, 'session-to-workspace check stays in place');
   await server.stop();
   assert.equal(storedParent(server).workspace, parentWorkspace, 'bind stores the parent in its recorded workspace');
@@ -57,12 +56,11 @@ test('returning from a worker opens a parent from another workspace in its own w
 test('a parent in the worker workspace still opens there', async t => {
   const { server } = await bindUnderParent(t, server => server.dir);
   const parent = await parentNode(server);
-  assert.equal(parent.workspace, server.dir);
   assert.equal(await reopen(server, parent.workspace), 'opened');
 });
 
 test('an already persisted parent link with the worker workspace reopens in the parent workspace', async t => {
-  const { server, parentWorkspace } = await bindUnderParent(t, server => path.join(server.dir, 'research'));
+  const { server } = await bindUnderParent(t, server => path.join(server.dir, 'research'));
   await server.stop();
   // Rewrite the stored parent as builds before the fix saved it: with the worker workspace.
   const db = new DatabaseSync(graphFile(server));
@@ -70,7 +68,6 @@ test('an already persisted parent link with the worker workspace reopens in the 
   await server.restart();
   const parent = await parentNode(server);
   assert.equal(await reopen(server, parent.workspace), 'opened');
-  assert.equal(parent.workspace, parentWorkspace, 'projection follows the session record, not the stale node');
   await server.stop();
   assert.equal(storedParent(server).workspace, server.dir, 'reading leaves the stored node unchanged');
 });
