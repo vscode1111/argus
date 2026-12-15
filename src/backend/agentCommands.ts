@@ -500,7 +500,10 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         if (r.caller && currentScope?.data?.orchestratorConfiguration?.sessionId && currentScope.data.orchestratorConfiguration.sessionId !== r.caller.sessionId) throw Error('agent_forbidden');
         const previous = store.snapshot().nodes.find(n => n.id === parentId);
         const now = Date.now();
-        const parent: GraphNode = previous ?? { id: parentId, providerId: r.caller?.selection.providerId ?? String(msg.parentProviderId), role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? sessionRecord(parentId)?.cwd ?? state.workspaceDir, createdAt: now, updatedAt: now };
+        const parentProviderId = r.caller?.selection.providerId ?? String(msg.parentProviderId);
+        // A tokenless controller names a Codex parent by id only; Codex opens it only in its recorded cwd.
+        const recorded = !r.caller && parentProviderId === 'codex' ? sessionRecord(parentId)?.cwd : undefined;
+        const parent: GraphNode = previous ?? { id: parentId, providerId: parentProviderId, role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? recorded ?? state.workspaceDir, createdAt: now, updatedAt: now };
         const child: GraphNode = { id: state.sessionId, providerId: binding.providerId, role: binding.role, title: binding.title, company, goal, workspace: binding.workspace, createdAt: now, updatedAt: now };
         const bound = task
           ? store.bindTaskOrchestrator(company, goal, key, callerIdentity(taskCaller(r.caller, r.scopeToken)), child, binding, r.revision!)

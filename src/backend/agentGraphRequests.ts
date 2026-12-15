@@ -10,7 +10,6 @@ import { bounded, name, sessionId, choice, kinds, type EdgeKind } from './agentG
 import { listAgentStates, findAgentState } from './channel';
 import { onAgentGraphChange, projectAgentState } from './agentGraphLive';
 import { provider } from './providers/registry';
-import { records, sameWorkspace } from './providers/store';
 import { readSessionTotals, type SessionTotals } from './sessionStats';
 import { checkApprovalRelationshipMutation, hasApprovalHost } from './managedApproval';
 import { liveRelay } from './liveRelay';
@@ -18,15 +17,6 @@ import { liveRelay } from './liveRelay';
 interface Filter { company?: string; goal?: string }
 interface Revision { epoch: string; seq: number }
 type Snapshot = ReturnType<AgentGraphService['filter']>;
-// Codex opens a session only in its recorded cwd. Earlier tokenless binds stored the worker
-// workspace on a new Codex parent node, so show such nodes in the recorded workspace.
-function recordedWorkspaces(graph: StoredGraph): StoredGraph {
-  const cwd = new Map(records().map(record => [record.id, record.cwd]));
-  return { ...graph, nodes: graph.nodes.map(node => {
-    const recorded = node.id.startsWith('codex:') ? cwd.get(node.id) : undefined;
-    return recorded && !sameWorkspace(recorded, node.workspace) ? { ...node, workspace: recorded } : node;
-  }) };
-}
 const subscribersLimit = 256;
 export class AgentGraphService {
   private stored: StoredGraph;
@@ -41,8 +31,8 @@ export class AgentGraphService {
   private refreshing?: Promise<Snapshot>;
   constructor(readonly store: AgentGraph, private states = listAgentStates,
     private readTitles = (providerId: string, workspace: string, ids: readonly string[]) => provider(providerId).listTitles(workspace, ids)) {
-    this.stored = recordedWorkspaces(store.snapshot({ projectSuper: true }));
-    this.unsubscribe = [store.onChange(() => { this.stored = recordedWorkspaces(store.snapshot({ projectSuper: true })); this.schedule(); }), onAgentGraphChange((state, event) => {
+    this.stored = store.snapshot({ projectSuper: true });
+    this.unsubscribe = [store.onChange(() => { this.stored = store.snapshot({ projectSuper: true }); this.schedule(); }), onAgentGraphChange((state, event) => {
       if (state?.sessionId && (event?.type === 'done' || event?.type === 'error' || event?.type === 'interaction' && event.request)
         && this.stored.edges.some(e => e.to === state.sessionId && e.forward?.awaitingReply)) store.resolveForward(state.sessionId);
       if (event?.type === 'sessionRenamed' && typeof event.id === 'string') {
