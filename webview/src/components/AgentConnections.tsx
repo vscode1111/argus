@@ -2,6 +2,8 @@ import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { GraphNode, GraphView } from '../hooks/useAgentGraph';
 import { useEscapeKey } from '../hooks/useEscapeKey';
+import { useWebviewMessage } from '../hooks/useWebviewMessage';
+import { postMessage } from '../vscode';
 import { agentStatus, statusIcon } from '../utils/agentPresentation';
 import styles from './AgentConnections.module.css';
 import action from './shared/actionButton.module.css';
@@ -117,8 +119,8 @@ function useChildList(sessionId: string | null, height: number | null) {
 }
 const MIN_LIST_HEIGHT = 44;
 
-interface Props { graph: GraphView; sessionId: string | null; visible: boolean; toggleHost: HTMLElement | null; onOpenSession(workspace: string, id: string): void }
-export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpenSession }: Props) {
+interface Props { graph: GraphView; sessionId: string | null; visible: boolean; toggleHost: HTMLElement | null; onOpenSession(workspace: string, id: string): void; selectionPending(): boolean }
+export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpenSession, selectionPending }: Props) {
   const [listHeight, setListHeight] = useState<number | null>(null);
   const listElement = useRef<HTMLDivElement | null>(null);
   const measurement = useRef<ResizeObserver | null>(null);
@@ -137,10 +139,33 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   // Any other current session releases the pin; the null gap while a session loads does not.
   if (sessionId && openFor && openFor !== sessionId) setOpenFor(null);
   const expanded = !!sessionId && openFor === sessionId;
+  // A Codex session opens only in its recorded workspace, which a stored parent link may lack: earlier
+  // tokenless binds stored the worker's, and the record can be saved after the bind. So a Codex parent
+  // is looked up by id when followed, as Session History does, and opens only for a matching reply.
+  const parentLookup = useRef<{ from: string; id: string } | null>(null);
+  const [unavailable, setUnavailable] = useState<{ from: string; id: string } | null>(null);
   const go = (workspace: string, id: string) => {
+    parentLookup.current = null;
     if (expanded) setOpenFor(id);
     onOpenSession(workspace, id);
   };
+  const lookUpParent = (id: string) => {
+    if (!sessionId) return;
+    parentLookup.current = { from: sessionId, id };
+    setUnavailable(null);
+    postMessage({ type: 'findSession', id });
+  };
+  const goParent = (node: GraphNode) => node.providerId === 'codex' ? lookUpParent(node.id) : go(node.workspace, node.id);
+  useWebviewMessage(e => {
+    const pending = parentLookup.current;
+    if (e.data?.type !== 'sessionFound' || !pending || e.data.query !== pending.id) return;
+    parentLookup.current = null;
+    // Another selection started since (a new chat, another session or workspace): drop the reply.
+    if (pending.from !== sessionId || selectionPending()) return;
+    const session = e.data.session;
+    if (session?.id === pending.id && typeof session.workspacePath === 'string') go(session.workspacePath, pending.id);
+    else setUnavailable(pending);
+  });
   const listRef = useChildList(sessionId, listHeight);
   const bindList = useCallback((element: HTMLDivElement | null) => {
     measurement.current?.disconnect(); measurement.current = null; listElement.current = element; listRef(element);
@@ -152,7 +177,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   const parentNodes = snapshot?.nodes.filter(node => parents.has(node.id)) ?? [];
   useEscapeKey(() => {
     const parent = parentNodes[0];
-    if (parent) go(parent.workspace, parent.id);
+    if (parent) goParent(parent);
   }, { fallback: true });
   if (!sessionId || !visible) return null;
   const children = new Set(snapshot?.edges.filter(e => e.kind !== 'peer' && e.from === sessionId).map(e => e.to));
@@ -168,7 +193,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     <span aria-hidden="true">{expanded ? '▾' : '▸'} 🤖</span>{' '}
     <span className={runningCount > 0 ? styles.runningCount : undefined}>{runningCount}/{children.size}</span>
   </button>;
-  const link = (node: GraphNode) => <button type="button" key={node.id} className={styles.session} data-status={node.status ?? 'unknown'} onClick={() => go(node.workspace, node.id)}>
+  const link = (node: GraphNode) => <button type="button" key={node.id} className={styles.session} data-status={node.status ?? 'unknown'} onClick={() => parents.has(node.id) ? goParent(node) : go(node.workspace, node.id)}>
     <span className={styles.title}>
       <ProviderIcon providerId={node.providerId} label size={13} className={styles.provider}
         title={(node.activeSelection ?? node.selected)?.model || 'Model unknown'} />
@@ -187,7 +212,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   const parentChip = (node: GraphNode) => {
     const last = node.lastEventSummary && lastEventLabel(node.lastEventSummary);
     return <button type="button" key={node.id} className={`${styles.session} ${styles.parentChip}`} data-status={node.status ?? 'unknown'}
-      title={[node.title || 'Untitled session', last].filter(Boolean).join('\n')} onClick={() => go(node.workspace, node.id)}>
+      title={[node.title || 'Untitled session', last].filter(Boolean).join('\n')} onClick={() => goParent(node)}>
       <ProviderIcon providerId={node.providerId} label size={13} className={styles.provider}
         title={(node.activeSelection ?? node.selected)?.model || 'Model unknown'} />
       <span className={styles.parentTitle}>{node.title || 'Untitled session'}</span>
@@ -200,6 +225,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     <title>Parents</title>
     <path d="M7 8l5-5 5 5M12 3v10m-6 8v-4h12v4m-6-8v4" />
   </svg>;
+  const missingParent = unavailable?.from === sessionId ? unavailable.id : null;
   const headerItems = <>
     {parents.size > 0 && <div className={styles.headerParents} role="group" aria-label="Parent sessions">{parentNodes.map(parentChip)}</div>}
     {toggle}
@@ -207,10 +233,11 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   return <>
     {toggleHost && createPortal(headerItems, toggleHost)}
     <section className={`${styles.panel} ${hasAgents && expanded && children.size > 0 ? styles.resizablePanel : ''}`} aria-label="Linked sessions" aria-live="polite"
-      hidden={!!toggleHost && !!snapshot && (!hasAgents || !expanded) && !loading && !error}>
+      hidden={!!toggleHost && !!snapshot && (!hasAgents || !expanded) && !loading && !error && !missingParent}>
     {loading && <span role="status">Loading linked sessions…</span>}
     {!snapshot && !loading && !error && <span role="status">Waiting for connection…</span>}
     {error && <div className={styles.error}><span role="alert">{error}</span><button className={`${action.button} ${action.secondary}`} type="button" aria-label="Retry linked sessions" onClick={graph.refresh}>Retry</button></div>}
+    {missingParent && <div className={styles.error}><span role="alert">Parent session is not available: its workspace is not recorded yet.</span><button className={`${action.button} ${action.secondary}`} type="button" aria-label="Retry parent session" onClick={() => lookUpParent(missingParent)}>Retry</button></div>}
     {!toggleHost && parents.size > 0 && <div className={styles.parents}>{parentsIcon}{parentNodes.map(link)}</div>}
     {!toggleHost && toggle}
     {hasAgents && <div id={listId} className={styles.listContainer} hidden={!expanded}>

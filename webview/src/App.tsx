@@ -783,7 +783,7 @@ function AppInner() {
         )}
         <div className={showSessionBar ? 'chatPane sessionBarExpanded' : 'chatPane'}>
           {topRightActions}
-          <AgentConnections graph={graph} sessionId={loadingSession ? null : sessionId} visible={showSessionBar} toggleHost={agentToggleHost} onOpenSession={resumeWorkspaceSession} />
+          <AgentConnections graph={graph} sessionId={loadingSession ? null : sessionId} visible={showSessionBar} toggleHost={agentToggleHost} onOpenSession={resumeWorkspaceSession} selectionPending={() => !!pendingSessionId.current || newSessionPending.current} />
           <div className="transcriptRegion" ref={element => { if (element) element.inert = loadingSession; }}><TranscriptTarget.Provider value={transcriptTarget}><MarkdownBreaksContext.Provider value={hardLineBreaks}>
             <MessageList ref={messageListRef} messages={state.messages} streaming={state.streaming} login={state.login} logCount={state.logs.length} historySessionId={state.historySessionId} historyBefore={state.historyBefore} historyRevision={state.historyRevision} onLoadEarlier={(id, before, revision, prefetch) => postMessage({ type: 'loadEarlier', id, before, revision, prefetch })} />
           </MarkdownBreaksContext.Provider>{state.interaction && !state.interaction.sourceToolId && !loadingSession && <div className="transcriptPrompt"><ProviderInteraction key={`${sessionId}:${state.interaction.id}`} request={state.interaction} sessionId={sessionId} workspace={state.workspacePath} /></div>}</TranscriptTarget.Provider></div>
