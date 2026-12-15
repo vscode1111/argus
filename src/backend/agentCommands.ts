@@ -17,7 +17,7 @@ import { TransferRefusal } from './agentTransferOperator';
 import type { TargetObservation } from './agentTransferTargetProof';
 import { name, bounded, scopeDocument, worker, workerLaunch, integer, type WorkerBinding } from './agentGraphValidation';
 import { onAgentGraphChange } from './agentGraphLive';
-import { sameWorkspace } from './providers/store';
+import { sameWorkspace, sessionRecord } from './providers/store';
 
 interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; slotClaimId?: string; checkSlot?: () => void; slotBinding?: WorkerBinding; inputRequested?: boolean; revision?: number; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
 function legacyScope(scope: GraphScope | null | undefined) {
@@ -500,7 +500,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         if (r.caller && currentScope?.data?.orchestratorConfiguration?.sessionId && currentScope.data.orchestratorConfiguration.sessionId !== r.caller.sessionId) throw Error('agent_forbidden');
         const previous = store.snapshot().nodes.find(n => n.id === parentId);
         const now = Date.now();
-        const parent: GraphNode = previous ?? { id: parentId, providerId: r.caller?.selection.providerId ?? String(msg.parentProviderId), role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? state.workspaceDir, createdAt: now, updatedAt: now };
+        const parent: GraphNode = previous ?? { id: parentId, providerId: r.caller?.selection.providerId ?? String(msg.parentProviderId), role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? sessionRecord(parentId)?.cwd ?? state.workspaceDir, createdAt: now, updatedAt: now };
         const child: GraphNode = { id: state.sessionId, providerId: binding.providerId, role: binding.role, title: binding.title, company, goal, workspace: binding.workspace, createdAt: now, updatedAt: now };
         const bound = task
           ? store.bindTaskOrchestrator(company, goal, key, callerIdentity(taskCaller(r.caller, r.scopeToken)), child, binding, r.revision!)
