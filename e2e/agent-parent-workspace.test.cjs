@@ -33,13 +33,26 @@ async function bindWorker(server, { parent = parentId, parentProviderId = 'codex
   await client.wait(f => f.type === 'done');
   return registration.sessionId;
 }
+// One after hook runs every cleanup step (a throwing hook skips the later ones) and fails the test naming the
+// step, so a teardown failure stays red and is told apart from an assertion or a navigation timeout.
+function cleanup(t) {
+  const steps = [];
+  t.after(async () => {
+    const failures = [];
+    for (const [name, step] of steps.reverse()) try { await step(); } catch (error) { failures.push(`${name}: ${error.message}`); }
+    if (failures.length) throw new Error(`cleanup hook failed (not a test assertion): ${failures.join('; ')}`);
+  });
+  return (name, step) => steps.push([name, step]);
+}
 async function bindUnderParent(t, records = () => [], options) {
   const server = await privateQuestionServer({ providerPreload: path.join(__dirname, 'fixtures/workspace-guard-spawn.cjs') });
-  t.after(() => server.close());
+  const after = cleanup(t);
+  // A failed stop skips the fixture's directory removal, so remove it here as well before reporting.
+  after('private server close', () => server.close().catch(error => { fs.rmSync(server.dir, { recursive: true, force: true, maxRetries: 5 }); throw error; }));
   const research = path.join(server.dir, 'research'); fs.mkdirSync(research, { recursive: true });
   writeCatalog(server, records(server, research));
   const workerId = await bindWorker(server, options);
-  return { server, research, workerId, graphFile: path.join(server.dir, 'graph.sqlite') };
+  return { server, research, workerId, graphFile: path.join(server.dir, 'graph.sqlite'), after };
 }
 async function graph(server) {
   const client = await server.connect();
@@ -133,7 +146,7 @@ test('a tokenless non-Codex parent keeps the worker workspace even with a sessio
 
 test('a token-bearing Codex parent stays in its own live workspace over its session record', async t => {
   const server = await privateQuestionServer({ providerPreload: path.join(__dirname, 'fixtures/workspace-guard-spawn.cjs'), captureIdentity: true });
-  t.after(() => server.close());
+  cleanup(t)('private server close', () => server.close());
   const live = path.join(server.dir, 'research'), owner = await server.connect(live);
   assert.equal((await request(owner, { type: 'configureSession', requestId: 'parent-configure', providerId: 'codex', model: 'inventory-model', effort: 'low' })).selection.providerId, 'codex');
   owner.send({ type: 'send', text: 'Prepare inventory' });
@@ -150,10 +163,10 @@ test('a token-bearing Codex parent stays in its own live workspace over its sess
 // what the page sends, can hold server frames back and can inject graph deltas.
 async function parentPage(t, records) {
   assert.ok(fs.existsSync(path.join(__dirname, '../media/webview.js')), 'build the webview first (yarn build)');
-  const { server, research, workerId } = await bindUnderParent(t, records);
+  const { server, research, workerId, after } = await bindUnderParent(t, records);
   const { chromium } = require(require.resolve('@playwright/test', { paths: [path.join(__dirname, '..')] }));
   const browser = await chromium.launch({ executablePath: process.env.ARGUS_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
-  t.after(() => browser.close());
+  after('browser close', () => browser.close());
   const page = await browser.newPage(), base = `http://127.0.0.1:${server.info.port}`;
   const view = { page, server, research, workerId, loaded: [], sent: [], received: [], held: [], hold: null, graph: null, frozen: false, inject: null };
   await page.routeWebSocket(/\/agent\?/, socket => {
@@ -176,8 +189,17 @@ async function parentPage(t, records) {
   });
   view.until = async (check, label, timeout = 8000) => {
     const end = Date.now() + timeout;
-    while (!await check()) { assert.ok(Date.now() < end, label); await new Promise(resolve => setTimeout(resolve, 25)); }
+    while (!await check()) { assert.ok(Date.now() < end, `${label} (timed out after ${timeout / 1000} s) ${view.report()}`); await new Promise(resolve => setTimeout(resolve, 25)); }
   };
+  // On a failure: the first error frame, the lookups and their replies, the resumes with their socket
+  // workspace and the loaded ids since the worker was opened.
+  const isError = frame => frame.type === 'error' || frame.error === true;
+  view.errors = () => view.received.filter(isError);
+  view.report = () => JSON.stringify({ at: view.at(), firstError: view.errors()[0] ?? null,
+    lookups: view.lookups().map(({ id, requestId, dir }) => ({ id, requestId, dir })),
+    replies: view.received.filter(frame => frame.type === 'sessionFound').map(({ requestId, query, session }) => ({ requestId, query, found: session?.id ?? null, workspace: session?.workspacePath })),
+    resumes: view.sent.filter(frame => frame.type === 'resumeSession').map(({ id, selectionRequestId, dir }) => ({ id, selectionRequestId, dir })),
+    loaded: view.loaded });
   view.settle = () => new Promise(resolve => setTimeout(resolve, 500));
   view.at = () => { const url = new URL(page.url()); return { dir: url.searchParams.get('dir'), session: url.searchParams.get('session') }; };
   view.chip = name => page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', name && { name });
@@ -194,25 +216,34 @@ async function parentPage(t, records) {
   view.holdLookup = ordered => { view.hold = frame => !view.held.length ? frame.type === 'sessionFound' : ordered; };
   view.heldFrame = type => view.held.some(entry => entry.frame.type === type);
   view.release = () => { view.hold = null; view.held.splice(0).forEach(entry => entry.deliver()); };
-  view.graphDelta = (upsert, remove = {}) => {
+  // A delta chained on the last delivered revision; injected on the page socket unless the caller delivers it.
+  view.graphDelta = (upsert, remove = {}, inject = true) => {
     const revision = view.graph.revision, next = { ...revision, seq: revision.seq + 1 };
     view.frozen = true; view.graph = { ...view.graph, revision: next };
-    view.inject({ type: 'agentGraph', baseRevision: revision, revision: next, upsert: { nodes: [], edges: [], scopes: [], ...upsert }, remove: { nodes: [], edges: [], scopes: [], ...remove } });
+    const delta = { type: 'agentGraph', baseRevision: revision, revision: next, upsert: { nodes: [], edges: [], scopes: [], ...upsert }, remove: { nodes: [], edges: [], scopes: [], ...remove } };
+    if (inject) view.inject(delta);
+    return delta;
   };
   // What a transfer does to the worker's delegates edge (agentGraph.ts): the parent edge is replaced.
-  view.replaceParent = async () => {
-    const replacement = { ...view.graph.nodes.find(node => node.id === parentId), id: 'codex:99999999-2222-7333-8444-555555555555', title: 'Replacement parent' };
+  view.replacement = 'codex:99999999-2222-7333-8444-555555555555';
+  view.replaceParent = async ({ wait = true, inject = true } = {}) => {
+    const replacement = { ...view.graph.nodes.find(node => node.id === parentId), id: view.replacement, title: 'Replacement parent' };
     const edge = from => JSON.stringify(['delegates', from, workerId]);
-    view.graphDelta({ nodes: [replacement], edges: [{ id: edge(replacement.id), from: replacement.id, to: workerId, kind: 'delegates', createdAt: 2, forward: null, reverse: null }] }, { edges: [edge(parentId)] });
-    await view.until(async () => await view.chip().count() === 1 && await view.chip('Replacement parent').count() === 1, 'the replacement parent chip is shown');
+    const delta = view.graphDelta({ nodes: [replacement], edges: [{ id: edge(replacement.id), from: replacement.id, to: workerId, kind: 'delegates', createdAt: 2, forward: null, reverse: null }] }, { edges: [edge(parentId)] }, inject);
+    if (wait) await view.until(async () => await view.chip().count() === 1 && await view.chip('Replacement parent').count() === 1, 'the replacement parent chip is shown');
+    return delta;
   };
+  // The 15 s bound covers a cross-workspace reconnect and load; a pass still requires exactly one resume
+  // and no error frame, so slowness that recovers is not hidden.
   view.openedParent = async label => {
     await view.until(() => view.at().dir?.toLowerCase() === research.toLowerCase() && view.at().session === parentId && view.loaded.includes(parentId), label, 15000);
-    assert.equal(view.resumed().at(-1).dir.toLowerCase(), research.toLowerCase(), 'the parent is resumed on a socket in its recorded workspace');
+    assert.equal(view.resumed().length, 1, `${label}: exactly one parent resume ${view.report()}`);
+    assert.equal(view.resumed()[0].dir.toLowerCase(), research.toLowerCase(), 'the parent is resumed on a socket in its recorded workspace');
+    assert.deepEqual(view.errors(), [], `${label}: no error frames ${view.report()}`);
   };
   view.stayed = async label => {
     await view.settle();
-    assert.deepEqual(view.resumed(), [], label);
+    assert.deepEqual(view.resumed(), [], `${label} ${view.report()}`);
     assert.equal(view.loaded.includes(parentId), false, label);
     assert.equal(view.at().dir, server.dir, label);
   };
@@ -239,7 +270,7 @@ test('the parent chip and Escape open a Codex parent through its record, ignorin
   for (const ordered of [false, true]) {
     await view.openWorker(); view.holdLookup(ordered);
     await view.chip().click();
-    await view.until(() => view.held.length === 1, 'the parent lookup was sent');
+    await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup was sent');
     await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'sessionFound', query: 'codex:another', session: { id: 'codex:another', workspacePath: 'C:\\another' } } })));
     await page.getByRole('button', { name: 'New chat' }).click();
     await view.until(() => ordered ? view.heldFrame('clear') : view.at().session !== workerId, 'the new chat replaced the worker selection');
@@ -255,7 +286,7 @@ test('a second click on the same parent after a held miss opens it without a thi
     writeCatalog(server, []);
     await view.openWorker(); view.holdLookup(ordered);
     await view.chip().click();
-    await view.until(() => view.held.length === 1, 'the first lookup reply (a miss) is held');
+    await view.until(() => view.heldFrame('sessionFound'), 'the first lookup reply (a miss) is held');
     writeCatalog(server, [parentRecord(research)]);
     await view.chip().click();
     if (ordered) { await view.until(() => view.held.filter(entry => entry.frame.type === 'sessionFound').length === 2, 'the second reply is held behind the first'); view.release(); }
@@ -273,7 +304,7 @@ test('a lookup held through a completed refresh of the same session is dropped',
   for (const ordered of [false, true]) {
     await view.openWorker(); view.holdLookup(ordered);
     await view.chip().click();
-    await view.until(() => view.held.length === 1, 'the parent lookup reply is held');
+    await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup reply is held');
     await page.getByRole('button', { name: 'Refresh current session' }).click();
     if (ordered) { await view.until(() => view.heldFrame('sessionLoaded'), 'the refresh reply is held behind the lookup'); view.release(); }
     await view.until(async () => view.loaded.includes(workerId) && await view.chip().count() === 1, 'the refresh reloads the worker');
@@ -289,7 +320,7 @@ test('a lookup sent before /clear is dropped', { timeout: 90000 }, async t => {
   for (const ordered of [true, false]) {
     await view.openWorker(); view.holdLookup(ordered);
     await view.chip().click();
-    await view.until(() => view.held.length === 1, 'the parent lookup reply is held');
+    await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup reply is held');
     await page.locator('textarea').fill('/clear '); // the trailing space closes the command menu; send trims it
     await page.locator('textarea').press('Enter');
     await view.until(() => view.sent.some(frame => frame.type === 'send' && frame.text === '/clear'), '/clear was sent');
@@ -299,11 +330,96 @@ test('a lookup sent before /clear is dropped', { timeout: 90000 }, async t => {
   }
 });
 
-test('a replaced parent edge drops a held lookup and an earlier miss, and a title change does not', { timeout: 90000 }, async t => {
+// Review round 3, the other actions that open a new conversation: they drop a pending lookup when taken,
+// before the server's clear exists. Each runs with the lookup reply released first, right after the action,
+// and with the server's clear held behind it and everything released in order.
+test("an error's New session, a provider switch and the host's New session drop a pending parent lookup", { timeout: 150000 }, async t => {
+  const view = await parentPage(t, (_server, research) => [parentRecord(research)]), { page } = view;
+  const actions = {
+    'New session': async () => {
+      await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'error', text: 'The session could not be resumed.', errorKind: 'session' } })));
+      await page.getByRole('button', { name: 'New session', exact: true }).click();
+      return 'newSession';
+    },
+    'provider switch': async () => {
+      await page.getByRole('button', { name: 'Choose provider and model' }).click();
+      await page.getByRole('button', { name: 'Provider', exact: true }).click();
+      await page.getByRole('option', { name: /codex/i }).click();
+      return 'switchProvider';
+    },
+  };
+  for (const [name, act] of Object.entries(actions)) for (const replyFirst of [true, false]) {
+    await view.openWorker();
+    // Hold the lookup reply and every later frame except the provider list the dialog needs.
+    view.hold = frame => view.held.length ? frame.type !== 'providers' : frame.type === 'sessionFound';
+    await view.chip().click();
+    await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup reply is held');
+    const type = await act();
+    await view.until(() => view.sent.some(frame => frame.type === type), `${name} was sent`);
+    if (!replyFirst) await view.until(() => view.heldFrame('clear'), "the server's clear is held behind the lookup reply");
+    assert.equal(view.held[0].frame.type, 'sessionFound', 'the lookup reply is released first');
+    view.release();
+    await view.stayed(`${name}, ${replyFirst ? 'reply released before the server clear' : 'replies released in server order'}: the parent is not resumed`);
+    assert.equal(await view.unavailable().count(), 0);
+  }
+  // The VS Code host's New session (ChatPanel.newSession) posts newSession, which chat.html forwards to the
+  // server, and then its own clear. Here the page gets those two host messages directly (chat.html is not
+  // loaded in the browser), with the lookup reply received between them or after them.
+  const host = type => page.evaluate(type => window.dispatchEvent(new MessageEvent('message', { data: { type } })), type);
+  for (const between of [true, false]) {
+    await view.openWorker(); view.holdLookup(false);
+    await page.evaluate(() => { window.lookupReplies = 0; window.addEventListener('message', ({ data }) => { if (data?.type === 'sessionFound') window.lookupReplies++; }); });
+    await view.chip().click();
+    await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup reply is held');
+    await host('newSession');
+    if (between) { view.release(); await view.until(() => page.evaluate(() => window.lookupReplies === 1), 'the page received the reply'); }
+    await host('clear');
+    view.release();
+    await view.stayed(`VS Code host New session, reply ${between ? 'between its newSession and clear' : 'after both'}: the parent is not resumed`);
+  }
+});
+
+test('a replaced parent edge drops a held lookup and an earlier miss, and a title change does not', { timeout: 120000 }, async t => {
   const view = await parentPage(t, (_server, research) => [parentRecord(research)]), { page, server, research } = view;
+  // Review round 3: the replacing delta and the held reply arrive back to back on the page socket, with no
+  // render between them. A page listener records the order in which the page received them.
+  await view.openWorker(); view.holdLookup(false);
+  await page.evaluate(() => {
+    window.parentReceipts = [];
+    window.addEventListener('message', ({ data }) => {
+      if (data?.type === 'agentGraph' && data.upsert) window.parentReceipts.push({ type: 'agentGraph', from: data.upsert.edges.map(edge => edge.from) });
+      if (data?.type === 'sessionFound') window.parentReceipts.push({ type: 'sessionFound', found: data.session?.id ?? null });
+    });
+  });
+  await view.chip().click();
+  await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup reply is held');
+  await view.replaceParent({ wait: false });
+  view.release();
+  await view.stayed('a reply right behind the replacing delta does not open the former parent');
+  const receipts = await page.evaluate(() => window.parentReceipts);
+  assert.deepEqual(receipts, [{ type: 'agentGraph', from: [view.replacement] }, { type: 'sessionFound', found: parentId }], 'the page received the delta before the reply');
+  await view.chip('Replacement parent').waitFor({ timeout: 5000 });
+  assert.equal(await view.chip().count(), 1, 'only the replacement chip remains');
+  assert.equal(await view.unavailable().count(), 0);
+
+  // Retry in the same task that accepts the replacing delta, before any render.
+  writeCatalog(server, []);
+  await view.openWorker();
+  await view.chip().click();
+  await view.unavailable().waitFor({ timeout: 5000 });
+  writeCatalog(server, [parentRecord(research)]);
+  const delta = await view.replaceParent({ wait: false, inject: false });
+  await page.evaluate(delta => {
+    window.dispatchEvent(new MessageEvent('message', { data: delta }));
+    document.querySelector('button[aria-label="Retry parent session"]').click();
+  }, delta);
+  await view.stayed('Retry right after the replacing delta does not open the former parent');
+  assert.equal(view.lookups().length, 1, 'Retry for a former parent sends no lookup');
+  await view.chip('Replacement parent').waitFor({ timeout: 5000 });
+
   await view.openWorker(); view.holdLookup(false);
   await view.chip().click();
-  await view.until(() => view.held.length === 1, 'the parent lookup reply is held');
+  await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup reply is held');
   await view.replaceParent();
   view.release();
   await view.stayed('a held success for a former parent does not open it');
@@ -321,7 +437,7 @@ test('a replaced parent edge drops a held lookup and an earlier miss, and a titl
 
   await view.openWorker(); view.holdLookup(false);
   await view.chip().click();
-  await view.until(() => view.held.length === 1, 'the parent lookup reply is held');
+  await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup reply is held');
   view.graphDelta({ nodes: [{ ...view.graph.nodes.find(node => node.id === parentId), title: 'Renamed parent' }] });
   await view.chip('Renamed parent').waitFor();
   view.release();
