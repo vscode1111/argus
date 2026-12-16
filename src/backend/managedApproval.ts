@@ -72,8 +72,11 @@ export function isProtectedApproval(state: SessionState, request = state.interac
   return true;
 }
 
+// A legacy command record has the name but no kind. An MCP call's name is its server's own, so an MCP
+// tool named commandExecution is not a command.
 export function isCommandTool(call: object): boolean {
-  return ('kind' in call && call.kind === 'command') || ('name' in call && call.name === 'commandExecution');
+  const kind = 'kind' in call ? call.kind : undefined;
+  return kind === 'command' || kind !== 'mcp' && 'name' in call && call.name === 'commandExecution';
 }
 
 export function summarizeCommandTool<T extends object>(call: T): T {
