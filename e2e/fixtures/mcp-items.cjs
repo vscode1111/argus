@@ -30,15 +30,31 @@ function loadClaudeTranscript(root, records) {
   try { return loadSession(id, workspace); }
   finally { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
 }
-// A Claude turn with two same-name MCP uses; only the second gets a result of `size` characters. With
-// `ended`, a later prompt shows the turn is over.
-function claudeCutTranscript(size, ended = true) {
+// Records that end a Claude turn. The hidden two leave no visible row: the CLI's prompt about a separate
+// background job, alone or answered by the placeholder the reader skips (shapes recorded in
+// synthetic-user-message.spec.ts and task-notification-result.spec.ts).
+const claudeNotification = { type: 'user', origin: { kind: 'task-notification' }, promptSource: 'sdk', message: { role: 'user', content: [
+  '<task-notification>', '<task-id>a10stock1</task-id>', '<tool-use-id>toolu_inventory_restock</tool-use-id>',
+  '<output-file>C:/inventory/restock.output</output-file>', '<status>completed</status>',
+  '<summary>Background command "restock north" completed (exit code 0)</summary>', '</task-notification>'].join('\n') } };
+const claudePlaceholder = { type: 'assistant', message: { id: 'placeholder-reply', model: '<synthetic>', content: [{ type: 'text', text: 'No response requested.' }] } };
+// The missing result of the cut call below, arriving after the turn has ended.
+const claudeLateResult = { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_inventory_cut', content: 'units=7 TAIL-late' }] } };
+const claudeEndings = {
+  'a visible prompt': [{ type: 'user', message: { role: 'user', content: 'check orders' } }],
+  'a hidden task notification': [claudeNotification],
+  'a hidden task notification and the skipped placeholder': [claudeNotification, claudePlaceholder],
+};
+// A Claude turn with two same-name MCP uses; only the second gets a result of `size` characters. `ending`
+// is the records after it; with none the turn may still be running.
+function claudeCutTranscript(size, ending = claudeEndings['a visible prompt']) {
   const use = id => ({ type: 'tool_use', id, name: CLAUDE_MCP_NAME, input: { sku: id } });
   return [
     { type: 'user', message: { role: 'user', content: 'check stock' } },
     { type: 'assistant', message: { id: 'inventory-reply', model: 'inventory-model', content: [use('toolu_inventory_cut'), use('toolu_inventory_big')] } },
     { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_inventory_big', content: `${'y'.repeat(size)} TAIL-big` }] } },
-    ...ended ? [{ type: 'user', message: { role: 'user', content: 'check orders' } }] : [],
+    ...ending,
   ];
 }
-module.exports = { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, claudeCall, failures, replaySizes, loadClaudeTranscript, claudeCutTranscript };
+module.exports = { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, claudeCall, failures, replaySizes, loadClaudeTranscript,
+  claudeNotification, claudeLateResult, claudeEndings, claudeCutTranscript };

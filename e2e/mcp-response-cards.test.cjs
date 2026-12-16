@@ -5,7 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
-const { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, claudeCall, failures, replaySizes, loadClaudeTranscript, claudeCutTranscript } = require('./fixtures/mcp-items.cjs');
+const { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, claudeCall, failures, replaySizes, loadClaudeTranscript,
+  claudeNotification, claudeLateResult, claudeEndings, claudeCutTranscript } = require('./fixtures/mcp-items.cjs');
 const repo = path.resolve(__dirname, '..'), req = createRequire(path.join(repo, 'package.json'));
 
 // A10: every MCP call card offers its own full response, for a Claude-named call and a Codex
@@ -295,10 +296,11 @@ test('MCP terminal states: absent, empty content, empty string and a bodyless er
 test('an MCP call cut off by an ended turn stays settled in small and segmented replays of both providers', { timeout: 90000 }, async t => {
   const view = await open(t);
   const pending = () => view.page.locator('[class*="_toolNamePending_"]');
-  // Codex from an interrupted turn; Claude from its transcript reader, where a later prompt ends the turn.
+  // Codex from an interrupted turn; Claude from its transcript reader, where a later prompt or a hidden
+  // notification (review round 3, 3.1), alone or with the skipped placeholder, ends the turn.
   const cases = replaySizes.flatMap(({ size }) => [
     [`Codex ${size}`, latestPage(replay([runningItem('cut'), mcpItem('big', { result: mcpContent(`${'y'.repeat(size)} TAIL-big`) })], 'interrupted')).messages],
-    [`Claude ${size}`, latestPage(loadClaudeTranscript(dir, claudeCutTranscript(size))).messages],
+    ...Object.entries(claudeEndings).map(([ending, after]) => [`Claude ${size} ended by ${ending}`, latestPage(loadClaudeTranscript(dir, claudeCutTranscript(size, after))).messages]),
   ]);
   for (const [name, messages] of cases) for (const verboseTools of [false, true]) {
     const where = `${name}, ${verboseTools ? 'verbose' : 'compact'}`;
@@ -309,6 +311,12 @@ test('an MCP call cut off by an ended turn stays settled in small and segmented 
     assert.equal(await pending().count(), 0, `${where}: nothing pulses`);
     await openShows(view, 0, 'Response', 'TAIL-big');
   }
+  // Control: a result that arrives after the hidden boundary opens as a success.
+  await view.emit(history(latestPage(loadClaudeTranscript(dir, claudeCutTranscript(135000, [claudeNotification, claudeLateResult]))).messages));
+  await view.button('Response').nth(1).waitFor({ timeout: 2500 });
+  await view.settle();
+  assert.equal(await view.unavailable.count(), 0, 'the late result is not unavailable');
+  await openShows(view, 0, 'Response', 'TAIL-late', ['TAIL-big']);
   // Control: a call of a running turn still pulses and has no state yet.
   await view.emit(history([]), { type: 'thinking_start' }, { type: 'tool_start', call: mapped(runningItem('live')) });
   await pending().first().waitFor({ timeout: 2500 });

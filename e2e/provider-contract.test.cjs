@@ -854,7 +854,8 @@ test('history fetches newest items and carries turn status across reverse pages'
 });
 
 // A10: MCP calls. Shared fixtures follow the probed native shapes (fixtures/mcp-items.cjs).
-const { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, failures, replaySizes, loadClaudeTranscript, claudeCutTranscript } = require('./fixtures/mcp-items.cjs');
+const { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, failures, replaySizes, loadClaudeTranscript,
+  claudeNotification, claudeLateResult, claudeEndings, claudeCutTranscript } = require('./fixtures/mcp-items.cjs');
 const replayCalls = (items, status = 'completed') => replayThread({ turns: [{ id: 'inventory-turn', status, items: [
   { type: 'userMessage', id: 'inventory-user', content: [{ type: 'text', text: 'check stock' }] }, ...items] }] })[1].blocks.map(block => block.call);
 
@@ -910,19 +911,40 @@ test('Claude MCP calls left unfinished by an ended turn are settled in every seg
   const { latestPage } = require('../out/backend/sessionPages');
   const callIn = messages => id => messages.flatMap(message => message.blocks || []).find(block => block.call?.id === id)?.call;
   for (const { size, segmented } of replaySizes) {
-    const records = claudeCutTranscript(size);
-    records[1].message.content.push({ type: 'tool_use', id: 'toolu_inventory_read', name: 'Read', input: { file_path: 'C:/inventory/stock.txt' } });
-    const page = latestPage(loadClaudeTranscript(dir, records)).messages, call = callIn(page);
-    assert.equal(call('toolu_inventory_cut').error, true, `${size}: the unfinished call is settled`);
-    assert.equal(call('toolu_inventory_read').error, undefined, `${size}: a built-in tool keeps its own handling`);
-    assert.equal(call('toolu_inventory_cut').result, undefined, `${size}: no response is invented`);
-    assert.match(call('toolu_inventory_big').result, /TAIL-big$/);
-    assert.equal(page.filter(message => message.role === 'assistant').length, segmented ? records[1].message.content.length : 1, `${size}: segmented only when large`);
-    assert.equal(page.filter(message => message.outcome !== undefined).length, 1, `${size}: one reply footer`);
-    // Control: with no later message the reply may be the running turn, so nothing is settled.
-    const open = callIn(loadClaudeTranscript(dir, claudeCutTranscript(size, false)))('toolu_inventory_cut');
-    assert.equal(open.error, undefined, `${size}: the last reply is left alone`);
+    // Review round 3, 3.1: a hidden notification ends the reply without adding a row after it.
+    for (const [ending, records] of Object.entries(claudeEndings).map(([name, after]) => [name, claudeCutTranscript(size, after)])) {
+      const where = `${size}, ended by ${ending}`;
+      records[1].message.content.push({ type: 'tool_use', id: 'toolu_inventory_read', name: 'Read', input: { file_path: 'C:/inventory/stock.txt' } });
+      const page = latestPage(loadClaudeTranscript(dir, records)).messages, call = callIn(page);
+      assert.equal(call('toolu_inventory_cut').error, true, `${where}: the unfinished call is settled`);
+      assert.equal(call('toolu_inventory_read').error, undefined, `${where}: a built-in tool keeps its own handling`);
+      assert.equal(call('toolu_inventory_cut').result, undefined, `${where}: no response is invented`);
+      assert.match(call('toolu_inventory_big').result, /TAIL-big$/);
+      assert.equal(page.filter(message => message.role === 'assistant').length, segmented ? records[1].message.content.length : 1, `${where}: segmented only when large`);
+      assert.equal(page.filter(message => message.outcome !== undefined).length, 1, `${where}: one reply footer`);
+    }
+    // Controls. With nothing after the reply, or only a CLI note inside the turn, it may still be running.
+    const metaNote = { type: 'user', isMeta: true, message: { role: 'user', content: [{ type: 'text', text: '[Image #1 read from C:/inventory/shelf.png]' }] } };
+    for (const [control, after] of [['nothing', []], ['an inline metadata note', [metaNote]]]) {
+      const open = callIn(loadClaudeTranscript(dir, claudeCutTranscript(size, after)))('toolu_inventory_cut');
+      assert.equal(open.error, undefined, `${size}, followed by ${control}: the last reply is left alone`);
+    }
+    // A result that arrives after the boundary still joins its call and opens as a success.
+      const joined = callIn(loadClaudeTranscript(dir, claudeCutTranscript(size, [claudeNotification, claudeLateResult])))('toolu_inventory_cut');
+    assert.deepEqual([joined.result, joined.error], ['units=7 TAIL-late', undefined], `${size}: a late result is kept`);
   }
+});
+
+// Review round 3, 3.2: a malformed old record without a tool name must not stop a valid page loading.
+test('a Claude tool use stored without a name does not stop the latest page loading', () => {
+  const { latestPage } = require('../out/backend/sessionPages');
+  const records = claudeCutTranscript(300);
+  delete records[1].message.content[0].name;
+  for (let i = 0; i < 80; i++) records.push({ type: 'user', message: { role: 'user', content: `order ${i}` } },
+    { type: 'assistant', message: { id: `order-reply-${i}`, model: 'inventory-model', content: [{ type: 'text', text: `order ${i} ok` }] } });
+  const rows = loadClaudeTranscript(dir, records), page = latestPage(rows);
+  assert.equal(rows.length, 163);
+  assert.deepEqual([page.messages.length, page.before], [150, rows.length - 150], 'the newest 150 rows load');
 });
 
 test('an MCP tool named AskUserQuestion does not ask for an answer by push', () => {
