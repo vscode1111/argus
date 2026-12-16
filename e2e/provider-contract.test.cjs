@@ -853,34 +853,62 @@ test('history fetches newest items and carries turn status across reverse pages'
   assert.equal(requests[3].params.cursor, 'older-turns');
 });
 
-// A10: MCP calls. Shapes follow codex-cli 0.177.4 app-server v2 as probed live: an `isError`
-// tool result arrives as status `failed` with `error: null` and the text in `result.content`;
-// a transport failure carries `error.message`; `item/started` carries `result: null`.
-const mcpItem = (id, extra = {}) => ({ type: 'mcpToolCall', id, server: 'scub-inventory', environmentId: null, tool: 'stock_level',
-  arguments: { sku: `scub-${id}`, warehouse: 'north' }, appContext: null, mcpAppUi: null, pluginId: null, readOnlyHint: true,
-  status: 'completed', result: null, error: null, durationMs: 4, ...extra });
-const mcpContent = (...texts) => ({ content: texts.map(text => ({ type: 'text', text })), structuredContent: null, _meta: null });
-const replayCalls = items => replayThread({ turns: [{ id: 'scub-turn', status: 'completed', items: [
-  { type: 'userMessage', id: 'scub-user', content: [{ type: 'text', text: 'scub-request' }] }, ...items] }] })[1].blocks.map(block => block.call);
+// A10: MCP calls. Shared fixtures follow the probed native shapes (fixtures/mcp-items.cjs).
+const { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, failures } = require('./fixtures/mcp-items.cjs');
+const replayCalls = (items, status = 'completed') => replayThread({ turns: [{ id: 'inventory-turn', status, items: [
+  { type: 'userMessage', id: 'inventory-user', content: [{ type: 'text', text: 'check stock' }] }, ...items] }] })[1].blocks.map(block => block.call);
 
 test('MCP items map to their own kind, keep failure text and never report a status or null as the response', () => {
   const [ok, offline, refused, empty] = replayCalls([
     mcpItem('m1', { result: { ...mcpContent('units=42 TAIL-m1'), structuredContent: { units: 42 } } }),
-    mcpItem('m2', { status: 'failed', error: { message: 'scub-inventory offline TAIL-m2' } }),
-    mcpItem('m4', { status: 'failed', result: mcpContent('shelf locked TAIL-m4') }),
+    mcpItem('m2', { status: 'failed', error: { message: `${failures.offline} TAIL-m2` } }),
+    mcpItem('m4', { status: 'failed', result: mcpContent(`${failures.locked} TAIL-m4`) }),
     mcpItem('m5', { result: mcpContent() }),
   ]);
   assert.deepEqual([ok, offline, refused, empty].map(call => [call.id, call.kind, call.name, call.error]),
     [['m1', 'mcp', 'stock_level', false], ['m2', 'mcp', 'stock_level', true], ['m4', 'mcp', 'stock_level', true], ['m5', 'mcp', 'stock_level', false]]);
   assert.match(ok.result, /TAIL-m1/); assert.match(ok.result, /"units":42/);
-  assert.match(offline.result, /scub-inventory offline TAIL-m2/);
+  assert.match(offline.result, /inventory offline TAIL-m2/);
   assert.notEqual(offline.result, 'null');
   assert.match(refused.result, /shelf locked TAIL-m4/);
-  assert.equal(typeof empty.result, 'string', 'an empty success is a response, not a missing one');
+  assert.match(empty.result, /"content":\[\]/, 'an empty content list stays inspectable JSON');
   // The delivery milestone reads outcome/error; MCP keeps the existing semantics.
   assert.deepEqual([ok, offline, refused, empty].map(call => call.outcome), ['success', 'failure', 'failure', 'success']);
-  const failedBare = replayCalls([mcpItem('m6', { status: 'failed' })])[0];
-  assert.ok(failedBare.result && failedBare.result !== 'null', 'a failure without any body still says so');
+});
+
+// Review round 1, finding 3: a call that ended without any body is not an empty success. The card
+// explains a bodyless failure; a completed call with neither result nor error is a settled absence.
+test('MCP calls that end without a body stay distinct from an empty success', () => {
+  const [bare, absent] = replayCalls([mcpItem('m6', { status: 'failed' }), mcpItem('m7')]);
+  assert.deepEqual([bare.result, bare.error, bare.outcome], ['', true, 'failure'], 'a bodyless failure has no invented text');
+  assert.deepEqual([absent.result, absent.error, absent.outcome], [undefined, false, 'success'], 'a terminal missing result is absent, not empty');
+});
+
+// Review round 1, finding 2: sessionPages keeps a reply's outcome only on its last segment, so a call the
+// turn left unfinished must be settled on the call itself when the provider knows the turn is over.
+test('replayed MCP calls left unfinished by a finished turn are settled, a running turn is not', () => {
+  const { latestPage } = require('../out/backend/sessionPages');
+  for (const status of ['interrupted', 'completed', 'failed']) {
+    const [cut] = replayCalls([runningItem('cut')], status);
+    assert.deepEqual([cut.result, cut.error], [undefined, true], `${status} turn`);
+  }
+  assert.deepEqual(replayCalls([runningItem('live')], 'inProgress').map(call => [call.result, call.error]), [[undefined, false]], 'an active turn stays pending');
+  for (const size of [300, 135000]) {
+    const messages = replayThread({ turns: [{ id: 'inventory-turn', status: 'interrupted', items: [
+      { type: 'userMessage', id: 'inventory-user', content: [{ type: 'text', text: 'check stock' }] },
+      runningItem('cut'), mcpItem('big', { result: mcpContent(`${'y'.repeat(size)} TAIL-big`) })] }] });
+    const page = latestPage(messages).messages;
+    const cut = page.flatMap(message => message.blocks || []).find(block => block.call?.id === 'cut');
+    assert.equal(cut.call.error, true, `${size}: the unfinished call is settled in its segment`);
+    assert.equal(page.filter(message => message.role === 'assistant').length, size > 1000 ? 2 : 1, `${size}: segmented only when large`);
+  }
+});
+
+test('an MCP tool named AskUserQuestion does not ask for an answer by push', () => {
+  const push = require('../out/backend/webPush');
+  const state = { sessionId: 'session-a', workspaceDir: path.join(dir, 'inventory') };
+  assert.equal(push.pushMessageFor(state, { type: 'tool_start', call: { name: 'AskUserQuestion', kind: 'mcp' } }), null);
+  assert.equal(push.pushMessageFor(state, { type: 'tool_start', call: { name: 'AskUserQuestion' } }).body, 'Waiting for your answer', 'control');
 });
 
 function mcpLiveSession() {
@@ -894,20 +922,20 @@ function mcpLiveSession() {
 }
 
 test('live MCP calls start without a response and three same-name calls keep their own results', () => {
+  const locked = mcpItem('mcp-c', { status: 'failed', result: mcpContent(`${failures.locked} TAIL-c`) });
   const { events, runtime, started, completed } = mcpLiveSession();
   try {
-    for (const id of ['mcp-a', 'mcp-b', 'mcp-c']) started(mcpItem(id, { status: 'inProgress', durationMs: null }));
+    for (const id of ['mcp-a', 'mcp-b', 'mcp-c']) started(runningItem(id));
     const starts = events.filter(event => event.type === 'tool_start').map(event => event.call);
     assert.deepEqual(starts.map(call => [call.id, call.kind, call.result]), [['mcp-a', 'mcp', undefined], ['mcp-b', 'mcp', undefined], ['mcp-c', 'mcp', undefined]]);
-    completed(mcpItem('mcp-c', { status: 'failed', result: mcpContent('shelf locked TAIL-c') }));
+    completed(locked);
     completed(mcpItem('mcp-a', { result: mcpContent('units=1 TAIL-a') }));
     completed(mcpItem('mcp-b', { result: mcpContent('units=2 TAIL-b') }));
     const ends = events.filter(event => event.type === 'tool_end').map(event => event.call);
     assert.deepEqual(ends.map(call => [call.id, call.kind, call.error, /TAIL-(\w)/.exec(call.result)[1]]),
       [['mcp-c', 'mcp', true, 'c'], ['mcp-a', 'mcp', false, 'a'], ['mcp-b', 'mcp', false, 'b']]);
   } finally { runtime.dispose(); }
-  const replayed = replayCalls(['a', 'b'].map(x => mcpItem(`mcp-${x}`, { result: mcpContent(`units TAIL-${x}`) }))
-    .concat(mcpItem('mcp-c', { status: 'failed', result: mcpContent('shelf locked TAIL-c') })));
+  const replayed = replayCalls(['a', 'b'].map(x => mcpItem(`mcp-${x}`, { result: mcpContent(`units TAIL-${x}`) })).concat(locked));
   assert.deepEqual(replayed.map(call => [call.id, call.kind, /TAIL-(\w)/.exec(call.result)[1]]), [['mcp-a', 'mcp', 'a'], ['mcp-b', 'mcp', 'b'], ['mcp-c', 'mcp', 'c']]);
 });
 
@@ -915,7 +943,7 @@ test('paged MCP history keeps each page its own calls', async () => {
   const responses = [
     { data: [{ id: 'mcp-turn', status: 'completed' }], nextCursor: null },
     { data: [{ item: mcpItem('mcp-b', { result: mcpContent('TAIL-b') }) }, { item: mcpItem('mcp-a', { result: mcpContent('TAIL-a') }) }], nextCursor: 'older-items' },
-    { data: [{ item: mcpItem('mcp-c', { status: 'failed', error: { message: 'offline TAIL-c' } }) }, { item: { type: 'userMessage', id: 'scub-user', content: [] } }], nextCursor: null },
+    { data: [{ item: mcpItem('mcp-c', { status: 'failed', error: { message: `${failures.offline} TAIL-c` } }) }, { item: { type: 'userMessage', id: 'inventory-user', content: [] } }], nextCursor: null },
   ];
   const rpc = { request: async () => responses.shift() };
   const recent = await readHistoryItems(rpc, 'mcp-thread');
@@ -931,7 +959,7 @@ test('paged MCP history keeps each page its own calls', async () => {
 test('MCP calls made from code-mode exec give one card each next to unrelated commands', () => {
   const calls = replayCalls([
     mcpItem('exec-0001', { result: mcpContent('TAIL-first') }),
-    { type: 'commandExecution', id: 'exec-0002', command: 'echo scub', aggregatedOutput: 'scub', exitCode: 0, status: 'completed' },
+    { type: 'commandExecution', id: 'exec-0002', command: 'echo stock', aggregatedOutput: 'stock', exitCode: 0, status: 'completed' },
     mcpItem('exec-0003', { result: mcpContent('TAIL-second') }),
   ]);
   assert.deepEqual(calls.map(call => [call.id, call.kind]), [['exec-0001', 'mcp'], ['exec-0002', 'command'], ['exec-0003', 'mcp']]);
@@ -940,18 +968,17 @@ test('MCP calls made from code-mode exec give one card each next to unrelated co
 });
 
 test('Claude MCP results stay on their own call live and on reopen (control)', () => {
-  const name = 'mcp__scub-inventory__stock_level';
-  const uses = ['toolu_scub_1', 'toolu_scub_2', 'toolu_scub_3'].map(id => ({ type: 'tool_use', id, name, input: { sku: id } }));
+  const uses = ['toolu_inventory_1', 'toolu_inventory_2', 'toolu_inventory_3'].map(id => ({ type: 'tool_use', id, name: CLAUDE_MCP_NAME, input: { sku: id } }));
   const results = [
-    { type: 'tool_result', tool_use_id: 'toolu_scub_1', content: 'units=1 TAIL-c1' },
-    { type: 'tool_result', tool_use_id: 'toolu_scub_2', content: [{ type: 'text', text: 'part one' }, { type: 'text', text: 'TAIL-c2' }] },
-    { type: 'tool_result', tool_use_id: 'toolu_scub_3', content: 'shelf locked TAIL-c3', is_error: true },
+    { type: 'tool_result', tool_use_id: 'toolu_inventory_1', content: 'units=1 TAIL-c1' },
+    { type: 'tool_result', tool_use_id: 'toolu_inventory_2', content: [{ type: 'text', text: 'part one' }, { type: 'text', text: 'TAIL-c2' }] },
+    { type: 'tool_result', tool_use_id: 'toolu_inventory_3', content: `${failures.locked} TAIL-c3`, is_error: true },
   ];
   const { state, events } = claudeAskState();
   handleCliEvent(state, { type: 'assistant', message: { content: uses } });
   handleCliEvent(state, { type: 'user', message: { content: [results[2], results[0], results[1]] } });
   const ends = events.filter(event => event.type === 'tool_end').map(event => event.call);
-  assert.deepEqual(ends.map(call => [call.id, call.name, !!call.error]), [['toolu_scub_3', name, true], ['toolu_scub_1', name, false], ['toolu_scub_2', name, false]]);
+  assert.deepEqual(ends.map(call => [call.id, call.name, !!call.error]), [['toolu_inventory_3', CLAUDE_MCP_NAME, true], ['toolu_inventory_1', CLAUDE_MCP_NAME, false], ['toolu_inventory_2', CLAUDE_MCP_NAME, false]]);
   assert.match(ends[2].result, /part one[\s\S]*TAIL-c2/);
 
   const { loadSession } = require('../out/backend/sessions');
@@ -961,7 +988,7 @@ test('Claude MCP results stay on their own call live and on reopen (control)', (
   const id = '11111111-2222-4333-8444-a10a10a10a10';
   fs.writeFileSync(path.join(projects, `${id}.jsonl`), [
     { type: 'user', message: { role: 'user', content: 'check stock' } },
-    { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5', content: uses } },
+    { type: 'assistant', message: { id: 'm1', model: 'inventory-model', content: uses } },
     { type: 'user', message: { role: 'user', content: results } },
   ].map(line => JSON.stringify(line)).join('\n'));
   const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
@@ -970,6 +997,6 @@ test('Claude MCP results stay on their own call live and on reopen (control)', (
   try { messages = loadSession(id, workspace); }
   finally { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
   const calls = messages.flatMap(message => message.blocks || []).filter(block => block.type === 'tool').map(block => block.call);
-  assert.deepEqual(calls.map(call => [call.id, !!call.error, /TAIL-(c\d)/.exec(call.result)[1]]), [['toolu_scub_1', false, 'c1'], ['toolu_scub_2', false, 'c2'], ['toolu_scub_3', true, 'c3']]);
+  assert.deepEqual(calls.map(call => [call.id, !!call.error, /TAIL-(c\d)/.exec(call.result)[1]]), [['toolu_inventory_1', false, 'c1'], ['toolu_inventory_2', false, 'c2'], ['toolu_inventory_3', true, 'c3']]);
   assert.equal(messages.filter(message => message.role === 'user').length, 1, 'results do not become user bubbles');
 });

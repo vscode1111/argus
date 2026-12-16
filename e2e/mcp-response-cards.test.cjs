@@ -5,11 +5,21 @@ const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
+const { mcpContent, mcpItem, runningItem, claudeCall, failures } = require('./fixtures/mcp-items.cjs');
 const repo = path.resolve(__dirname, '..'), req = createRequire(path.join(repo, 'package.json'));
 
 // A10: every MCP call card offers its own full response, for a Claude-named call and a Codex
 // `kind: 'mcp'` call alike, live and from history. The webview is served from source like
-// agent-strip-resize; host messages are simulated and outgoing ones recorded.
+// agent-strip-resize; host messages are simulated and outgoing ones recorded. Codex calls come from
+// the compiled mapper (replayThread) and history pages from the compiled pager (latestPage).
+const { replayThread } = require(path.join(repo, 'out/backend/providers/codex'));
+const { latestPage } = require(path.join(repo, 'out/backend/sessionPages'));
+const userItem = { type: 'userMessage', id: 'inventory-user', content: [{ type: 'text', text: 'check stock' }] };
+const replay = (items, status = 'completed') => replayThread({ turns: [{ id: 'inventory-turn', status, items: [userItem, ...items] }] });
+const mapped = item => replay([item], 'inProgress')[1].blocks[0].call;
+const history = messages => ({ type: 'sessionLoaded', id: 'inventory-history', before: 0, messages });
+const HOST_READS = ['openFile', 'readFilePreview', 'readToolImage', 'mediaUrl', 'toolAnswer'];
+
 let dir, server, browser, port;
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-mcp-cards-'));
@@ -22,10 +32,29 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await server?.close(); if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
 
+// Simulated host: the page's outgoing messages are recorded in window.__outgoing and still forwarded.
+function hostShim() {
+  window.__outgoing = [];
+  // A lost socket would replace the transcript with a disconnected notice; keep the page "connected".
+  const dispatch = window.dispatchEvent.bind(window);
+  window.dispatchEvent = event => event.data?.type === 'ws_status' && !event.data.connected ? true : dispatch(event);
+  let factory;
+  Object.defineProperty(window, 'acquireVsCodeApi', {
+    configurable: true,
+    set(value) { factory = value; },
+    get() {
+      return () => {
+        const api = factory();
+        return { ...api, postMessage(value) { window.__outgoing.push(value); return api.postMessage(value); } };
+      };
+    },
+  });
+}
+
 async function open(t) {
   const page = await browser.newPage({ viewport: { width: 900, height: 900 } });
   t.after(() => page.close());
-  await page.addInitScript(() => { window.__outgoing = []; const dispatch = window.dispatchEvent.bind(window); window.dispatchEvent = event => event.data?.type === 'ws_status' && !event.data.connected ? true : dispatch(event); let factory; Object.defineProperty(window, 'acquireVsCodeApi', { configurable: true, set(value) { factory = value; }, get() { return () => { const api = factory(); return { ...api, postMessage(value) { window.__outgoing.push(value); return api.postMessage(value); } }; }; } }); });
+  await page.addInitScript(hostShim);
   await page.route('**/*', route => new URL(route.request().url()).port === String(port) ? route.continue() : route.abort());
   await page.routeWebSocket(/\/agent(?:\?|$)/, () => {});
   await page.goto(`http://127.0.0.1:${port}/?mock=1`); await page.getByPlaceholder('Ask Argus').waitFor();
@@ -33,14 +62,16 @@ async function open(t) {
   await emit({ type: 'ws_status', connected: true }, { type: 'settings', settings: { verboseTools: false, showOutput: false } },
     { type: 'sessionLoaded', id: 'mcp-session', before: 0, messages: [] });
   const button = name => page.getByRole('button', { name, exact: true });
+  const label = text => page.getByText(text, { exact: true });
   const dialog = page.getByRole('dialog');
   const settle = () => page.waitForTimeout(150);
   const cards = page.locator('[class*="_toolCall_"]');
-  return { page, emit, button, dialog, settle, cards };
+  const outgoing = () => page.evaluate(() => window.__outgoing.map(message => message.type));
+  return { page, emit, button, label, dialog, settle, cards, outgoing };
 }
-const claude = (id, extra = {}) => ({ id, name: 'mcp__scub-inventory__stock_level', input: { sku: `scub-${id}` }, ...extra });
-const codex = (id, extra = {}) => ({ id, kind: 'mcp', name: 'stock_level', input: { sku: `scub-${id}`, detail: 'mcpToolCall' }, ...extra });
-const codexResult = text => JSON.stringify({ content: [{ type: 'text', text }], structuredContent: null, _meta: null });
+const codex = (id, extra = {}) => ({ id, kind: 'mcp', name: 'stock_level', input: { sku: `sku-${id}`, detail: 'mcpToolCall' }, ...extra });
+const codexResult = text => JSON.stringify(mcpContent(text));
+const offline = { error: true, result: `${failures.offline} TAIL-e1` };
 async function openShows(view, index, name, marker, absent = []) {
   await view.button(name).nth(index).click();
   await view.dialog.waitFor({ timeout: 2500 });
@@ -53,12 +84,12 @@ async function openShows(view, index, name, marker, absent = []) {
 
 test('a direct MCP success has one Response control in every layout, live and from history', { timeout: 60000 }, async t => {
   const view = await open(t);
-  await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call: claude('c-1') }, { type: 'tool_start', call: codex('x-1', { result: undefined }) });
+  await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call: claudeCall('c-1') }, { type: 'tool_start', call: codex('x-1', { result: undefined }) });
   await view.settle();
   assert.equal(await view.button('Response').count(), 0, 'a pending call has no response yet');
   const pageText = await view.page.locator('body').innerText();
   assert.ok(!/\bnull\b|inProgress/.test(pageText), 'no status or null is shown as a response');
-  await view.emit({ type: 'tool_end', call: claude('c-1', { result: 'units=1 TAIL-c1' }) }, { type: 'tool_end', call: codex('x-1', { result: codexResult('units=2 TAIL-x1') }) });
+  await view.emit({ type: 'tool_end', call: claudeCall('c-1', { result: 'units=1 TAIL-c1' }) }, { type: 'tool_end', call: codex('x-1', { result: codexResult('units=2 TAIL-x1') }) });
   await view.button('Response').nth(1).waitFor({ timeout: 2500 });
   for (const settings of [{ verboseTools: false, showOutput: false }, { verboseTools: true, showOutput: false }, { verboseTools: false, showOutput: true }, { verboseTools: true, showOutput: true }]) {
     await view.emit({ type: 'settings', settings });
@@ -72,9 +103,9 @@ test('a direct MCP success has one Response control in every layout, live and fr
   assert.equal(await view.button('Response').count(), 2, 'controls survive done');
   await openShows(view, 1, 'Response', 'TAIL-x1');
 
-  await view.emit({ type: 'settings', settings: { verboseTools: false, showOutput: false } }, { type: 'sessionLoaded', id: 'mcp-history', before: 0, messages: [
+  await view.emit({ type: 'settings', settings: { verboseTools: false, showOutput: false } }, history([
     { id: 'reply', role: 'assistant', content: '', outcome: 'success', blocks: [
-      { type: 'tool', call: claude('c-1', { result: 'units=1 TAIL-c1' }) }, { type: 'tool', call: codex('x-1', { result: codexResult('units=2 TAIL-x1') }) }] }] });
+      { type: 'tool', call: claudeCall('c-1', { result: 'units=1 TAIL-c1' }) }, { type: 'tool', call: codex('x-1', { result: codexResult('units=2 TAIL-x1') }) }] }]));
   await view.button('Response').nth(1).waitFor({ timeout: 2500 });
   assert.equal(await view.button('Response').count(), 2);
   await openShows(view, 0, 'Response', 'TAIL-c1', ['TAIL-x1']);
@@ -83,23 +114,22 @@ test('a direct MCP success has one Response control in every layout, live and fr
 
 test('MCP errors show their text; pending, empty and interrupted calls stay distinct', { timeout: 60000 }, async t => {
   const view = await open(t);
-  await view.emit({ type: 'thinking_start' }, ...['e-1', 'e-3'].map(id => ({ type: 'tool_start', call: codex(id) })), { type: 'tool_start', call: claude('e-2') });
-  await view.emit({ type: 'tool_end', call: codex('e-1', { error: true, result: 'scub-inventory offline TAIL-e1' }) },
-    { type: 'tool_end', call: claude('e-2', { result: '' }) });
+  await view.emit({ type: 'thinking_start' }, ...['e-1', 'e-3'].map(id => ({ type: 'tool_start', call: codex(id) })), { type: 'tool_start', call: claudeCall('e-2') });
+  await view.emit({ type: 'tool_end', call: codex('e-1', offline) }, { type: 'tool_end', call: claudeCall('e-2', { result: '' }) });
   await view.button('Error').waitFor({ timeout: 2500 });
-  assert.equal(await view.page.getByText('Empty response', { exact: true }).count(), 1, 'an empty success says so');
-  assert.equal(await view.page.getByText('Response unavailable', { exact: true }).count(), 0, 'a running call is not unavailable yet');
+  assert.equal(await view.label('Empty response').count(), 1, 'an empty success says so');
+  assert.equal(await view.label('Response unavailable').count(), 0, 'a running call is not unavailable yet');
   await openShows(view, 0, 'Error', 'TAIL-e1');
   await view.emit({ type: 'done' });
-  await view.page.getByText('Response unavailable', { exact: true }).waitFor({ timeout: 2500 });
-  assert.equal(await view.page.getByText('Empty response', { exact: true }).count(), 1, 'done does not turn an empty success into an error');
+  await view.label('Response unavailable').waitFor({ timeout: 2500 });
+  assert.equal(await view.label('Empty response').count(), 1, 'done does not turn an empty success into an error');
   assert.equal(await view.button('Error').count(), 1);
   assert.equal(await view.cards.and(view.page.locator('[class*="_error_"]')).count(), 2, 'the error and the interrupted call are marked, the empty success is not');
 
-  await view.emit({ type: 'sessionLoaded', id: 'mcp-history', before: 0, messages: [{ id: 'reply', role: 'assistant', content: '', outcome: 'success', blocks: [
-    { type: 'tool', call: codex('e-1', { error: true, result: 'scub-inventory offline TAIL-e1' }) }, { type: 'tool', call: claude('e-2', { result: '' }) }, { type: 'tool', call: codex('e-3') }] }] });
-  await view.page.getByText('Response unavailable', { exact: true }).waitFor({ timeout: 2500 });
-  assert.equal(await view.page.getByText('Empty response', { exact: true }).count(), 1);
+  await view.emit(history([{ id: 'reply', role: 'assistant', content: '', outcome: 'success', blocks: [
+    { type: 'tool', call: codex('e-1', offline) }, { type: 'tool', call: claudeCall('e-2', { result: '' }) }, { type: 'tool', call: codex('e-3') }] }]));
+  await view.label('Response unavailable').waitFor({ timeout: 2500 });
+  assert.equal(await view.label('Empty response').count(), 1);
   await openShows(view, 0, 'Error', 'TAIL-e1');
 });
 
@@ -107,8 +137,8 @@ test('three same-name MCP calls never merge and each opens only its own response
   const view = await open(t);
   // Claude-named calls with no summary: on the old card they were name-only and merged into a
   // counted row. (A Codex `kind: 'mcp'` call is never name-only, like any non-generic kind.)
-  const bare = (id, extra = {}) => ({ id, name: 'mcp__scub-inventory__stock_level', input: {}, ...extra });
-  const ends = { 'mcp-a': { result: 'units=1 TAIL-a' }, 'mcp-b': { result: 'units=2 TAIL-b' }, 'mcp-c': { error: true, result: 'shelf locked TAIL-c' } };
+  const bare = (id, extra = {}) => claudeCall(id, { input: {}, ...extra });
+  const ends = { 'mcp-a': { result: 'units=1 TAIL-a' }, 'mcp-b': { result: 'units=2 TAIL-b' }, 'mcp-c': { error: true, result: `${failures.locked} TAIL-c` } };
   const assertSeparate = async label => {
     await view.settle();
     assert.equal(await view.page.getByText(/^×\d+$/).count(), 0, `${label}: no counted row`);
@@ -125,20 +155,20 @@ test('three same-name MCP calls never merge and each opens only its own response
   await assertSeparate('live');
   await view.emit({ type: 'done' });
   await assertSeparate('after done');
-  await view.emit({ type: 'sessionLoaded', id: 'mcp-history', before: 0, messages: Object.keys(ends).map((id, index) => ({
-    id: `reply:block:${index}`, role: 'assistant', content: '', outcome: index === 2 ? 'success' : undefined, blocks: [{ type: 'tool', call: bare(id, ends[id]) }] })) });
+  await view.emit(history(Object.keys(ends).map((id, index) => ({
+    id: `reply:block:${index}`, role: 'assistant', content: '', outcome: index === 2 ? 'success' : undefined, blocks: [{ type: 'tool', call: bare(id, ends[id]) }] }))));
   await assertSeparate('segmented history');
   // Control: ordinary name-only tools still group.
-  await view.emit({ type: 'sessionLoaded', id: 'search-history', before: 0, messages: [{ id: 'reply', role: 'assistant', content: '', outcome: 'success',
-    blocks: ['s-1', 's-2'].map(id => ({ type: 'tool', call: { id, name: 'webSearch', input: { detail: 'webSearch' }, result: 'Complete' } })) }] });
-  await view.page.getByText('×2', { exact: true }).waitFor({ timeout: 2500 });
+  await view.emit(history([{ id: 'reply', role: 'assistant', content: '', outcome: 'success',
+    blocks: ['s-1', 's-2'].map(id => ({ type: 'tool', call: { id, name: 'webSearch', input: { detail: 'webSearch' }, result: 'Complete' } })) }]));
+  await view.label('×2').waitFor({ timeout: 2500 });
 });
 
 test('a long literal response stays closed, opens as text without fetching files and survives done', { timeout: 60000 }, async t => {
   const view = await open(t);
   const body = ['col\tvalue', ...Array.from({ length: 12 }, (_, i) => `row-${i}\tunits=${i * 3} <img src=x onerror="window.__a10=1"> [image omitted]`), 'TAIL-long'].join('\n');
   assert.ok(body.length > 600);
-  const call = claude('long-1', { input: { path: 'C:/scub/report.png', page: 'index.html' } });
+  const call = claudeCall('long-1', { input: { path: 'C:/inventory/report.png', page: 'index.html' } });
   await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call }, { type: 'tool_end', call: { ...call, result: body } });
   await view.button('Response').waitFor({ timeout: 2500 });
   assert.ok(!(await view.page.locator('body').innerText()).includes('TAIL-long'), 'the full body is not rendered until opened');
@@ -156,7 +186,158 @@ test('a long literal response stays closed, opens as text without fetching files
   await view.page.keyboard.press('Enter');
   await view.dialog.waitFor({ timeout: 2500 });
   assert.ok((await view.dialog.innerText()).includes('TAIL-long'), 'reopens from the keyboard');
-  const fetched = await view.page.evaluate(() => ({ outgoing: window.__outgoing.map(message => message.type), executed: window.__a10 }));
-  assert.equal(fetched.executed, undefined);
-  for (const type of ['openFile', 'readFilePreview', 'readToolImage', 'mediaUrl']) assert.ok(!fetched.outgoing.includes(type), `no ${type}`);
+  assert.equal(await view.page.evaluate(() => window.__a10), undefined);
+  const sent = await view.outgoing();
+  for (const type of HOST_READS) assert.ok(!sent.includes(type), `no ${type}`);
+});
+
+// Review round 1, finding 1: explicit MCP identity wins over every built-in rule chosen by name. The
+// argument shapes are the MCP server's own, not the built-in schema.
+test('MCP tools named like built-ins render as generic MCP cards with one Response and no host reads', { timeout: 90000 }, async t => {
+  const view = await open(t);
+  const line = 'x'.repeat(400);
+  const collisions = { TodoWrite: { todos: 'restock shelves' }, AskUserQuestion: { questions: 'which shelf?' }, Grep: { pattern: 'stock' },
+    Glob: { pattern: '*.csv' }, Bash: { command: 'count stock' }, Read: { file_path: 'C:/inventory/chart.png' } };
+  const items = Object.entries(collisions).map(([tool, args], index) => mcpItem(`dup-${index}`, { tool, arguments: args, result: mcpContent(`${line} TAIL-${tool}`) }));
+  const names = Object.keys(collisions);
+  const specialized = () => view.page.locator('[class*="_toolFileLink_"], [class*="_todoList_"], [class*="_askDialog_"], [class*="_toolResultCount_"], [class*="_toolResultInline_"]');
+  const assertGeneric = async label => {
+    for (const settings of [{ verboseTools: false }, { verboseTools: true }]) {
+      await view.emit({ type: 'settings', settings: { showOutput: false, ...settings } });
+      await view.settle();
+      const where = `${label}, ${settings.verboseTools ? 'verbose' : 'compact'}`;
+      assert.equal(await view.button('Response').count(), names.length, `${where}: one Response per MCP card`);
+      assert.equal(await view.button('Out').count() + await view.page.getByRole('link', { name: 'Out', exact: true }).count(), 0, `${where}: no Bash Out`);
+      assert.equal(await specialized().count(), 0, `${where}: no file link, todo list, question form or result count`);
+      const text = await view.page.locator('body').innerText();
+      for (const name of names) assert.ok(!text.includes(`TAIL-${name}`), `${where}: ${name} body stays closed`);
+      await view.page.getByPlaceholder('Ask Argus').waitFor({ timeout: 1000 });
+    }
+    for (const [index, name] of names.entries()) await openShows(view, index, 'Response', `TAIL-${name}`);
+    const sent = await view.outgoing();
+    for (const type of HOST_READS) assert.ok(!sent.includes(type), `${label}: no ${type}`);
+  };
+  await view.emit({ type: 'thinking_start' }, ...items.map(item => ({ type: 'tool_start', call: mapped(runningItem(item.id, { tool: item.tool, arguments: item.arguments })) })),
+    { type: 'text_chunk', text: 'Stock check continues.' });
+  await view.label('Stock check continues.').waitFor({ timeout: 2500 });
+  await view.emit(...items.map(item => ({ type: 'tool_end', call: mapped(item) })));
+  await assertGeneric('live');
+  await view.emit({ type: 'done' });
+  await assertGeneric('after done');
+  // Reopen from history next to ordinary built-ins, which keep their own behavior.
+  const command = { type: 'commandExecution', id: 'cmd-1', command: 'echo stock', aggregatedOutput: 'stock', exitCode: 0, status: 'completed' };
+  const messages = replay([...items, command]);
+  messages[1].blocks.push({ type: 'tool', call: { id: 'read-1', name: 'Read', input: { file_path: 'C:/inventory/notes.txt' }, result: 'notes' } },
+    { type: 'tool', call: { id: 'todo-1', name: 'TodoWrite', input: { todos: [{ id: '1', content: 'Count shelves', status: 'pending' }] } } });
+  await view.emit({ type: 'settings', settings: { verboseTools: false, showOutput: false } }, history(messages));
+  await view.button('Response').nth(names.length - 1).waitFor({ timeout: 2500 });
+  assert.equal(await view.page.getByRole('link', { name: 'Out', exact: true }).count(), 1, 'control: the real command keeps its Out link');
+  assert.equal(await view.page.locator('[class*="_toolFileLink_"]').count(), 1, 'control: the real Read keeps its file link');
+  assert.equal(await view.page.locator('[class*="_todoList_"]').count(), 1, 'control: the real TodoWrite keeps its list');
+  assert.equal(await view.button('Response').count(), names.length);
+  for (const [index, name] of names.entries()) await openShows(view, index, 'Response', `TAIL-${name}`);
+  const sent = await view.outgoing();
+  for (const type of HOST_READS) assert.ok(!sent.includes(type), `history: no ${type}`);
+});
+
+test('an MCP tool named AskUserQuestion does not pause the turn for an answer', { timeout: 60000 }, async t => {
+  const view = await open(t);
+  await view.page.evaluate(() => {
+    window.__notified = [];
+    window.Notification = class { static permission = 'granted'; constructor(title, options) { window.__notified.push(options?.body); } close() {} };
+  });
+  const asked = () => view.page.evaluate(() => window.__notified.filter(body => body === 'Waiting for your answer').length);
+  await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call: mapped(runningItem('ask', { tool: 'AskUserQuestion', arguments: { questions: 'which shelf?' } })) });
+  await view.settle();
+  assert.equal(await asked(), 0, 'no question notification for the MCP call');
+  // Control: the built-in question pauses the same turn, and once answered the next one pauses
+  // it again; the MCP call still running must not hold the first pause open.
+  const question = id => ({ id, name: 'AskUserQuestion', input: { questions: [{ question: 'Which shelf?', header: 'Shelf', options: [{ label: 'North' }] }] } });
+  await view.emit({ type: 'tool_start', call: question('ask-1') });
+  await view.page.waitForFunction(() => window.__notified.includes('Waiting for your answer'), null, { timeout: 2500 });
+  await view.emit({ type: 'tool_end', call: { ...question('ask-1'), result: JSON.stringify({ answers: { 'Which shelf?': 'North' } }) } });
+  await view.settle();
+  await view.emit({ type: 'tool_start', call: question('ask-2') });
+  await view.page.waitForFunction(() => window.__notified.filter(body => body === 'Waiting for your answer').length === 2, null, { timeout: 2500 });
+});
+
+// Review round 1, finding 3: absence, an empty object, an empty string and a bodyless error stay apart.
+test('MCP terminal states: absent, empty content, empty string and a bodyless error', { timeout: 60000 }, async t => {
+  const view = await open(t);
+  const absent = mcpItem('t-absent'), emptyContent = mcpItem('t-empty', { result: mcpContent() });
+  const claudeEmpty = claudeCall('t-blank'), claudeBare = claudeCall('t-bare');
+  const assertStates = async label => {
+    await view.label('Response unavailable').waitFor({ timeout: 2500 });
+    assert.equal(await view.label('Response unavailable').count(), 1, `${label}: the absent result`);
+    assert.equal(await view.label('Empty response').count(), 1, `${label}: only the empty string`);
+    assert.equal(await view.button('Response').count(), 1, `${label}: the empty content list`);
+    assert.equal(await view.button('Error').count(), 1, `${label}: the bodyless error opens an explanation`);
+    assert.equal(await view.cards.and(view.page.locator('[class*="_error_"]')).count(), 1, `${label}: only the error is marked failed`);
+    await openShows(view, 0, 'Response', '"content":[]');
+    await openShows(view, 0, 'Error', 'without details');
+  };
+  await view.emit({ type: 'thinking_start' }, ...[absent, emptyContent].map(item => ({ type: 'tool_start', call: mapped(runningItem(item.id)) })),
+    { type: 'tool_start', call: claudeEmpty }, { type: 'tool_start', call: claudeBare });
+  await view.emit(...[absent, emptyContent].map(item => ({ type: 'tool_end', call: mapped(item) })),
+    { type: 'tool_end', call: { ...claudeEmpty, result: '' } }, { type: 'tool_end', call: { ...claudeBare, result: '', error: true } });
+  await assertStates('live');
+  await view.emit({ type: 'done' });
+  await assertStates('after done');
+  const messages = replay([absent, emptyContent]);
+  messages[1].blocks.push({ type: 'tool', call: { ...claudeEmpty, result: '' } }, { type: 'tool', call: { ...claudeBare, result: '', error: true } });
+  await view.emit(history(messages));
+  await view.settle();
+  await assertStates('history');
+});
+
+// Review round 1, finding 2: a reply split above 128 KiB keeps its outcome only on its last segment.
+test('an MCP call cut off by an interrupted turn stays settled in small and segmented replays', { timeout: 60000 }, async t => {
+  const view = await open(t);
+  const pending = () => view.page.locator('[class*="_toolNamePending_"]');
+  for (const size of [300, 135000]) {
+    const messages = latestPage(replay([runningItem('cut'), mcpItem('big', { result: mcpContent(`${'y'.repeat(size)} TAIL-big`) })], 'interrupted')).messages;
+    await view.emit(history(messages));
+    await view.button('Response').waitFor({ timeout: 2500 });
+    await view.settle();
+    assert.equal(await view.label('Response unavailable').count(), 1, `${size}: the cut call is unavailable`);
+    assert.equal(await pending().count(), 0, `${size}: nothing pulses`);
+  }
+  // Control: a call of a running turn still pulses and has no state yet.
+  await view.emit(history([]), { type: 'thinking_start' }, { type: 'tool_start', call: mapped(runningItem('live')) });
+  await pending().first().waitFor({ timeout: 2500 });
+  assert.equal(await view.label('Response unavailable').count(), 0);
+});
+
+// Review round 1, finding 4: the dialog takes focus, keeps it and gives it back.
+test('the response dialog holds keyboard focus and returns it, also after the row remounts', { timeout: 60000 }, async t => {
+  const view = await open(t);
+  const body = Array.from({ length: 600 }, (_, i) => `row-${i} units=${i}`).join('\n') + '\nTAIL-focus';
+  const call = claudeCall('focus-1');
+  const focusInDialog = () => view.page.evaluate(() => !!document.activeElement?.closest('[role="dialog"]'));
+  const focusOnOpener = () => view.page.evaluate(() => document.activeElement?.textContent === 'Response' && document.activeElement.tagName === 'BUTTON');
+  await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call }, { type: 'tool_end', call: { ...call, result: body } });
+  await view.button('Response').focus();
+  await view.page.keyboard.press('Enter');
+  await view.dialog.waitFor({ timeout: 2500 });
+  assert.equal(await focusInDialog(), true, 'focus moves into the dialog');
+  await view.page.keyboard.press('PageDown');
+  await view.page.waitForFunction(() => document.querySelector('[role="dialog"] pre').scrollTop > 0, null, { timeout: 2500 });
+  for (let i = 0; i < 4; i++) { await view.page.keyboard.press('Tab'); assert.equal(await focusInDialog(), true, `Tab ${i + 1} stays in the dialog`); }
+  // An even number of Tabs is back on the text; Enter there must not reach the opener behind.
+  await view.page.keyboard.press('Enter');
+  await view.settle();
+  assert.equal(await view.dialog.count(), 1, 'Enter does not open a second dialog');
+  await view.page.keyboard.press('Shift+Tab');
+  assert.equal(await focusInDialog(), true, 'Shift+Tab stays in the dialog');
+  await view.page.keyboard.press('Escape');
+  await view.dialog.waitFor({ state: 'detached', timeout: 2500 });
+  assert.equal(await focusOnOpener(), true, 'focus returns to the opener');
+  // Open while streaming, finish the turn (the row remounts as a committed message), then close.
+  await view.page.keyboard.press('Enter');
+  await view.dialog.waitFor({ timeout: 2500 });
+  await view.emit({ type: 'done' });
+  await view.settle();
+  await view.page.keyboard.press('Escape');
+  await view.dialog.waitFor({ state: 'detached', timeout: 2500 });
+  assert.equal(await focusOnOpener(), true, 'focus returns to the remounted opener');
 });
