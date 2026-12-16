@@ -869,12 +869,14 @@ export function loadSession(sessionId: string, workspaceDir: string): ReplayMess
       }
     }
   }
+  // Every reply finalized so far ended at a turn boundary, a hidden notification included, so an MCP call
+  // in it that never got a result never will. It is settled on the call after all results have joined: a
+  // reply over 128 KiB is split into segments and only the last one keeps the reply's outcome
+  // (sessionPages.ts). The reply still open at the end of the file may be running and is left alone.
+  const ended = messages.length;
   finalize();
-  // A reply that a later message follows has ended, so an MCP call in it that never got a result never
-  // will. It is settled on the call: a reply over 128 KiB is split into segments and only the last one
-  // keeps the reply's outcome (sessionPages.ts). The last reply may still be running and is left alone.
-  for (const message of messages.slice(0, -1)) for (const block of message.blocks ?? []) {
-    if (block.type === 'tool' && block.call.name.startsWith('mcp__') && block.call.result === undefined) block.call.error = true;
+  for (const message of messages.slice(0, ended)) for (const block of message.blocks ?? []) {
+    if (block.type === 'tool' && typeof block.call.name === 'string' && block.call.name.startsWith('mcp__') && block.call.result === undefined) block.call.error = true;
   }
   return messages;
 }
