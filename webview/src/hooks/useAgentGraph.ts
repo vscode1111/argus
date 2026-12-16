@@ -5,19 +5,24 @@ import type { AgentGraphService } from '../../../src/backend/agentGraphRequests'
 // The accepted wire projection remains owned by the backend graph service.
 export type GraphSnapshot = ReturnType<AgentGraphService['filter']>;
 export type GraphNode = GraphSnapshot['nodes'][number];
-export interface GraphView { snapshot: GraphSnapshot | null; loading: boolean; error: string; refresh(): void }
+// latest() is the last accepted snapshot right now, null once it is lost, ahead of the next render.
+export interface GraphView { snapshot: GraphSnapshot | null; loading: boolean; error: string; refresh(): void; latest(): GraphSnapshot | null }
 let requestSequence = 0;
 export function useAgentGraph(connected: boolean): GraphView {
-  const [view, setView] = useState<Omit<GraphView, 'refresh'>>({ snapshot: null, loading: true, error: '' });
+  const [view, setView] = useState<Omit<GraphView, 'refresh' | 'latest'>>({ snapshot: null, loading: true, error: '' });
   const refreshRef = useRef(() => {});
   const refresh = useCallback(() => refreshRef.current(), []);
+  const accepted = useRef<GraphSnapshot | null>(null);
+  const latest = useCallback(() => accepted.current, []);
   useEffect(() => {
     let current: GraphSnapshot | null = null, pending = '', timeout: number | undefined, online = connected;
+    const keep = (value: GraphSnapshot | null) => { current = value; accepted.current = value; };
+    keep(null);
     setView({ snapshot: null, loading: connected, error: '' });
     if (!connected) return;
     const request = () => {
       if (!online) return;
-      current = null; pending = `graph-${++requestSequence}`;
+      keep(null); pending = `graph-${++requestSequence}`;
       setView({ snapshot: null, loading: true, error: '' }); window.clearTimeout(timeout);
       timeout = window.setTimeout(() => { pending = ''; setView({ snapshot: null, loading: false, error: 'Linked sessions are unavailable. Try again.' }); }, 5000);
       postMessage({ type: 'getAgentGraph', requestId: pending, subscribe: true });
@@ -26,7 +31,7 @@ export function useAgentGraph(connected: boolean): GraphView {
     const receive = ({ data: message }: MessageEvent) => {
       // Connection transitions can be batched into one React render.
       if (message?.type === 'ws_status') {
-        if (!message.connected) { online = false; current = null; pending = ''; window.clearTimeout(timeout); setView({ snapshot: null, loading: false, error: '' }); }
+        if (!message.connected) { online = false; keep(null); pending = ''; window.clearTimeout(timeout); setView({ snapshot: null, loading: false, error: '' }); }
         else if (!online) { online = true; request(); }
         return;
       }
@@ -38,10 +43,10 @@ export function useAgentGraph(connected: boolean): GraphView {
         if (message.ok === false || !value?.revision || !Array.isArray(value.nodes) || !Array.isArray(value.edges) || !Array.isArray(value.scopes)) {
           setView({ snapshot: null, loading: false, error: 'Linked sessions are unavailable. Try again.' }); return;
         }
-        current = value;
+        keep(value);
       } else {
         if (pending) return;
-        if (message.ok === false) { if (message.error?.code === 'graph_refresh_failed' && current) { request(); return; } current = null; setView({ snapshot: null, loading: false, error: 'Linked sessions are unavailable. Try again.' }); return; }
+        if (message.ok === false) { if (message.error?.code === 'graph_refresh_failed' && current) { request(); return; } keep(null); setView({ snapshot: null, loading: false, error: 'Linked sessions are unavailable. Try again.' }); return; }
         if (!current) return;
         const { baseRevision: base, revision } = message;
         if (revision?.epoch === current.revision.epoch && revision.seq <= current.revision.seq) return;
@@ -60,12 +65,12 @@ export function useAgentGraph(connected: boolean): GraphView {
           // Each collection retains its existing backend wire type.
           Object.assign(next, { [key]: [...entries.values()] });
         }
-        current = next;
+        keep(next);
       }
       setView({ snapshot: current, loading: false, error: '' });
     };
     window.addEventListener('message', receive); request();
     return () => { pending = ''; refreshRef.current = () => {}; window.clearTimeout(timeout); window.removeEventListener('message', receive); };
   }, [connected]);
-  return { ...view, refresh };
+  return { ...view, refresh, latest };
 }

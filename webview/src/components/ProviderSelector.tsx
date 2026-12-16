@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { postMessage } from '../vscode';
 import { useWebviewMessage } from '../hooks/useWebviewMessage';
+import { NewConversationContext } from '../contexts/NewConversationContext';
 import type { ProviderDescriptor } from '../../../src/shared/provider';
 import { ProviderIcon } from './shared/ProviderIcon';
 import styles from './ProviderSelector.module.css';
@@ -8,6 +9,7 @@ import styles from './ProviderSelector.module.css';
 export function ProviderSelector({ providerId }: { providerId: string }) {
   const [providers, setProviders] = useState<ProviderDescriptor[]>([]);
   const [open, setOpen] = useState(false);
+  const startNewConversation = useContext(NewConversationContext);
   const pickerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -72,7 +74,7 @@ export function ProviderSelector({ providerId }: { providerId: string }) {
             onClick={() => {
               setOpen(false);
               triggerRef.current?.focus();
-              if (provider.id !== providerId) postMessage({ type: 'switchProvider', providerId: provider.id });
+              if (provider.id !== providerId) startNewConversation({ type: 'switchProvider', providerId: provider.id });
             }}
           >
             <ProviderIcon providerId={provider.id} />

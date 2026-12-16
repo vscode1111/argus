@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useContext } from 'react';
 import { UIMessage, ErrorKind, LoginState } from '../types';
 import { ThinkingBlock } from './ThinkingBlock';
 import { AssistantBlocks } from './AssistantBlocks';
@@ -9,6 +9,7 @@ import { formatDuration, formatTime } from '../utils/time';
 import { ImageViewerModal } from './ImageViewerModal';
 import { useSettings } from '../contexts/SettingsContext';
 import { postMessage } from '../vscode';
+import { NewConversationContext } from '../contexts/NewConversationContext';
 import { isOrchestratorPrompt } from '../utils/orchestratorMarker';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { TokenCounts } from './shared/TokenCounts';
@@ -118,6 +119,7 @@ function ErrorMessage({ message, login }: Props) {
   const { content, errorKind = 'generic' } = message;
   const { title, hint } = Object.prototype.hasOwnProperty.call(ERROR_HINTS, errorKind) ? ERROR_HINTS[errorKind] : ERROR_HINTS.generic;
   const showLoginPanel = errorKind === 'auth' && login && login.phase !== 'idle';
+  const startNewConversation = useContext(NewConversationContext);
 
   return (
     <div className={[msg.message, msg.assistant, styles.errorBlock].join(' ')}>
@@ -134,7 +136,7 @@ function ErrorMessage({ message, login }: Props) {
             )}
             <button className={styles.errorBtn} onClick={() => postMessage({ type: 'retry' })}>Retry</button>
             {errorKind === 'session' && (
-              <button className={styles.errorBtn} onClick={() => postMessage({ type: 'newSession' })}>New session</button>
+              <button className={styles.errorBtn} onClick={() => startNewConversation({ type: 'newSession' })}>New session</button>
             )}
           </div>
         </>

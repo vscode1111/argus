@@ -155,8 +155,11 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     if (expanded) setOpenFor(id);
     onOpenSession(workspace, id);
   };
+  // A delta can be accepted after the last render, so the lookup, Retry and the reply check the parent edge
+  // in the graph owner's latest snapshot (review round 3, finding 2).
+  const isParent = (from: string, id: string) => !!graph.latest()?.edges.some(e => e.kind !== 'peer' && e.from === id && e.to === from);
   const lookUpParent = (id: string) => {
-    if (!sessionId || !parents.has(id)) return;
+    if (!sessionId || !isParent(sessionId, id)) return;
     const requestId = `parent-${++lookupSequence}`;
     parentLookup.current = { from: sessionId, id, requestId, selection: selection() };
     setUnavailable(null);
@@ -168,7 +171,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     if (e.data?.type !== 'sessionFound' || !pending || e.data.requestId !== pending.requestId || e.data.query !== pending.id) return;
     parentLookup.current = null;
     // A selection started since (refresh, another session or workspace, New chat, /clear), or the edge is gone.
-    if (pending.from !== sessionId || pending.selection !== selection() || !parents.has(pending.id)) return;
+    if (pending.from !== sessionId || pending.selection !== selection() || !isParent(pending.from, pending.id)) return;
     const session = e.data.session;
     if (session?.id === pending.id && typeof session.workspacePath === 'string') go(session.workspacePath, pending.id);
     else setUnavailable(pending);

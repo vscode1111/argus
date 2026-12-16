@@ -33,6 +33,7 @@ import { showWebNotification } from './utils/webNotification';
 import { canonicalSessionId } from '../../src/shared/sessionId';
 import { SessionPreviewCache, type SessionPreview } from './utils/sessionPreviewCache';
 import { ensurePushSubscription, dropPushSubscription } from './utils/webPush';
+import { NewConversationContext, type NewConversation } from './contexts/NewConversationContext';
 
 function playCompletionSound(): void {
   try {
@@ -143,6 +144,10 @@ function AppInner() {
   const selectionSequence = React.useRef(0);
   const nextSelection = () => `${selectionInstance.current}:${++selectionSequence.current}`;
   const newSessionPending = React.useRef(false);
+  // The header's New chat, an error's New session and a provider switch (review round 3, finding 1).
+  const startNewConversation = React.useCallback((message: NewConversation) => {
+    nextSelection(); newSessionPending.current = true; postMessage(message);
+  }, []);
   const previousActivitySessionId = React.useRef(sessionId);
   useEffect(() => {
     if (previousActivitySessionId.current && previousActivitySessionId.current !== sessionId) setActivityOpen(false);
@@ -421,6 +426,8 @@ function AppInner() {
         setSessionId(e.data.id);
       } else if (t === 'sessionRenamed' && e.data.id === sessionIdRef.current && typeof e.data.title === 'string') {
         setSessionTitle(e.data.title);
+      } else if (t === 'newSession') {
+        nextSelection(); // the VS Code host's New session (ChatPanel.newSession), forwarded to the server by chat.html
       } else if (t === 'clear') {
         if (newSessionPending.current) {
           newSessionPending.current = false;
@@ -672,7 +679,7 @@ function AppInner() {
             className="btn-icon"
             title="New chat"
             aria-label="New chat"
-            onClick={() => { nextSelection(); newSessionPending.current = true; postMessage({ type: 'newSession' }); }}
+            onClick={() => startNewConversation({ type: 'newSession' })}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
@@ -768,7 +775,7 @@ function AppInner() {
   }
 
   return (
-    <div className="app">
+    <NewConversationContext.Provider value={startNewConversation}><div className="app">
       {providerNotice?.message && <div className={[noticeStyles.notice, providerNotice.error ? noticeStyles.error : ''].filter(Boolean).join(' ')} role="status">
         <span className={noticeStyles.message}>{providerNotice.message}</span>
         <button className={noticeStyles.dismiss} type="button" aria-label="Dismiss provider notice" title="Dismiss notice" onClick={() => setProviderNotice(null)}>&times;</button>
@@ -824,7 +831,7 @@ function AppInner() {
           </>
         )}
       </div>
-    </div>
+    </div></NewConversationContext.Provider>
   );
 }
 
