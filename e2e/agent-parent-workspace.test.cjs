@@ -146,62 +146,197 @@ test('a token-bearing Codex parent stays in its own live workspace over its sess
   assert.equal(storedNode(path.join(server.dir, 'graph.sqlite'), id).workspace, live);
 });
 
-// The built webview against the private server: the parent chip, Retry and Escape look the parent
-// up by id when followed, so a record saved after the bind works without a graph change or restart.
-test('the parent chip and Escape open a Codex parent through its record, ignoring stale lookups', { timeout: 90000 }, async t => {
-  const bundle = path.join(__dirname, '../media/webview.js');
-  assert.ok(fs.existsSync(bundle), 'build the webview first (yarn build)');
-  const { server, research, workerId } = await bindUnderParent(t);
+// The built webview against the private server. The page sockets pass through a proxy that records
+// what the page sends, can hold server frames back and can inject graph deltas.
+async function parentPage(t, records) {
+  assert.ok(fs.existsSync(path.join(__dirname, '../media/webview.js')), 'build the webview first (yarn build)');
+  const { server, research, workerId } = await bindUnderParent(t, records);
   const { chromium } = require(require.resolve('@playwright/test', { paths: [path.join(__dirname, '..')] }));
   const browser = await chromium.launch({ executablePath: process.env.ARGUS_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
   t.after(() => browser.close());
-  const page = await browser.newPage(), base = `http://127.0.0.1:${server.info.port}`, loaded = [], held = [];
-  let hold = false;
-  // Proxy the page sockets so a lookup reply can be held back while the selection changes.
+  const page = await browser.newPage(), base = `http://127.0.0.1:${server.info.port}`;
+  const view = { page, server, research, workerId, loaded: [], sent: [], received: [], held: [], hold: null, graph: null, frozen: false, inject: null };
   await page.routeWebSocket(/\/agent\?/, socket => {
-    const upstream = socket.connectToServer();
-    socket.onMessage(message => upstream.send(message));
+    const dir = new URL(socket.url()).searchParams.get('dir'), upstream = socket.connectToServer();
+    view.inject = frame => socket.send(JSON.stringify(frame));
+    socket.onMessage(message => { view.sent.push({ ...JSON.parse(String(message)), dir }); upstream.send(message); });
     upstream.onMessage(message => {
       const frame = JSON.parse(String(message));
-      if (frame.type === 'sessionLoaded') loaded.push(frame.id);
-      if (hold && frame.type === 'sessionFound') held.push(() => socket.send(message)); else socket.send(message);
+      // After an injected delta the page keeps it: later server deltas would not apply to it.
+      if (frame.type === 'agentGraph' && view.frozen) return;
+      const deliver = () => {
+        view.received.push(frame);
+        if (frame.type === 'sessionLoaded') view.loaded.push(frame.id);
+        if (frame.type === 'agentGraph' && frame.snapshot?.revision) view.graph = frame.snapshot;
+        else if (frame.type === 'agentGraph' && frame.revision && view.graph) view.graph = { ...view.graph, revision: frame.revision };
+        socket.send(message);
+      };
+      if (view.hold?.(frame)) view.held.push({ frame, deliver }); else deliver();
     });
   });
-  const until = async (check, label, timeout = 8000) => {
+  view.until = async (check, label, timeout = 8000) => {
     const end = Date.now() + timeout;
     while (!await check()) { assert.ok(Date.now() < end, label); await new Promise(resolve => setTimeout(resolve, 25)); }
   };
-  const at = () => { const url = new URL(page.url()); return { dir: url.searchParams.get('dir'), session: url.searchParams.get('session') }; };
-  const openWorker = async () => {
+  view.settle = () => new Promise(resolve => setTimeout(resolve, 500));
+  view.at = () => { const url = new URL(page.url()); return { dir: url.searchParams.get('dir'), session: url.searchParams.get('session') }; };
+  view.chip = name => page.getByRole('group', { name: 'Parent sessions' }).getByRole('button', name && { name });
+  view.unavailable = () => page.getByRole('alert').filter({ hasText: 'Parent session is not available' });
+  view.lookups = () => view.sent.filter(frame => frame.type === 'findSession');
+  view.resumed = (id = parentId) => view.sent.filter(frame => frame.type === 'resumeSession' && frame.id === id);
+  view.openWorker = async () => {
+    view.frozen = false;
     await page.goto(`${base}/?${new URLSearchParams({ dir: server.dir, session: workerId })}`);
-    await page.getByRole('group', { name: 'Parent sessions' }).getByRole('button').waitFor();
+    await view.chip().waitFor();
+    for (const list of [view.loaded, view.sent, view.received, view.held]) list.length = 0;
   };
-  const storeRevision = async () => (await graph(server)).storeRevision;
-  const revision = await storeRevision();
+  // Hold the first lookup reply only (delayed), or it and every later frame (ordered, released in server order).
+  view.holdLookup = ordered => { view.hold = frame => !view.held.length ? frame.type === 'sessionFound' : ordered; };
+  view.heldFrame = type => view.held.some(entry => entry.frame.type === type);
+  view.release = () => { view.hold = null; view.held.splice(0).forEach(entry => entry.deliver()); };
+  view.graphDelta = (upsert, remove = {}) => {
+    const revision = view.graph.revision, next = { ...revision, seq: revision.seq + 1 };
+    view.frozen = true; view.graph = { ...view.graph, revision: next };
+    view.inject({ type: 'agentGraph', baseRevision: revision, revision: next, upsert: { nodes: [], edges: [], scopes: [], ...upsert }, remove: { nodes: [], edges: [], scopes: [], ...remove } });
+  };
+  // What a transfer does to the worker's delegates edge (agentGraph.ts): the parent edge is replaced.
+  view.replaceParent = async () => {
+    const replacement = { ...view.graph.nodes.find(node => node.id === parentId), id: 'codex:99999999-2222-7333-8444-555555555555', title: 'Replacement parent' };
+    const edge = from => JSON.stringify(['delegates', from, workerId]);
+    view.graphDelta({ nodes: [replacement], edges: [{ id: edge(replacement.id), from: replacement.id, to: workerId, kind: 'delegates', createdAt: 2, forward: null, reverse: null }] }, { edges: [edge(parentId)] });
+    await view.until(async () => await view.chip().count() === 1 && await view.chip('Replacement parent').count() === 1, 'the replacement parent chip is shown');
+  };
+  view.openedParent = async label => {
+    await view.until(() => view.at().dir?.toLowerCase() === research.toLowerCase() && view.at().session === parentId && view.loaded.includes(parentId), label, 15000);
+    assert.equal(view.resumed().at(-1).dir.toLowerCase(), research.toLowerCase(), 'the parent is resumed on a socket in its recorded workspace');
+  };
+  view.stayed = async label => {
+    await view.settle();
+    assert.deepEqual(view.resumed(), [], label);
+    assert.equal(view.loaded.includes(parentId), false, label);
+    assert.equal(view.at().dir, server.dir, label);
+  };
+  return view;
+}
 
-  await openWorker();
-  await page.getByRole('group', { name: 'Parent sessions' }).getByRole('button').click();
-  await page.getByRole('alert').filter({ hasText: 'Parent session is not available' }).waitFor({ timeout: 5000 });
-  assert.deepEqual(at(), { dir: server.dir, session: workerId }, 'an unknown parent does not open in the worker workspace');
+// The parent chip, Retry and Escape look the parent up by id when followed, so a record saved after
+// the bind works without a graph change or restart.
+test('the parent chip and Escape open a Codex parent through its record, ignoring stale lookups', { timeout: 90000 }, async t => {
+  const view = await parentPage(t), { page, server, research, workerId } = view;
+  const revision = (await graph(server)).storeRevision;
+  await view.openWorker();
+  await view.chip().click();
+  await view.unavailable().waitFor({ timeout: 5000 });
+  assert.deepEqual(view.at(), { dir: server.dir, session: workerId }, 'an unknown parent does not open in the worker workspace');
   writeCatalog(server, [parentRecord(research)]);
   await page.getByRole('button', { name: 'Retry parent session' }).click();
-  await until(() => at().dir?.toLowerCase() === research.toLowerCase() && at().session === parentId && loaded.includes(parentId), 'Retry opens the parent in its recorded workspace');
+  await view.openedParent('Retry opens the parent in its recorded workspace');
 
-  await openWorker(); loaded.length = 0;
+  await view.openWorker();
   await page.keyboard.press('Escape');
-  await until(() => at().dir?.toLowerCase() === research.toLowerCase() && loaded.at(-1) === parentId, 'Escape opens the parent in its recorded workspace');
+  await view.openedParent('Escape opens the parent in its recorded workspace');
 
-  await openWorker(); loaded.length = 0; hold = true;
-  await page.getByRole('group', { name: 'Parent sessions' }).getByRole('button').click();
-  await until(() => held.length === 1, 'the parent lookup was sent');
-  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'sessionFound', query: 'codex:another', session: { id: 'codex:another', workspacePath: 'C:\\another' } } })));
-  await page.getByRole('button', { name: 'New chat' }).click();
-  await until(() => at().session !== workerId, 'the new chat replaced the worker selection');
-  hold = false; held.splice(0).forEach(release => release());
-  await new Promise(resolve => setTimeout(resolve, 500));
-  assert.equal(at().dir, server.dir, 'a reply for an abandoned selection is ignored');
-  assert.equal(loaded.includes(parentId), false);
-  assert.equal(await storeRevision(), revision, 'navigation does not change the graph');
+  for (const ordered of [false, true]) {
+    await view.openWorker(); view.holdLookup(ordered);
+    await view.chip().click();
+    await view.until(() => view.held.length === 1, 'the parent lookup was sent');
+    await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'sessionFound', query: 'codex:another', session: { id: 'codex:another', workspacePath: 'C:\\another' } } })));
+    await page.getByRole('button', { name: 'New chat' }).click();
+    await view.until(() => ordered ? view.heldFrame('clear') : view.at().session !== workerId, 'the new chat replaced the worker selection');
+    view.release();
+    await view.stayed(`${ordered ? 'ordered' : 'delayed'} reply after New chat: a reply for an abandoned selection is ignored`);
+  }
+  assert.equal((await graph(server)).storeRevision, revision, 'navigation does not change the graph');
+});
+
+test('a second click on the same parent after a held miss opens it without a third click', { timeout: 90000 }, async t => {
+  const view = await parentPage(t), { server, research } = view;
+  for (const ordered of [true, false]) {
+    writeCatalog(server, []);
+    await view.openWorker(); view.holdLookup(ordered);
+    await view.chip().click();
+    await view.until(() => view.held.length === 1, 'the first lookup reply (a miss) is held');
+    writeCatalog(server, [parentRecord(research)]);
+    await view.chip().click();
+    if (ordered) { await view.until(() => view.held.filter(entry => entry.frame.type === 'sessionFound').length === 2, 'the second reply is held behind the first'); view.release(); }
+    await view.openedParent(`${ordered ? 'ordered' : 'delayed'} replies: the second click opens the parent`);
+    view.release(); await view.settle();
+    assert.equal(view.lookups().length, 2, 'two clicks, two lookups');
+    assert.notEqual(view.lookups()[0].requestId, view.lookups()[1].requestId, 'each lookup carries its own request id');
+    assert.equal(view.at().session, parentId);
+    assert.equal(await view.unavailable().count(), 0, 'the earlier miss shows no error');
+  }
+});
+
+test('a lookup held through a completed refresh of the same session is dropped', { timeout: 90000 }, async t => {
+  const view = await parentPage(t, (_server, research) => [parentRecord(research)]), { page, workerId } = view;
+  for (const ordered of [false, true]) {
+    await view.openWorker(); view.holdLookup(ordered);
+    await view.chip().click();
+    await view.until(() => view.held.length === 1, 'the parent lookup reply is held');
+    await page.getByRole('button', { name: 'Refresh current session' }).click();
+    if (ordered) { await view.until(() => view.heldFrame('sessionLoaded'), 'the refresh reply is held behind the lookup'); view.release(); }
+    await view.until(async () => view.loaded.includes(workerId) && await view.chip().count() === 1, 'the refresh reloads the worker');
+    view.release();
+    await view.stayed(`${ordered ? 'ordered' : 'delayed'} reply after the refresh: the worker stays selected`);
+    assert.equal(view.at().session, workerId);
+    assert.equal(await view.unavailable().count(), 0);
+  }
+});
+
+test('a lookup sent before /clear is dropped', { timeout: 90000 }, async t => {
+  const view = await parentPage(t, (_server, research) => [parentRecord(research)]), { page } = view;
+  for (const ordered of [true, false]) {
+    await view.openWorker(); view.holdLookup(ordered);
+    await view.chip().click();
+    await view.until(() => view.held.length === 1, 'the parent lookup reply is held');
+    await page.locator('textarea').fill('/clear '); // the trailing space closes the command menu; send trims it
+    await page.locator('textarea').press('Enter');
+    await view.until(() => view.sent.some(frame => frame.type === 'send' && frame.text === '/clear'), '/clear was sent');
+    await view.until(() => ordered ? view.heldFrame('clear') : view.received.some(frame => frame.type === 'clear'), 'the server confirmed /clear');
+    view.release();
+    await view.stayed(`${ordered ? 'ordered' : 'delayed'} reply after /clear: the parent is not opened`);
+  }
+});
+
+test('a replaced parent edge drops a held lookup and an earlier miss, and a title change does not', { timeout: 90000 }, async t => {
+  const view = await parentPage(t, (_server, research) => [parentRecord(research)]), { page, server, research } = view;
+  await view.openWorker(); view.holdLookup(false);
+  await view.chip().click();
+  await view.until(() => view.held.length === 1, 'the parent lookup reply is held');
+  await view.replaceParent();
+  view.release();
+  await view.stayed('a held success for a former parent does not open it');
+  assert.equal(await view.unavailable().count(), 0);
+
+  writeCatalog(server, []);
+  await view.openWorker();
+  await view.chip().click();
+  await view.unavailable().waitFor({ timeout: 5000 });
+  await view.replaceParent();
+  writeCatalog(server, [parentRecord(research)]);
+  assert.equal(await view.unavailable().count(), 0, 'the miss for a former parent is cleared');
+  assert.equal(await page.getByRole('button', { name: 'Retry parent session' }).count(), 0, 'no Retry for a former parent');
+  await view.stayed('the former parent is not opened');
+
+  await view.openWorker(); view.holdLookup(false);
+  await view.chip().click();
+  await view.until(() => view.held.length === 1, 'the parent lookup reply is held');
+  view.graphDelta({ nodes: [{ ...view.graph.nodes.find(node => node.id === parentId), title: 'Renamed parent' }] });
+  await view.chip('Renamed parent').waitFor();
+  view.release();
+  await view.openedParent('a title change keeps the lookup');
+});
+
+test('Escape with the session bar hidden shows a parent lookup miss', { timeout: 90000 }, async t => {
+  const view = await parentPage(t), { page } = view;
+  await view.openWorker();
+  await page.getByRole('button', { name: 'Hide session bar' }).click();
+  await page.keyboard.press('Escape');
+  await view.until(() => view.lookups().length === 1, 'Escape sends the lookup');
+  await view.unavailable().waitFor({ timeout: 5000 });
+  await page.getByRole('button', { name: 'Retry parent session' }).waitFor();
+  await view.stayed('a miss does not open the parent');
 });
 
 // In process: the graph service must not read the session catalog on graph changes, and a node's
