@@ -428,22 +428,23 @@ test('a clear from another client drops a pending parent lookup', { timeout: 120
 test('a replaced parent edge drops a held lookup and an earlier miss, and a title change does not', { timeout: 120000 }, async t => {
   const view = await parentPage(t, (_server, research) => [parentRecord(research)]), { page, server, research } = view;
   // Review round 3: the replacing delta and the held reply arrive back to back on the page socket, with no
-  // render between them. A page listener records the order in which the page received them.
+  // render between them. A page listener records the order in which the page received them, each graph
+  // frame with its revision: another graph frame may arrive first, so only the replacing one is matched.
   await view.openWorker(); view.holdLookup(false);
   await page.evaluate(() => {
     window.parentReceipts = [];
     window.addEventListener('message', ({ data }) => {
-      if (data?.type === 'agentGraph' && data.upsert) window.parentReceipts.push({ type: 'agentGraph', from: data.upsert.edges.map(edge => edge.from) });
+      if (data?.type === 'agentGraph' && data.upsert) window.parentReceipts.push({ type: 'agentGraph', revision: JSON.stringify(data.revision), from: data.upsert.edges.map(edge => edge.from) });
       if (data?.type === 'sessionFound') window.parentReceipts.push({ type: 'sessionFound', found: data.session?.id ?? null });
     });
   });
   await view.chip().click();
   await view.until(() => view.heldFrame('sessionFound'), 'the parent lookup reply is held');
-  await view.replaceParent({ wait: false });
+  const replacing = JSON.stringify((await view.replaceParent({ wait: false })).revision);
   view.release();
   await view.stayed('a reply right behind the replacing delta does not open the former parent');
-  const receipts = await page.evaluate(() => window.parentReceipts);
-  assert.deepEqual(receipts, [{ type: 'agentGraph', from: [view.replacement] }, { type: 'sessionFound', found: parentId }], 'the page received the delta before the reply');
+  const receipts = (await page.evaluate(() => window.parentReceipts)).filter(receipt => receipt.type === 'sessionFound' || receipt.revision === replacing);
+  assert.deepEqual(receipts, [{ type: 'agentGraph', revision: replacing, from: [view.replacement] }, { type: 'sessionFound', found: parentId }], 'the page received the delta before the reply');
   await view.chip('Replacement parent').waitFor({ timeout: 5000 });
   assert.equal(await view.chip().count(), 1, 'only the replacement chip remains');
   assert.equal(await view.unavailable().count(), 0);
