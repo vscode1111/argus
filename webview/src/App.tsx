@@ -138,7 +138,10 @@ function AppInner() {
   const pendingSessionId = React.useRef<string | null>(initialSessionId);
   const pendingSelectionRequest = React.useRef<string | null>(null);
   const selectionInstance = React.useRef(crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`);
+  // Every selection intent advances the sequence, so work started for an earlier selection (a parent
+  // lookup) can tell that another began since, even when it ended on the same session.
   const selectionSequence = React.useRef(0);
+  const nextSelection = () => `${selectionInstance.current}:${++selectionSequence.current}`;
   const newSessionPending = React.useRef(false);
   const previousActivitySessionId = React.useRef(sessionId);
   useEffect(() => {
@@ -577,6 +580,7 @@ function AppInner() {
   // slate, point the header at the new path, then have the WS bridge tear down the
   // socket and reopen it with the new ?dir= (a fresh server-side session).
   function switchWorkspace(path: string) {
+    nextSelection();
     setSessionPreview(null);
     pendingSessionId.current = null;
     pendingSelectionRequest.current = null;
@@ -603,7 +607,7 @@ function AppInner() {
     setSessionPreview(previewCache.current.get(path, id) ?? null);
     pendingSessionId.current = id;
     newSessionPending.current = false;
-    const selectionRequestId = `${selectionInstance.current}:${++selectionSequence.current}`;
+    const selectionRequestId = nextSelection();
     pendingSelectionRequest.current = selectionRequestId;
     beginSessionLoad(lines);
     if (path === state.workspacePath) {
@@ -668,7 +672,7 @@ function AppInner() {
             className="btn-icon"
             title="New chat"
             aria-label="New chat"
-            onClick={() => { newSessionPending.current = true; postMessage({ type: 'newSession' }); }}
+            onClick={() => { nextSelection(); newSessionPending.current = true; postMessage({ type: 'newSession' }); }}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
@@ -681,7 +685,7 @@ function AppInner() {
             title="Refresh current session"
             aria-label="Refresh current session"
             disabled={!sessionId}
-            onClick={() => { if (sessionId) { pendingSessionId.current = sessionId; const selectionRequestId = `${selectionInstance.current}:${++selectionSequence.current}`; pendingSelectionRequest.current = selectionRequestId; beginSessionLoad(sessionLines); postMessage({ type: 'refreshSession', id: sessionId, selectionRequestId }); } }}
+            onClick={() => { if (sessionId) { pendingSessionId.current = sessionId; const selectionRequestId = nextSelection(); pendingSelectionRequest.current = selectionRequestId; beginSessionLoad(sessionLines); postMessage({ type: 'refreshSession', id: sessionId, selectionRequestId }); } }}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M3 3v5h5" />
@@ -783,11 +787,11 @@ function AppInner() {
         )}
         <div className={showSessionBar ? 'chatPane sessionBarExpanded' : 'chatPane'}>
           {topRightActions}
-          <AgentConnections graph={graph} sessionId={loadingSession ? null : sessionId} visible={showSessionBar} toggleHost={agentToggleHost} onOpenSession={resumeWorkspaceSession} selectionPending={() => !!pendingSessionId.current || newSessionPending.current} />
+          <AgentConnections graph={graph} sessionId={loadingSession ? null : sessionId} visible={showSessionBar} toggleHost={agentToggleHost} onOpenSession={resumeWorkspaceSession} selection={() => selectionSequence.current} />
           <div className="transcriptRegion" ref={element => { if (element) element.inert = loadingSession; }}><TranscriptTarget.Provider value={transcriptTarget}><MarkdownBreaksContext.Provider value={hardLineBreaks}>
             <MessageList ref={messageListRef} messages={state.messages} streaming={state.streaming} login={state.login} logCount={state.logs.length} historySessionId={state.historySessionId} historyBefore={state.historyBefore} historyRevision={state.historyRevision} onLoadEarlier={(id, before, revision, prefetch) => postMessage({ type: 'loadEarlier', id, before, revision, prefetch })} />
           </MarkdownBreaksContext.Provider>{state.interaction && !state.interaction.sourceToolId && !loadingSession && <div className="transcriptPrompt"><ProviderInteraction key={`${sessionId}:${state.interaction.id}`} request={state.interaction} sessionId={sessionId} workspace={state.workspacePath} /></div>}</TranscriptTarget.Provider></div>
-          <div ref={element => { if (element) element.inert = loadingSession; }}><InputArea draft={composerDraft} providerId={state.providerId} isStreaming={state.isStreaming} prefill={state.prefill} workspacePath={state.workspacePath} version={state.version} contextUsage={state.contextUsage} bgTasks={state.bgTasks} wsConnected={state.wsConnected} wsCloseReason={state.wsCloseReason} currentModel={state.currentModel} currentEffort={state.currentEffort} thinkingEnabled={state.thinkingEnabled} onSend={scrollToBottom} onStop={() => dispatch({ type: 'stop' })} focusRequest={inputFocusRequest} /></div>
+          <div ref={element => { if (element) element.inert = loadingSession; }}><InputArea draft={composerDraft} providerId={state.providerId} isStreaming={state.isStreaming} prefill={state.prefill} workspacePath={state.workspacePath} version={state.version} contextUsage={state.contextUsage} bgTasks={state.bgTasks} wsConnected={state.wsConnected} wsCloseReason={state.wsCloseReason} currentModel={state.currentModel} currentEffort={state.currentEffort} thinkingEnabled={state.thinkingEnabled} onSend={text => { if (text === '/clear') nextSelection(); scrollToBottom(); }} onStop={() => dispatch({ type: 'stop' })} focusRequest={inputFocusRequest} /></div>
           {loadingSession && (
             <div className={`sessionLoader${sessionPreview ? ' sessionLoaderCached' : ''}`} role="status" aria-live="polite" aria-busy={!loadTimedOut} aria-label="Loading session">
               <button className={`${action.button} ${action.secondary}`} type="button" onClick={() => setHistoryOpen(true)}>Choose another session</button>
@@ -798,7 +802,7 @@ function AppInner() {
                   <button className={`${action.button} ${action.secondary}`} type="button" onClick={() => {
                     if (!pendingSessionId.current) return;
                     const id = pendingSessionId.current;
-                    const selectionRequestId = `${selectionInstance.current}:${++selectionSequence.current}`;
+                    const selectionRequestId = nextSelection();
                     pendingSelectionRequest.current = selectionRequestId;
                     beginSessionLoad(loadSize);
                     postMessage({ type: 'resumeSession', id, selectionRequestId });

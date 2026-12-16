@@ -102,7 +102,7 @@ interface Props {
   currentModel?: string;
   currentEffort?: string;
   thinkingEnabled?: boolean;
-  onSend?: () => void;
+  onSend?: (text: string) => void;
   onStop?: () => void;
   focusRequest?: number;
 }
@@ -285,7 +285,7 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
     setSlashQuery(null);
     postMessage({ type: 'send', text, images: images.length > 0 ? images : undefined, mode });
     setImages([]);
-    onSend?.();
+    onSend?.(text);
     if (!isVsCode && typeof Notification !== 'undefined' && Notification.permission === 'default') {
       Notification.requestPermission();
     }

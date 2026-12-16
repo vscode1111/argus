@@ -1,4 +1,4 @@
-import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { GraphNode, GraphView } from '../hooks/useAgentGraph';
 import { useEscapeKey } from '../hooks/useEscapeKey';
@@ -118,9 +118,11 @@ function useChildList(sessionId: string | null, height: number | null) {
   return ref;
 }
 const MIN_LIST_HEIGHT = 44;
+let lookupSequence = 0;
 
-interface Props { graph: GraphView; sessionId: string | null; visible: boolean; toggleHost: HTMLElement | null; onOpenSession(workspace: string, id: string): void; selectionPending(): boolean }
-export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpenSession, selectionPending }: Props) {
+// selection() is App's selection sequence, which every selection intent advances.
+interface Props { graph: GraphView; sessionId: string | null; visible: boolean; toggleHost: HTMLElement | null; onOpenSession(workspace: string, id: string): void; selection(): number }
+export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpenSession, selection }: Props) {
   const [listHeight, setListHeight] = useState<number | null>(null);
   const listElement = useRef<HTMLDivElement | null>(null);
   const measurement = useRef<ResizeObserver | null>(null);
@@ -141,45 +143,56 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   const expanded = !!sessionId && openFor === sessionId;
   // A Codex session opens only in its recorded workspace, which a stored parent link may lack: earlier
   // tokenless binds stored the worker's, and the record can be saved after the bind. So a Codex parent
-  // is looked up by id when followed, as Session History does, and opens only for a matching reply.
-  const parentLookup = useRef<{ from: string; id: string } | null>(null);
+  // is looked up by id when followed, as Session History does, and opens only for the reply to the
+  // current lookup, while the same selection and the parent edge it followed last.
+  const parentLookup = useRef<{ from: string; id: string; requestId: string; selection: number } | null>(null);
   const [unavailable, setUnavailable] = useState<{ from: string; id: string } | null>(null);
+  const { snapshot, error, loading } = graph;
+  const parents = new Set(snapshot?.edges.filter(e => e.kind !== 'peer' && e.to === sessionId).map(e => e.from));
+  const parentNodes = snapshot?.nodes.filter(node => parents.has(node.id)) ?? [];
   const go = (workspace: string, id: string) => {
     parentLookup.current = null;
     if (expanded) setOpenFor(id);
     onOpenSession(workspace, id);
   };
   const lookUpParent = (id: string) => {
-    if (!sessionId) return;
-    parentLookup.current = { from: sessionId, id };
+    if (!sessionId || !parents.has(id)) return;
+    const requestId = `parent-${++lookupSequence}`;
+    parentLookup.current = { from: sessionId, id, requestId, selection: selection() };
     setUnavailable(null);
-    postMessage({ type: 'findSession', id });
+    postMessage({ type: 'findSession', id, requestId });
   };
   const goParent = (node: GraphNode) => node.providerId === 'codex' ? lookUpParent(node.id) : go(node.workspace, node.id);
   useWebviewMessage(e => {
     const pending = parentLookup.current;
-    if (e.data?.type !== 'sessionFound' || !pending || e.data.query !== pending.id) return;
+    if (e.data?.type !== 'sessionFound' || !pending || e.data.requestId !== pending.requestId || e.data.query !== pending.id) return;
     parentLookup.current = null;
-    // Another selection started since (a new chat, another session or workspace): drop the reply.
-    if (pending.from !== sessionId || selectionPending()) return;
+    // A selection started since (refresh, another session or workspace, New chat, /clear), or the edge is gone.
+    if (pending.from !== sessionId || pending.selection !== selection() || !parents.has(pending.id)) return;
     const session = e.data.session;
     if (session?.id === pending.id && typeof session.workspacePath === 'string') go(session.workspacePath, pending.id);
     else setUnavailable(pending);
   });
+  // A replaced parent edge (a transfer) drops the lookup and the miss that followed it.
+  useEffect(() => {
+    if (!snapshot || !sessionId) return;
+    if (parentLookup.current && !parents.has(parentLookup.current.id)) parentLookup.current = null;
+    setUnavailable(current => current && !parents.has(current.id) ? null : current);
+  }, [snapshot, sessionId]);
   const listRef = useChildList(sessionId, listHeight);
   const bindList = useCallback((element: HTMLDivElement | null) => {
     measurement.current?.disconnect(); measurement.current = null; listElement.current = element; listRef(element);
     if (element) { const update = () => setActualHeight(element.clientHeight); measurement.current = new ResizeObserver(update); measurement.current.observe(element); update(); }
   }, [listRef]);
   const listId = useId();
-  const { snapshot, error, loading } = graph;
-  const parents = new Set(snapshot?.edges.filter(e => e.kind !== 'peer' && e.to === sessionId).map(e => e.from));
-  const parentNodes = snapshot?.nodes.filter(node => parents.has(node.id)) ?? [];
   useEscapeKey(() => {
     const parent = parentNodes[0];
     if (parent) goParent(parent);
   }, { fallback: true });
-  if (!sessionId || !visible) return null;
+  const missingParent = unavailable?.from === sessionId ? unavailable.id : null;
+  const missing = missingParent && <div className={styles.error}><span role="alert">Parent session is not available: its workspace is not recorded yet.</span><button className={`${action.button} ${action.secondary}`} type="button" aria-label="Retry parent session" onClick={() => lookUpParent(missingParent)}>Retry</button></div>;
+  // Escape follows a parent with the session bar hidden too, so its miss shows there as well.
+  if (!sessionId || !visible) return missing ? <section className={styles.panel} aria-label="Linked sessions">{missing}</section> : null;
   const children = new Set(snapshot?.edges.filter(e => e.kind !== 'peer' && e.from === sessionId).map(e => e.to));
   const own = snapshot?.nodes.find(n => n.id === sessionId);
   if (snapshot && !parents.size && !children.size && own?.role !== 'orchestrator') return null;
@@ -225,7 +238,6 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     <title>Parents</title>
     <path d="M7 8l5-5 5 5M12 3v10m-6 8v-4h12v4m-6-8v4" />
   </svg>;
-  const missingParent = unavailable?.from === sessionId ? unavailable.id : null;
   const headerItems = <>
     {parents.size > 0 && <div className={styles.headerParents} role="group" aria-label="Parent sessions">{parentNodes.map(parentChip)}</div>}
     {toggle}
@@ -237,7 +249,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     {loading && <span role="status">Loading linked sessions…</span>}
     {!snapshot && !loading && !error && <span role="status">Waiting for connection…</span>}
     {error && <div className={styles.error}><span role="alert">{error}</span><button className={`${action.button} ${action.secondary}`} type="button" aria-label="Retry linked sessions" onClick={graph.refresh}>Retry</button></div>}
-    {missingParent && <div className={styles.error}><span role="alert">Parent session is not available: its workspace is not recorded yet.</span><button className={`${action.button} ${action.secondary}`} type="button" aria-label="Retry parent session" onClick={() => lookUpParent(missingParent)}>Retry</button></div>}
+    {missing}
     {!toggleHost && parents.size > 0 && <div className={styles.parents}>{parentsIcon}{parentNodes.map(link)}</div>}
     {!toggleHost && toggle}
     {hasAgents && <div id={listId} className={styles.listContainer} hidden={!expanded}>
