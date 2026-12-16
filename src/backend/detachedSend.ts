@@ -1,0 +1,319 @@
+import { detachedReceipts } from './detachedOwner';
+import { onAgentGraphChange, onNativeTerminal } from './agentGraphLive';
+import type { DetachedReceipts, IdleRow } from './detachedReceipt';
+import { createHash } from 'node:crypto';
+import type { AgentGraph } from './agentGraph';
+import { name } from './agentGraphValidation';
+import { scheduledRetry } from './agentDelivery';
+import { acquireSessionEntry, findAgentState, listAgentStates } from './channel';
+import { hasPendingWorkspaceInput } from './agentPendingInputs';
+import { withAutomaticMarker } from './automaticMarker';
+import { runtime, restoreSelection } from './providers/registry';
+import { sameWorkspace } from './providers/store';
+import type { SessionState } from './sessionState';
+
+const hash = (fields: unknown[]) => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+
+function resolveAuthority(store: AgentGraph, company: string, goal: string, key: string, sessionId: string, owner: string, caller?: SessionState) {
+  return store.identitySnapshot((graph, archived) => {
+    const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
+    const binding = scope?.data?.workers[key];
+    const child = graph.nodes.find(n => n.id === sessionId);
+    const parent = graph.nodes.find(n => n.id === owner);
+    const edge = graph.edges.find(e => e.from === owner && e.to === sessionId && e.kind !== 'peer');
+    if (!scope || !binding || binding.sessionId !== sessionId || binding.providerId !== 'codex'
+      || !child || child.company !== company || child.goal !== goal || child.providerId !== 'codex'
+      || child.role !== binding.role || !['work','review'].includes(child.role) || !sameWorkspace(child.workspace, binding.workspace)
+      || !parent || parent.company !== company || caller && (parent.providerId !== caller.selection.providerId || !sameWorkspace(parent.workspace, caller.workspaceDir))
+      || archived.has(owner) || archived.has(sessionId as string)
+      || !edge?.grantId) throw Error('agent_forbidden');
+    return { binding, stop: child.stopGeneration ?? 0, stopped: child.userStopped === true, storeId: graph.storeId, grant: edge.grantId, revision: scope.revision,
+      identity: hash([graph.storeId, company, goal, key, owner, parent.createdAt, sessionId, child.createdAt, child.role, child.workspace, edge.kind, edge.grantId]) };
+  });
+}
+
+type Authority = ReturnType<typeof resolveAuthority>;
+export function idleQueueStatus(store: AgentGraph, message: Record<string, unknown>) {
+  const caller = findAgentState(message.agentToken);
+  if (!caller?.sessionId) throw Error('agent_forbidden');
+  const company = name(message.company);
+  const goal = message.goal === undefined ? '' : name(message.goal);
+  const key = message.key === undefined ? '' : name(message.key);
+  const receipts = detachedReceipts(store.file);
+  if (!receipts?.idleEnabled) throw Error('idle_queue_unavailable');
+  return receipts.idleSummary(caller.sessionId, company, goal, key).flatMap(row => {
+    try {
+      const current = resolveAuthority(store, row.company, row.goal, row.key, row.session, row.owner, caller);
+      if (current.identity !== row.binding || current.revision !== row.revision || current.stop !== row.stop || current.stopped) return [];
+      return [{ operationId: row.operation, sessionId: row.session, goal: row.goal, key: row.key,
+        status: 'queued' as const, expiresAt: row.expires }];
+    } catch (error) {
+      if (error instanceof Error && error.message === 'agent_forbidden') return [];
+      throw error;
+    }
+  });
+}
+
+type Init = (s: SessionState) => void;
+type Reserved = (id: string) => boolean;
+
+export async function detachedCommand(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void,
+  reserved: (id: string) => boolean) {
+  const receipts = detachedReceipts(store.file);
+  if (!receipts) throw Error('detached_owner_unavailable');
+  const lookup = msg.type === 'getDetachedReceipt';
+  const queued = msg.type === 'sendWhenIdle';
+  if (queued && (!receipts.idleEnabled || idleQueue?.store !== store)) throw Error('idle_queue_unavailable');
+  const fields = ['type', 'requestId', 'agentToken', 'company', 'goal', 'key', 'operationId', 'sessionId'];
+  if (!lookup) fields.push('text', 'expectedStoreId', 'expectedRevision', 'expectedMode', 'observedGrants');
+  const { operationId, sessionId } = msg;
+  if (Object.keys(msg).some(k => msg[k] !== undefined && !fields.includes(k)) || typeof operationId !== 'string'
+    || !/^[A-Za-z0-9_-]{1,128}$/.test(operationId) || typeof sessionId !== 'string'
+    || !/^codex:[A-Za-z0-9_-]{1,128}$/.test(sessionId)) throw Error('invalid_detached_request');
+  const company = name(msg.company), goal = name(msg.goal), key = name(msg.key);
+  const caller = findAgentState(msg.agentToken);
+  if (!caller?.sessionId || caller.sessionId === sessionId) throw Error('agent_forbidden');
+  const owner = caller.sessionId;
+  function authority() {
+    if (findAgentState(msg.agentToken) !== caller || caller?.sessionId !== owner) throw Error('agent_forbidden');
+    return resolveAuthority(store, company, goal, key, sessionId as string, owner, caller);
+  }
+  const selected = authority();
+  const { binding, storeId, grant, revision, identity } = selected;
+  const readReceipt = (digest?: string) => {
+    if (authority().identity !== identity) throw Error('agent_forbidden');
+    const receipt = receipts.lookup(operationId as string, identity, digest);
+    if (receipt.status === 'admitted') {
+      const live = listAgentStates().find(s => s.sessionId === sessionId && sameWorkspace(s.workspaceDir, binding.workspace));
+      if (live?.runtime?.activeTurnId !== receipt.turnId) return { ...receipt, status: 'outcome-unknown' };
+      if (live?.runtime?.detachedTerminalStorage) return { ...receipt, status: live.runtime.detachedTerminalStorage };
+      if (live?.interaction && receipt.turnId && live.runtime?.hasDetachedInteraction?.(receipt.turnId, live.interaction.id)) {
+        return { ...receipt, status: 'needs-input' };
+      }
+      if (live?.runtime?.detachedTerminalGap) return { ...receipt, status: 'outcome-unknown' };
+    }
+    return receipt;
+  };
+  if (lookup) return readReceipt();
+  if (typeof msg.text !== 'string' || !msg.text.trim()) throw Error('invalid_detached_text');
+  const text = withAutomaticMarker(msg.text);
+  if (Buffer.byteLength(text) > 65536) throw Error('invalid_detached_text');
+  const mode = binding.mode ?? 'full-access';
+  if (msg.expectedStoreId !== storeId || !Array.isArray(msg.observedGrants) ||
+    !msg.observedGrants.includes(grant) || !Number.isSafeInteger(msg.expectedRevision) ||
+    !['edit', 'plan', 'full-access'].includes(String(msg.expectedMode))) throw Error('detached_binding_changed');
+  const digest = hash([queued ? 'when-idle' : 'send', msg.text, storeId, grant, msg.expectedRevision, msg.expectedMode, binding.model, binding.effort]);
+  if (msg.expectedRevision !== revision || msg.expectedMode !== mode) {
+    try { return readReceipt(digest); } catch { throw Error('detached_binding_changed'); }
+  }
+  if (queued) {
+    const live = listAgentStates().find(s => s.sessionId === sessionId && sameWorkspace(s.workspaceDir, binding.workspace));
+    let predecessor: string | null | undefined;
+    if (live?.runtime && !live.runtime.reconnectNeeded && !live.interaction?.async && !selected.stopped) {
+      const turn = live.runtime.provenTurnId;
+      predecessor = live.runtime.active ? turn && turn.length <= 160 ? turn : undefined : null;
+    }
+    receipts.enqueueIdle({ operation: operationId, session: sessionId, owner, company, goal, key, revision,
+      stop: selected.stop, expires: Date.now() + idleQueue!.ttl, text, binding: identity, digest, predecessor }, idleQueue!.limits);
+    const result = readReceipt(digest);
+    if (result.status === 'queued') idleQueue!.arm(operationId, msg.agentToken);
+    return result;
+  }
+  if (!receipts.claim(operationId, sessionId, identity, digest, revision)) return readReceipt(digest);
+
+  await dispatch(receipts, operationId, sessionId, text, mode, caller, init, reserved, selected, authority);
+  return readReceipt(digest);
+}
+
+function workerReady(state: SessionState, sessionId: string, binding: Authority['binding'], reserved: Reserved): boolean {
+  const configuration = state.runtime?.getSessionControl?.().configuration?.status;
+  return state.sessionId === sessionId &&
+    state.selection.providerId === 'codex' && state.selection.model === binding.model && state.selection.effort === binding.effort &&
+    listAgentStates().filter(s => s.sessionId === sessionId).length === 1 &&
+    !state.interaction && !state.stopping && !state.pendingBgTasks.size && !state.pendingFollowUp &&
+    !state.pendingFollowUpScheduled && !scheduledRetry(state) && !reserved(sessionId) &&
+    !hasPendingWorkspaceInput(state.workspaceDir) && configuration !== 'queued' && configuration !== 'applied';
+}
+
+async function dispatch(receipts: DetachedReceipts, operationId: string, sessionId: string, text: string, mode: 'edit' | 'plan' | 'full-access',
+  caller: SessionState, init: Init, reserved: Reserved, selected: Authority, authority: () => Authority, queueStore?: AgentGraph) {
+  const { binding, revision, identity } = selected;
+  const queued = !!queueStore;
+  let prepared = true;
+  let submitted = false;
+  let superseded = false;
+  let lease: ReturnType<typeof acquireSessionEntry> | undefined;
+  try {
+    lease = acquireSessionEntry(binding.workspace, sessionId, caller.daemonPort ?? 0);
+    const state = lease.state;
+    if (lease.created) restoreSelection(state, sessionId);
+    init(state);
+    const eligible = () => workerReady(state, sessionId, binding, reserved);
+    if (!eligible() || state.runtime?.active || state.currentProc && !state.cliDone) {
+      if (queued) return;
+      throw Error('detached_worker_busy');
+    }
+    const adapter = runtime(state);
+    await adapter.send({ text, mode }, {
+      inboxOnly: true, nextTurnOnly: true,
+      yieldToNewInput: queueStore ? () => {
+        if (submitted || superseded) return;
+        // This fence must succeed before manual input can proceed. The queue
+        // ledger can be busy right now, so invalidate through the bound graph.
+        queueStore.supersedeIdle(sessionId);
+        superseded = true;
+      } : undefined,
+      valid: () => state.runtime === adapter && eligible(),
+      admitted: () => {
+        if (!queued) {
+          receipts.beforeWrite(operationId);
+          prepared = false;
+        }
+        try {
+          const current = authority();
+          if (current.revision !== revision || current.identity !== identity || (current.binding.mode ?? 'full-access') !== mode
+            || current.binding.model !== binding.model || current.binding.effort !== binding.effort || !eligible()) {
+            throw Error('detached_binding_changed');
+          }
+          if (!receipts.available()) throw Error('detached_owner_unavailable');
+          if (queued) receipts.idleBeforeWrite(operationId);
+          submitted = true;
+        } catch (error) {
+          // Still inside RPC.beforeWrite: stdin has received zero bytes for this request.
+          if (!queued) receipts.refuse(operationId, 'dispatch-unknown');
+          throw error;
+        }
+      },
+      detached: {
+        accepted: id => receipts.accepted(operationId, id),
+        terminal: (id, outcome) => receipts.terminal(operationId, id, outcome),
+      },
+    });
+  } finally {
+    lease?.release();
+    if (!queued && prepared) receipts.refuse(operationId);
+  }
+}
+
+function queueLimit(name: string, fallback: number, maximum: number): number {
+  const value = Number(process.env['ARGUS_IDLE_' + name]);
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, maximum) : fallback;
+}
+
+class IdleQueue {
+  readonly ttl = queueLimit('TTL_SECONDS', 900, 3600) * 1000;
+  readonly limits = [
+    queueLimit('TARGET_COUNT', 2, 8), queueLimit('TARGET_BYTES', 128 * 1024, 512 * 1024),
+    queueLimit('COMPANY_COUNT', 8, 32), queueLimit('COMPANY_BYTES', 512 * 1024, 2 * 1024 * 1024),
+    queueLimit('TOTAL_COUNT', 32, 128), queueLimit('TOTAL_BYTES', 2 * 1024 * 1024, 8 * 1024 * 1024),
+  ];
+  private readonly armed = new Map<string, unknown>();
+  private readonly dispatching = new Set<string>();
+  private timer?: NodeJS.Immediate;
+  private closed = false;
+  private readonly interval: NodeJS.Timeout;
+  private readonly detach: (() => void)[];
+
+  constructor(readonly store: AgentGraph, private init: Init, private reserved: Reserved) {
+    this.detach = [
+      store.onChange(() => this.wake()),
+      onAgentGraphChange((_state, event) => {
+        if (!event || ['done', 'error', 'interaction_resolved', 'bgTasks', 'sessionAttached'].includes(String(event.type))) this.wake();
+      }),
+      onNativeTerminal((state, turn, outcome) => {
+        if (!state.sessionId || outcome === 'success' && state.interaction?.async) return;
+        try {
+          this.ledger()?.idleTerminal(state.sessionId, turn, outcome);
+        } catch { /* Without durable evidence the head stays held until expiry. */ }
+        this.wake();
+      }),
+    ];
+    this.interval = setInterval(() => this.wake(), 1000).unref();
+    this.wake();
+  }
+
+  private ledger(): DetachedReceipts | undefined {
+    const receipts = detachedReceipts(this.store.file);
+    return receipts?.idleEnabled ? receipts : undefined;
+  }
+
+  arm(operation: string, token: unknown): void {
+    this.armed.set(operation, token);
+    this.wake();
+  }
+
+  private wake(): void {
+    if (this.closed || this.timer) return;
+    this.timer = setImmediate(() => { this.timer = undefined; this.drain(); });
+  }
+
+  private check(row: IdleRow, caller?: SessionState): Authority {
+    const current = resolveAuthority(this.store, row.company, row.goal, row.key, row.session, row.owner, caller);
+    if (current.identity !== row.binding || current.revision !== row.revision || current.stop !== row.stop || current.stopped) {
+      throw Error('idle_assignment_changed');
+    }
+    return current;
+  }
+
+  private drain(): void {
+    try {
+      const ledger = this.ledger();
+      if (!ledger) return;
+      let rows = ledger.pendingIdle();
+      if (rows.some(row => row.expires <= Date.now())) {
+        ledger.expireIdle();
+        rows = ledger.pendingIdle();
+      }
+      const pending = new Set(rows.map(row => row.operation));
+      for (const operation of this.armed.keys()) if (!pending.has(operation)) this.armed.delete(operation);
+      const heads = new Set<string>();
+      for (const row of rows) {
+        let selected: Authority;
+        try { selected = this.check(row); } catch (error) {
+          if (error instanceof Error && ['agent_forbidden','idle_assignment_changed'].includes(error.message)) {
+            ledger.cancelIdle(row.operation);
+          }
+          continue;
+        }
+        if (row.outcome && row.outcome !== 'success') { ledger.cancelIdle(row.operation); continue; }
+        if (heads.has(row.session)) continue;
+        heads.add(row.session);
+        // The receipt snapshot saves a slot. Native admission still takes the transactional fence.
+        if (row.hasUnresolvedDispatch || row.outcome !== 'success' || this.dispatching.has(row.session) || this.dispatching.size >= 4) continue;
+        const token = this.armed.get(row.operation);
+        const caller = findAgentState(token);
+        if (!caller || caller.sessionId !== row.owner) continue;
+        const authority = () => {
+          if (this.closed || findAgentState(token) !== caller || caller.sessionId !== row.owner) throw Error('agent_forbidden');
+          return this.check(row, caller);
+        };
+        try { authority(); } catch { continue; }
+        const live = listAgentStates().find(state => state.sessionId === row.session && sameWorkspace(state.workspaceDir, selected.binding.workspace));
+        if (this.reserved(row.session) || hasPendingWorkspaceInput(selected.binding.workspace)
+          || live && (!workerReady(live, row.session, selected.binding, this.reserved)
+            || live.runtime?.active || live.currentProc && !live.cliDone)) continue;
+        this.dispatching.add(row.session);
+        void dispatch(ledger, row.operation, row.session, row.text, selected.binding.mode ?? 'full-access',
+          caller, this.init, this.reserved, selected, authority, this.store)
+          .catch(() => { /* The ledger determines whether another pre-write attempt is safe. */ })
+          .finally(() => { this.dispatching.delete(row.session); });
+      }
+    } catch { /* Ledger unavailable. Keep pending work intact and wait for the next wake. */ }
+  }
+
+  close(): void {
+    this.closed = true;
+    clearInterval(this.interval);
+    if (this.timer) clearImmediate(this.timer);
+    for (const off of this.detach) off();
+    this.armed.clear();
+  }
+}
+
+let idleQueue: IdleQueue | undefined;
+
+export function startIdleQueue(store: AgentGraph, init: Init, reserved: Reserved): () => void {
+  if (!detachedReceipts(store.file)?.idleEnabled) return () => {};
+  const queue = idleQueue = new IdleQueue(store, init, reserved);
+  return () => { queue.close(); if (idleQueue === queue) idleQueue = undefined; };
+}

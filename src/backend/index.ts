@@ -11,6 +11,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import { attachClientHandlers, startGraphDelivery } from './session';
 import { getOrCreateChannel, listAgentStates, reapIdleCliProcs, reapIdleClients, hasDispatchOwnership, onDispatchOwnership } from './channel';
 import { closeClient, isLocalAddress, listClients, normalizeAddress, noteClientConnect } from './clients';
+import { WorkdayHubGoals } from './workdayHubGoals';
 import { logAccess, pruneAccessLog, type AccessEvent } from './accessLog';
 import { checkRateLimit, createSession, hasPassword, isValidSession, noteLoginFailure, noteLoginSuccess, verifyPassword } from './auth';
 import { findWorkspaceForSession } from './sessions';
@@ -21,7 +22,8 @@ import { serveAgentScope } from './agentIdentity';
 import { createSuperNotify } from './superNotify';
 import { HOST_WORKER_AUTHORITY_PATH, HOST_WORKER_AUTHORITY_HEADER, loadHostWorkerAuthority } from './hostWorkerAuthority';
 import { TLSSocket } from 'node:tls';
-import { acquireGraphRuntimeLease } from './graphRuntimeLease';
+import { bindDetachedOwner } from './detachedOwner';
+import { acquireGraphRuntimeLease, validProtectedGraphLease } from './graphRuntimeLease';
 import { agentGraphPath, bindAgentGraphPath, agentGraphService } from './agentGraphRequests';
 import { createTransferHttp, validateTransferOperator, type TransferOperatorOptions } from './agentTransferHttp';
 
@@ -46,7 +48,9 @@ function reapSweepMs(): number {
 }
 
 export interface StartServerOptions {
+  workdayHubMcpConfig?: string;
   exclusiveGraphLease?: boolean;
+  detachedOwner?: boolean;
   transferOperator?: TransferOperatorOptions;
   // Programmatic authority only; no configuration enables legacy exclusion.
   superRuntimeOwnership?: import('./superRuntimeOwnership').SuperRuntimeOwnership;
@@ -116,6 +120,11 @@ const protectedGraphLeases = new Set<{ close(): void }>();
 
 export function startServer(options: StartServerOptions = {}): Promise<ArgusServer> {
   const workerAuthority = loadHostWorkerAuthority();
+  const hubGoals = workerAuthority && options.workdayHubMcpConfig ? new WorkdayHubGoals(options.workdayHubMcpConfig) : undefined;
+  const closeHubGoals = () => {
+    process.removeListener('exit', closeHubGoals);
+    hubGoals?.close();
+  };
   const protectedMode = options.exclusiveGraphLease === true;
   const transferOptions = options.transferOperator && Object.freeze({ ...options.transferOperator,
     credential: Object.freeze({ ...options.transferOperator.credential }), roots: Object.freeze({ ...options.transferOperator.roots }) });
@@ -134,7 +143,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   const nonce = randomBytes(16).toString('hex');
   let graphDelivery: ReturnType<typeof startGraphDelivery> | undefined;
   let transferHttp: ReturnType<typeof createTransferHttp> | undefined;
-  let runtimeReady = !transferOptions;
+  let runtimeReady = !transferOptions && !options.detachedOwner;
   const superNotify = createSuperNotify(nonce, () => graphDelivery?.delivery);
 
   // Serve the built webview directly over HTTP so a plain browser can use Argus at
@@ -460,6 +469,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   // and the extension pass nothing and stay alive).
   function shutdown(): void {
     runtimeReady = false;
+    closeHubGoals();
     transferHttp?.close(); transferHttp = undefined;
     graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener();
     clearIdleTimer();
@@ -575,6 +585,11 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
     noteClientConnect(ws, req, { browser: isBrowserClient });
     attachClientHandlers(ws, channel, MODEL, { onSettingsChange: enforceOrigins, getClientCount: clientCount, getClients: () => listClients(wss.clients, ws), closeClient: (id) => closeClient(wss.clients, id, ws), onAuthChange: enforceAuth, getServerPort: () => serverPort, onRestartRequest: options.onRespawn ? doRestart : undefined, onStopRequest: options.onIdleShutdown ? doStop : undefined, fresh: isBrowserClient, sessionId, panelId, strictTarget: strict ? { sessionId: sessionId!, workspace: workspaceDir, providerId: providerId! } : undefined,
       hostWorkerControl: workerAuthority && (() => workerAuthority.admits(req.socket)),
+      workdayGoalRead: hubGoals && ((snapshot, admitted) => hubGoals.read(snapshot, () =>
+        runtimeReady && admitted() && isLocalAddress(req.socket.remoteAddress ?? '') &&
+        /^https:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(req.headers.origin ?? '') &&
+        req.headers.origin === 'https://' + req.headers.host &&
+        !!workerAuthority?.admits(req.socket))),
       transferOperatorOrigin: () => transferHttp && httpsStatus.state === 'ready' ? transferOptions?.origin : undefined });
     if (strict && ws.readyState === 1) ws.send(JSON.stringify({ type: 'targetReady', sessionId, workspace: channel.getClientState(ws).workspaceDir, providerId }));
     broadcastClientCount();
@@ -685,10 +700,18 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       const actualPort = addr.port;
       try { if (transferOptions && requiredTls) await bindRequiredHttps(requiredTls); }
       catch (error) { httpServer.close(); fail(error as Error); return; }
-      try { if (transferOptions && workerAuthority) transferHttp = createTransferHttp(transferOptions, workerAuthority, agentGraphService().store, graphLease); }
-      catch (error) { httpServer.close(); fail(error as Error); return; }
-      try { if (protectedMode) graphLease.protect(); }
-      catch (error) { httpServer.close(); fail(error as Error); return; }
+      let releaseDetached: (() => void) | undefined;
+      try {
+        if (options.detachedOwner && protectedMode) releaseDetached = bindDetachedOwner(graphLease);
+        if (transferOptions && workerAuthority) {
+          if (options.detachedOwner && !validProtectedGraphLease(graphLease, graphLease.canonical)) throw Error('graph_transfer_authority_unavailable');
+          transferHttp = createTransferHttp(transferOptions, workerAuthority, agentGraphService().store, graphLease);
+        }
+        if (protectedMode && !options.detachedOwner) graphLease.protect();
+      } catch (error) {
+        releaseDetached?.();
+        httpServer.close(); fail(error as Error); return;
+      }
       try {
         graphDelivery = startGraphDelivery(MODEL, actualPort, options.dispatchSuper, options.superRuntimeOwnership, options.intakeSuper);
         runtimeReady = true;
@@ -696,6 +719,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       catch (error) {
         clearIdleTimer(); clearInterval(pingTimer); removeDispatchListener();
         graphDelivery?.stop();
+        releaseDetached?.();
         httpServer.close(); wss.close(); stopHttps(); if (!protectedMode) graphLease.close(); reject(error); return;
       }
       let httpClosed = false, socketsClosed = false;
@@ -733,7 +757,8 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       }, reapSweepMs());
       if (typeof reapTimer.unref === 'function') reapTimer.unref();
       httpServer.once('close', () => clearInterval(reapTimer));
-      resolve({ httpServer, port: actualPort, nonce, close: () => { runtimeReady = false; transferHttp?.close(); transferHttp = undefined; graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener(); clearIdleTimer(); clearInterval(pingTimer); clearInterval(reapTimer); wss.close(); httpServer.close(); stopHttps(); } });
+      if (hubGoals) process.once('exit', closeHubGoals);
+      resolve({ httpServer, port: actualPort, nonce, close: () => { runtimeReady = false; closeHubGoals(); transferHttp?.close(); transferHttp = undefined; graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener(); clearIdleTimer(); clearInterval(pingTimer); clearInterval(reapTimer); wss.close(); httpServer.close(); stopHttps(); } });
     }); } catch (error) { fail(error as Error); }
   });
   } catch (error) { releaseBeforeRuntime(); throw error; }

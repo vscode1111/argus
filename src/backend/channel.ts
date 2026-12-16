@@ -7,7 +7,8 @@ import { notifyPush } from './webPush';
 import { displaySegments, latestPage, rememberSessionReplay, replayPageBefore, type HistoryPageSource } from './sessionPages';
 import { noteRequestEvent } from './sessionStats';
 import { sessionJournal } from './sessionJournal';
-import { observeAgentGraph, notifyAgentGraph, onAgentGraphChange } from './agentGraphLive';
+import { hasApprovalHost, isCommandTool, isManagedCodexSession, projectApproval, projectApprovalHistory, summarizeCommandTool } from './managedApproval';
+import { observeAgentGraph, notifyAgentGraph, onAgentGraphChange, relayObservation } from './agentGraphLive';
 import { deliveryMetadata, scheduledRetry } from './agentDelivery';
 
 const MAX_HISTORY = 200;
@@ -144,7 +145,7 @@ export interface Channel {
   replaySnapshot(ws: WebSocket): void;
   /** Replay this client's entry (history + streaming snapshot). Returns false when the
    *  entry has nothing to replay, so the caller can fall back to loading from disk. */
-  replayHistory(ws: WebSocket, stored?: ReplayMessage[], source?: HistoryPageSource, selectionRequestId?: string): boolean;
+  replayHistory(ws: WebSocket, stored?: ReplayMessage[], source?: HistoryPageSource, selectionRequestId?: string, sourceSessionId?: string): boolean;
 }
 
 const registry = new Map<string, ChannelData>();
@@ -540,14 +541,23 @@ function createBroadcastForEntry(entry: SessionEntry): (msg: string) => void {
   return function broadcast(msg: string): void {
     if (entry.state.stagedBroadcast) { entry.state.stagedBroadcast.push(msg); return; }
     let parsed: Record<string, unknown> | undefined;
+    let publicEvent: Record<string, unknown> | undefined;
     try { parsed = JSON.parse(msg) as Record<string, unknown>; } catch {}
     if (parsed) {
       parsed = deliveryMetadata(entry.state, parsed); msg = JSON.stringify(parsed);
-      sessionJournal.observe(entry.state, entry.state.sessionId, parsed, entry.state.agentToken);
+      const call = parsed.call;
+      if ((parsed.type === 'tool_start' || parsed.type === 'tool_end') && call && typeof call === 'object' &&
+          isCommandTool(call) && isManagedCodexSession(entry.state.sessionId)) publicEvent = { ...parsed, call: summarizeCommandTool(call) };
+      if (parsed.type === 'interaction') {
+        const summary = projectApproval(undefined, entry.state);
+        if (summary?.protectedApproval) publicEvent = { ...parsed, request: summary };
+      }
+      const observation = entry.state.runtime?.privateRelayObservation ? relayObservation(publicEvent ?? parsed) : publicEvent ?? parsed;
+      sessionJournal.observe(entry.state, entry.state.sessionId, observation, entry.state.agentToken);
       noteRequestEvent(entry.state, parsed);
       applyMsg(entry, parsed);
-      observeAgentGraph(entry.state, parsed);
-      notifyPush(entry.state, parsed);
+      observeAgentGraph(entry.state, observation);
+      notifyPush(entry.state, observation);
     }
     if (parsed?.type === 'contextUsage') entry.lastContextUsage = { sessionId: entry.state.sessionId, frame: msg };
     if (parsed?.type === 'clear') entry.lastContextUsage = null;
@@ -555,7 +565,9 @@ function createBroadcastForEntry(entry: SessionEntry): (msg: string) => void {
     const gated = parsed ? SESSION_STREAM_EVENTS.has(parsed.type as string) : false;
     for (const ws of entry.clients) {
       if (ws.readyState === 1 && (!gated || !entry.browsingClients.has(ws))) {
-        try { ws.send(msg); } catch { /* closing */ }
+        try {
+          ws.send(publicEvent && !hasApprovalHost(ws) ? JSON.stringify(publicEvent) : msg);
+        } catch { /* closing */ }
       }
     }
   };
@@ -588,14 +600,16 @@ function replaySnapshotToClient(entry: SessionEntry, ws: WebSocket, blocks = ent
   if (!entry.snapshot || !hasActiveTurn(entry)) return;
   try { ws.send(JSON.stringify(deliveryMetadata(entry.state, { type: 'thinking_start', reused: true, startedAt: entry.snapshotStartedAt ?? undefined }))); } catch { return; }
   if (thinking) { try { ws.send(JSON.stringify({ type: 'thinking_chunk', text: thinking })); } catch { return; } }
+  const hideCommandDetails = !hasApprovalHost(ws) && isManagedCodexSession(entry.state.sessionId);
   for (const block of blocks ?? []) {
     try {
       if (block.type === 'text') {
         ws.send(JSON.stringify({ type: 'text_chunk', text: block.text ?? '' }));
       } else if (block.type === 'tool') {
-        ws.send(JSON.stringify({ type: 'tool_start', call: block.call }));
+        const call = hideCommandDetails && block.call && isCommandTool(block.call) ? summarizeCommandTool(block.call) : block.call;
+        ws.send(JSON.stringify({ type: 'tool_start', call }));
         if (block.call?.result !== undefined || block.call?.error) {
-          ws.send(JSON.stringify({ type: 'tool_end', call: block.call }));
+          ws.send(JSON.stringify({ type: 'tool_end', call }));
         }
       } else if (block.type === 'user_inject') {
         ws.send(JSON.stringify({ type: 'user_inject', text: block.text ?? '', images: block.images }));
@@ -690,13 +704,14 @@ function replayToClient(entry: SessionEntry, ws: WebSocket, stored?: ReplayMessa
   const history = trimmed ? [...(merged ?? entry.history), ...snapshot.earlier] : cached;
   rememberSessionReplay(ws, entry.state.sessionId, history, source);
   const before = replayPageBefore(ws, trimmed ? displaySegments(history).length : stored && page ? Math.min(page.before, displaySegments(cached).length) : 0);
-  try { ws.send(JSON.stringify({ type: 'sessionLoaded', id: entry.state.sessionId, messages: page?.messages ?? entry.history, before, hasMore: before > 0, ...(selectionRequestId === undefined ? {} : { selectionRequestId }) })); } catch { return; }
+  const messages = projectApprovalHistory(ws, entry.state.sessionId, page?.messages ?? entry.history);
+  try { ws.send(JSON.stringify({ type: 'sessionLoaded', id: entry.state.sessionId, messages, before, hasMore: before > 0, ...(selectionRequestId === undefined ? {} : { selectionRequestId }) })); } catch { return; }
   replaySnapshotToClient(entry, ws, snapshot?.blocks, trimmed ? '' : entry.snapshot?.thinking);
   if (entry.snapshot && hasActiveTurn(entry)) {
     const outputTokens = entry.state.completedOutputTokens + Math.ceil(entry.state.liveOutputChars / 4);
     try { ws.send(JSON.stringify({ type: 'token_update', inputTokens: entry.state.liveInputTokens, outputTokens })); } catch { /* closing */ }
   }
-  if (entry.state.interaction) ws.send(JSON.stringify({ type: 'interaction', request: entry.state.interaction }));
+  if (entry.state.interaction) ws.send(JSON.stringify({ type: 'interaction', request: projectApproval(ws, entry.state) }));
   if (replaying) ws.send(JSON.stringify({ type: 'replay_end', ...(selectionRequestId === undefined ? {} : { selectionRequestId }) }));
 }
 
@@ -975,13 +990,13 @@ export function getOrCreateChannel(dir: string, daemonPort?: number): Channel {
       if (entry) {
         ws.send(JSON.stringify({ type: 'replay_start' }));
         replaySnapshotToClient(entry, ws);
-        if (entry.state.interaction) ws.send(JSON.stringify({ type: 'interaction', request: entry.state.interaction }));
+        if (entry.state.interaction) ws.send(JSON.stringify({ type: 'interaction', request: projectApproval(ws, entry.state) }));
         ws.send(JSON.stringify({ type: 'replay_end' }));
       }
     },
-    replayHistory(ws, stored, source, selectionRequestId) {
+    replayHistory(ws, stored, source, selectionRequestId, sourceSessionId) {
       const entry = _cd.clientEntry.get(ws);
-      if (!entry) return false;
+      if (!entry || _cd.clientViewing.has(ws) || sourceSessionId !== undefined && entry.state.sessionId !== sourceSessionId) return false;
       // An entry can be bound to a session without ever having streamed it: opening a
       // finished session by deep link loads it from disk, leaving the entry's in-memory
       // history empty. Replaying that empty history would clear the client's view, so

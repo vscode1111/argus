@@ -21,10 +21,35 @@ function companyRoot(snapshot: GraphSnapshot | null, company: string) {
   if (!snapshot?.edges.some(edge => edge.to === candidate.id && edge.kind !== 'peer')) return candidate;
 }
 
+function GoalObservations({ rows }: { rows: NonNullable<Extract<HubObligationsReply, { ok: true }>['goalObservations']> }) {
+  return <section aria-label="Hub goal reconciliation">
+    <h3>Hub goal reconciliation</h3>
+    <ul className={styles.sessions}>{rows.map(row => <li key={JSON.stringify([row.company, row.goal])}>
+      <strong>{row.company} / {row.goal}</strong>
+      {row.freshness === 'unavailable' ? <p>Hub evidence unavailable</p> : <>
+        <p>{row.freshness === 'stale' ? 'Stale Hub evidence' : 'Fresh Hub evidence'} · <time dateTime={row.observedAt}>{row.observedAt}</time></p>
+        {row.status === 'missing' && <p>{row.freshness === 'stale' ? 'Previously missing from Hub' : 'Missing from Hub'}</p>}
+        {row.status === 'ambiguous' && <p>Ambiguous Hub links{row.complete ? '' : ' (additional matches)'}</p>}
+        {row.matches.map(match => <p key={match.id}>
+          Hub work state: {match.state} ({match.id}){match.userOverride ? ' · owner override' : ''}
+          {match.tracker && <> · Tracker: {match.tracker.trackerState ?? 'unknown'} ({match.tracker.freshness})
+            {match.tracker.divergence ? ' · differs from Hub work state' : ''}</>}
+        </p>)}
+      </>}
+    </li>)}</ul>
+  </section>;
+}
+
 export const ObligationsOverlay = memo(function ObligationsOverlay({ company, connected, snapshot, reply, refresh, onOpenSession }: Props) {
   const headingId = useId();
   const summaries = reply?.ok ? reply.summaries.filter(summary => !company || summary.company === company) : [];
-  const hasFailure = reply?.ok === false || summaries.some(summary => summary.status !== 'ready');
+  const observations = reply?.ok && snapshot ? (reply.goalObservations ?? []).filter(row =>
+    (!company || row.company === company) && row.scope && row.scope.storeId === snapshot.storeId &&
+    row.scope.storeRevision === snapshot.storeRevision && snapshot.scopes.some(scope =>
+      scope.owned === true && scope.company === row.company && scope.goal === row.goal &&
+      scope.revision === row.scope.revision && (scope.receipt ?? null) === row.scope.receipt)) : [];
+  const hasFailure = reply?.ok === false || summaries.some(summary => summary.status !== 'ready')
+    || observations.some(row => row.freshness !== 'fresh');
   return <section className={styles.overlay} aria-labelledby={headingId}>
     <header className={styles.header}>
       <h2 id={headingId}>Obligations</h2>
@@ -36,6 +61,7 @@ export const ObligationsOverlay = memo(function ObligationsOverlay({ company, co
     {connected && reply?.ok && !summaries.length && <p role="status">
       {company ? 'No hub summary for this company.' : 'No companies configured for obligations.'}
     </p>}
+    {connected && observations.length > 0 && <GoalObservations rows={observations} />}
     {connected && summaries.map(summary => {
       const root = companyRoot(snapshot, summary.company);
       return <section key={summary.company} aria-label={summary.company} className={styles.company}>

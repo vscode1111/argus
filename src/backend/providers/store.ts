@@ -44,6 +44,16 @@ export function sameWorkspace(a: string, b: string): boolean {
   return normalize(a) === normalize(b);
 }
 
+export function physicalWorkspaceIdentity(workspace: string): string | undefined {
+  if (!path.isAbsolute(workspace)) return;
+  try {
+    const canonical = fs.realpathSync.native(workspace);
+    if (!sameWorkspace(canonical, workspace)) return;
+    const stat = fs.statSync(canonical, { bigint: true });
+    if (stat.isDirectory() && stat.dev && stat.ino) return `${stat.dev}:${stat.ino}`;
+  } catch { /* Unavailable workspace cannot prove identity. */ }
+}
+
 export function sessionRecord(id: string, cwd?: string): SessionRecord | undefined {
   id = canonicalSessionId(id);
   return records().find(r => r.id === id && (cwd === undefined || sameWorkspace(r.cwd, cwd)));

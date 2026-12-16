@@ -6,13 +6,18 @@ import { createCodexSessionMetaReader, type ReplayMessage } from '../sessions';
 import type { RateLimitInfo } from '../accountUsage';
 import { AppServerRpc, ProviderRequestError, object, array, string, type JsonObject } from './rpc';
 import { stageInputEvents } from './nativeInput';
-import { records, sessionRecord, saveSession, forgetSession, sameWorkspace } from './store';
+import { records, sessionRecord, saveSession, forgetSession, sameWorkspace, physicalWorkspaceIdentity } from './store';
 import type { ProviderInteraction, ProviderModel, ProviderSelection } from '../../shared/provider';
 import { readConfig } from '../config';
 import { noteCodexUsage } from '../sessionStats';
 import { readHistoryItems } from './codexHistory';
 import { vpnMode } from '../providerVpn';
+import { notifyAgentGraph, notifyNativeTerminal } from '../agentGraphLive';
 import { retirementSettled } from '../superRetirementState';
+import { readLongBuildRequest } from './codexLongBuild';
+import { LONG_BUILD_TIMEOUT_KIND, STOP_FAILURE_KIND } from '../errorRetry';
+
+class StoppedBeforeTurnWrite extends AdmissionCancelled {}
 
 function nativeId(id: string): string {
   if (!/^codex:[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('Invalid conversation id');
@@ -228,19 +233,45 @@ export class CodexSession implements AgentSession {
   private busy = false;
   private stopping?: Promise<void>;
   private startPending?: Promise<void>;
+  private detached?: {
+    hooks: NonNullable<SendAdmission['detached']>;
+    turnId?: string;
+    earlyInteractions: { method: string; params: JsonObject; requestId?: string | number }[];
+    earlyEnds: Map<string, JsonObject>;
+    overflowed: boolean;
+  };
+  private preparingDetached = false;
+  private terminalStorage?: 'terminal-persistence-pending' | 'terminal-persistence-failed';
+  private terminalSettlement?: Promise<void>;
+  private providerLostAfterTerminal = false;
+  get detachedTerminalStorage() { return this.terminalStorage; }
   private interruptSettled?: () => void;
   private deltas = new Set<string>();
   private lastAgentMessageId = '';
   private interactions = new Map<string, { rpcId: string | number; method: string; params: JsonObject }>();
   private pendingInteractionIds: string[] = [];
+  private pendingAsyncTurn?: string;
   private pendingAsyncQuestion?: ProviderInteraction;
   private outputTokenBaseline?: number;
   private inputTokenBaseline?: number;
   private measuredInputTokens = 0;
   private lastUsageOutputTotal?: number;
   private idleTimer?: NodeJS.Timeout;
+  private longBuild?: NonNullable<ReturnType<typeof readLongBuildRequest>>['allowance'];
   private activeSelection?: ProviderSelection;
   private activeMode?: string;
+  private completionNotificationBody: string | null = null;
+  private relayObservation = false;
+  private relayResumeStatus?: { thread: string; blocked: boolean };
+  private lastRelayTurnId?: string;
+  private relayTransition?: {
+    frames: Array<{ method: string; params: JsonObject; requestId?: string | number; hadLongBuildProof: boolean }>;
+    bytes: number;
+    terminals: Map<string, JsonObject>;
+    terminalOverflow: boolean;
+  };
+  get privateRelayObservation(): boolean { return this.relayObservation; }
+  get relayRetrySuppressed(): boolean { return this.relayObservation && !this.relayTransition; }
   private inputRevision = 0;
   private configurations = new Map<string, ConfigurationOperation>();
   private configuration?: ConfigurationOperation;
@@ -248,9 +279,27 @@ export class CodexSession implements AgentSession {
   private configurationDispatch?: ConfigurationOperation;
   private startingConfiguration?: ConfigurationOperation;
   get active(): boolean { return this.busy; }
+  private pendingIdleStart?: () => void;
+  private confirmedTurnId?: string;
+  get provenTurnId(): string | undefined { return this.busy ? this.confirmedTurnId : undefined; }
   get activeTurnId(): string | undefined { return this.turnId; }
+  pendingCommandTurn(id: string): string | undefined {
+    const turn = this.provenTurnId;
+    const pending = this.interactions.get(id);
+    if (turn && this.turnId === turn && !this.closed && !this.stopping && !this.terminalStorage &&
+        this.pendingInteractionIds[0] === id && pending?.method === 'item/commandExecution/requestApproval' &&
+        pending.params.threadId === this.threadId && pending.params.turnId === turn) return turn;
+  }
+  hasDetachedInteraction(turnId: string, interactionId: string): boolean {
+    return this.detached?.turnId === turnId && (this.interactions.get(interactionId)?.params.turnId === turnId ||
+      (this.pendingAsyncQuestion?.id === interactionId && this.pendingAsyncTurn === turnId));
+  }
+  get detachedTerminalGap(): boolean { return this.detached?.overflowed === true; }
   get pid(): number | undefined { return this.rpc.pid; }
   get reconnectNeeded(): boolean { return this.closed; }
+  get liveRelayThread(): string | undefined {
+    if (!this.closed && this.rpc.pid && this.threadId && this.rpc.launchMode === vpnMode('codex')) return `codex:${this.threadId}`;
+  }
   get ownedRetirement(): boolean { return !!this.ownership; }
 
   private rpc: AppServerRpc;
@@ -264,7 +313,12 @@ export class CodexSession implements AgentSession {
 
   private bindRpc(): void {
     this.rpc.onMessage = (method, params, id) => this.receive(method, params, id);
-    this.rpc.onFailure = error => { if (!this.closed) { if (this.busy) this.fail(error); else this.dispose(); } };
+    this.rpc.onFailure = error => {
+      if (this.closed) return;
+      if (this.terminalStorage) { this.providerLostAfterTerminal = true; return; }
+      if (this.busy) this.fail(error);
+      else this.dispose();
+    };
   }
 
   getSessionControl(): SessionControl {
@@ -375,11 +429,24 @@ export class CodexSession implements AgentSession {
   private armIdleTimer(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     const config = readConfig();
-    if (!this.busy || this.interactions.size || !config.watchdogEnabled) return;
+    const longBuild = this.longBuild;
+    if (!this.busy || this.terminalStorage || this.interactions.size || this.stopping || !config.watchdogEnabled) return;
     this.idleTimer = setTimeout(() => {
-      this.fail(new Error('Provider stopped reporting progress. Its process was terminated; inspect the workspace before retrying.'));
+      const remaining = longBuild?.remaining() ?? 0;
+      if (!remaining) return this.failIdleTurn(!!longBuild);
+      this.state.sendLog?.('info', `Long-build watchdog: current native command still open, allowance ends in ${Math.ceil(remaining / 1000)}s`);
+      this.idleTimer = setTimeout(() => this.failIdleTurn(true), remaining);
+      this.idleTimer.unref();
     }, Math.max(30, config.watchdogTimeout) * 1000);
     this.idleTimer.unref();
+  }
+
+  private failIdleTurn(longBuild: boolean): void {
+    if (longBuild) {
+      this.fail(new Error('Provider stopped reporting progress. Shutdown was requested; descendant cleanup is unverified. Inspect the workspace before retrying.'), LONG_BUILD_TIMEOUT_KIND);
+    } else {
+      this.fail(new Error('Provider stopped reporting progress. Its process was terminated; inspect the workspace before retrying.'));
+    }
   }
 
   private emit(event: AgentEvent): void {
@@ -391,16 +458,39 @@ export class CodexSession implements AgentSession {
   }
 
   async send(input: TurnInput, admission?: SendAdmission): Promise<void> {
+    if (!admission?.detached) this.pendingIdleStart?.();
+    if (this.terminalStorage) throw Error('Detached terminal receipt is awaiting storage');
     const continuation = this.configurationDispatch;
     this.configurationDispatch = undefined;
     if (continuation && continuation === this.pendingConfiguration && input.text === continuation.request.continuation
       && input.mode === continuation.mode && !input.images?.length) this.startingConfiguration = continuation;
-    else { this.cancelConfiguration('New input was received'); this.inputRevision++; }
+    else {
+      if (admission?.detached && (this.pendingConfiguration || this.stopping || this.startPending || this.busy || this.state.interaction)) {
+        throw new AdmissionCancelled();
+      }
+      this.cancelConfiguration('New input was received'); this.inputRevision++;
+    }
     const selection = { ...this.state.selection };
+    const previousMessage = this.state.lastMessage;
     if (this.closed) throw new Error('Reopen the conversation to reconnect the provider');
     if (this.stopping) await this.stopping;
-    if (this.startPending) await this.startPending;
+    if (this.startPending) {
+      const yielding = this.pendingIdleStart;
+      try { await this.startPending; } catch (error) {
+        if (!yielding || !(error instanceof AdmissionCancelled)) throw error;
+      }
+    }
+    if (this.closed) throw new Error('Reopen the conversation to reconnect the provider');
     checkAdmission(admission);
+    if (admission?.relaySessionId &&
+        (admission.resumeRelayWorkspace ? this.threadId || this.state.sessionId !== admission.relaySessionId
+          : this.liveRelayThread !== admission.relaySessionId)) throw new AdmissionCancelled();
+    const longBuild = !this.busy && (input.type === undefined || input.type === 'send') && input.expectedInteractionId === undefined &&
+      !continuation && !input._silent && !input._askResume && !admission?.automatic &&
+      !admission?.inboxOnly && !admission?.approvalNotice && !admission?.relaySessionId && !admission?.detached
+      ? readLongBuildRequest(input.text) : undefined;
+    const longBuildEnabled = longBuild && readConfig().watchdogEnabled;
+    if (longBuildEnabled) input = { ...input, text: longBuild.prompt };
     const content: JsonObject[] = [];
     if (input.text) content.push({ type: 'text', text: input.text });
     for (const image of input.images ?? []) {
@@ -414,11 +504,23 @@ export class CodexSession implements AgentSession {
         throw new Error('Codex VPN mode changed. Wait for the current turn to finish, then send again.');
       }
       if (!this.turnId || this.interactions.size) throw new Error('Answer the pending question or wait for the turn to start');
-      checkAdmission(admission, true);
       const previousQuestion = this.state.interaction;
-      await this.rpc.request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: content });
+      const turn = this.turnId, rpc = this.rpc, thread = this.threadId;
+      const announce = () => this.emit({ type: 'user_inject', text: input.text || '', ...(input.images?.length ? { images: input.images } : {}) });
+      if (admission?.approvalNotice) {
+        await rpc.request('turn/steer', { threadId: thread, expectedTurnId: turn, input: content }, () => {
+          if (this.rpc !== rpc || this.threadId !== thread || this.turnId !== turn || !this.busy || this.closed ||
+              this.stopping || this.interactions.size || this.state.runtime !== this) throw new AdmissionCancelled();
+          checkAdmission(admission, true);
+          this.state.lastMessage = null;
+        });
+        announce();
+        return;
+      }
+      checkAdmission(admission, true);
+      await rpc.request('turn/steer', { threadId: thread, expectedTurnId: turn, input: content });
       if (previousQuestion?.async && this.state.interaction === previousQuestion) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
-      this.emit({ type: 'user_inject', text: input.text || '', ...(input.images?.length ? { images: input.images } : {}) });
+      announce();
       return;
     }
     if (this.rpc.launchMode !== undefined && this.rpc.launchMode !== vpnMode('codex')) {
@@ -428,24 +530,57 @@ export class CodexSession implements AgentSession {
       this.threadId = undefined;
     }
     if (this.state.interaction?.async && input.expectedInteractionId === undefined) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
+    this.confirmedTurnId = undefined;
     this.busy = true; this.state.cliDone = false; this.deltas.clear(); this.lastAgentMessageId = '';
+    this.longBuild = longBuildEnabled ? longBuild.allowance : undefined;
     this.activeSelection = { ...selection }; this.activeMode = input.mode;
+    // Silent Retry still submits the saved ordinary input. Retain that exact source
+    // for this turn, independently of the transcript and the retry slot in SessionState.
+    this.completionNotificationBody = admission?.inboxOnly || admission?.approvalNotice || admission?.relaySessionId || input._askResume
+      ? null : input.text?.trim().slice(0, 120) || null;
+    // Provider frames can arrive before turn/start identifies the new ordinary turn.
+    if (!admission?.relaySessionId && (this.relayObservation || this.lastRelayTurnId)) {
+      this.relayTransition = { frames: [], bytes: 0, terminals: new Map(), terminalOverflow: false };
+    }
     this.outputTokenBaseline = undefined;
     this.inputTokenBaseline = undefined;
     this.measuredInputTokens = 0;
     this.lastUsageOutputTotal = undefined;
     this.state.liveInputTokens = 0; this.state.completedOutputTokens = 0; this.state.liveOutputChars = 0;
-    this.state.lastMessage = admission?.inboxOnly ? null : { text: input.text || '', images: input.images, mode: input.mode };
-    this.state.lastInputMode = input.mode;
+    if (!admission?.relaySessionId) {
+      this.state.lastMessage = admission?.inboxOnly || admission?.approvalNotice ? null : { text: input.text || '', images: input.images, mode: input.mode };
+      this.state.lastInputMode = input.mode;
+    }
     if (!admission) this.announceInput(input);
     this.armIdleTimer();
+    this.preparingDetached = !!admission?.detached;
+    this.pendingIdleStart = admission?.yieldToNewInput;
     this.startPending = this.startTurn(input, content, selection, this.startingConfiguration, admission);
     try { await this.startPending; }
     catch (error) {
-      if (error instanceof AdmissionCancelled) { this.busy = false; this.state.cliDone = true; this.activeSelection = undefined; if (this.idleTimer) clearTimeout(this.idleTimer); throw error; }
+      if (error instanceof StoppedBeforeTurnWrite && !admission?.detached && !admission?.inboxOnly && !admission?.approvalNotice) {
+        if (!this.closed) this.finish(true);
+        return;
+      }
+      if (error instanceof AdmissionCancelled || admission?.detached && !this.detached) {
+        this.busy = false;
+        this.state.cliDone = true;
+        this.activeSelection = undefined;
+        this.activeMode = undefined;
+        this.longBuild = undefined;
+        if (admission?.detached || admission?.approvalNotice) this.state.lastMessage = previousMessage;
+        this.relayTransition = undefined;
+        if (this.idleTimer) clearTimeout(this.idleTimer);
+        throw error;
+      }
       this.fail(error as Error);
     }
-    finally { this.startPending = undefined; }
+    finally { this.startPending = undefined; this.preparingDetached = false; this.pendingIdleStart = undefined; this.relayResumeStatus = undefined; }
+  }
+
+  private checkTurnStart(): void {
+    if (this.closed) throw new AdmissionCancelled();
+    if (this.stopping) throw new StoppedBeforeTurnWrite();
   }
 
   private announceInput(input: TurnInput) {
@@ -453,10 +588,15 @@ export class CodexSession implements AgentSession {
     this.emit({ type: 'thinking_start' });
   }
   private async startTurn(input: TurnInput, content: JsonObject[], selection: ProviderSelection, configuration?: ConfigurationOperation, admission?: SendAdmission): Promise<void> {
+    const inputRevision = this.inputRevision;
     await this.rpc.start();
+    this.checkTurnStart();
     await this.validate(selection);
+    this.checkTurnStart();
     checkAdmission(admission);
     const fullAccess = input.mode === 'full-access';
+    const resumeWorkspace = admission?.resumeRelayWorkspace;
+    let resumedCwds: [string, string] | undefined;
     const approvalPolicy = fullAccess ? 'never' : 'on-request';
     const sandbox = fullAccess ? 'danger-full-access' : input.mode === 'plan' ? 'read-only' : 'workspace-write';
     const sandboxPolicy = fullAccess ? { type: 'dangerFullAccess' } : input.mode === 'plan'
@@ -473,19 +613,40 @@ export class CodexSession implements AgentSession {
       }
     }
     if (!this.threadId) {
+      this.checkTurnStart();
       checkAdmission(admission);
       const existing = this.state.sessionId;
       if (existing && !sessionRecord(existing, this.state.workspaceDir)) throw new Error('Conversation does not belong to this workspace');
+      const checkRelayResume = resumeWorkspace ? () => {
+        if (!existing || existing !== admission.relaySessionId || this.state.sessionId !== existing ||
+            this.state.runtime !== this || this.closed || this.stopping || this.inputRevision !== inputRevision ||
+            this.relayResumeStatus?.blocked) throw new AdmissionCancelled();
+        checkAdmission(admission);
+      } : undefined;
+      checkRelayResume?.();
+      if (checkRelayResume) this.relayResumeStatus = { thread: nativeId(existing!), blocked: false };
       const result = await this.rpc.request(existing ? 'thread/resume' : 'thread/start', {
-        ...(existing ? { threadId: nativeId(existing) } : {}), cwd: this.state.workspaceDir,
+        ...(existing ? { threadId: nativeId(existing) } : {}),
+        // Do not override the workspace we expect the provider to prove from disk.
+        ...(checkRelayResume ? { excludeTurns: true } : { cwd: this.state.workspaceDir }),
         approvalPolicy, sandbox,
         ...(selection.model ? { model: selection.model } : {}),
-      });
-      this.threadId = string(object(result.thread).id);
+      }, () => { this.checkTurnStart(); checkRelayResume?.(); });
+      const thread = object(result.thread);
+      if (resumeWorkspace) {
+        checkRelayResume?.();
+        if (thread.id !== nativeId(existing!) || typeof thread.cwd !== 'string' ||
+            typeof result.cwd !== 'string' || physicalWorkspaceIdentity(result.cwd) !== resumeWorkspace ||
+            physicalWorkspaceIdentity(thread.cwd) !== resumeWorkspace || object(thread.status).type !== 'idle' ||
+            object(result.sandbox).type !== 'readOnly') throw new AdmissionCancelled();
+        resumedCwds = [thread.cwd, result.cwd];
+      }
+      this.threadId = string(thread.id);
       if (!this.threadId) throw new Error('Provider returned no conversation id');
       this.state.sessionId = `codex:${this.threadId}`;
       this.emit({ type: 'sessionId', id: this.state.sessionId });
     }
+    this.checkTurnStart();
     if (configuration && (this.pendingConfiguration !== configuration || this.closed || this.state.runtime !== this
       || this.state.sessionId !== configuration.sessionId || this.inputRevision !== configuration.inputRevision
       || this.state.interaction || !sameSelection(this.state.selection, configuration.request.selection))) {
@@ -494,54 +655,115 @@ export class CodexSession implements AgentSession {
       return;
     }
     const old = sessionRecord(this.state.sessionId!);
-    saveSession({ id: this.state.sessionId!, cwd: this.state.workspaceDir, selection: { ...this.state.selection },
-      title: old?.title || (input.text || 'New conversation').slice(0, 100), updatedAt: Date.now() });
+    const title = admission?.approvalNotice || admission?.relaySessionId ? old?.title ?? ''
+      : admission?.yieldToNewInput ? old?.title ?? 'New conversation'
+      : old?.title || (input.text || 'New conversation').slice(0, 100);
+    if (!resumeWorkspace) saveSession({ id: this.state.sessionId!, cwd: this.state.workspaceDir, selection: { ...this.state.selection },
+      title, updatedAt: Date.now() });
     if (configuration) configuration.submitted = true;
     if (this.rpc.launchMode !== undefined && this.rpc.launchMode !== vpnMode('codex')) {
       throw new Error('Codex VPN mode changed while starting the turn. Retry with the new mode.');
     }
-    if (!admission?.inboxOnly) checkAdmission(admission, true);
+    const fencedWrite = admission?.inboxOnly || admission?.approvalNotice;
+    if (!fencedWrite) checkAdmission(admission, true);
     if (input.expectedInteractionId !== undefined && this.state.interaction?.id === input.expectedInteractionId) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
-    const publish = admission?.inboxOnly ? stageInputEvents(this.state, () => this.announceInput(input)) : undefined;
-    if (admission && !admission.inboxOnly) this.announceInput(input);
+    const publish = fencedWrite ? stageInputEvents(this.state, () => this.announceInput(input)) : undefined;
+    if (admission && !fencedWrite) this.announceInput(input);
+    const detached = admission?.detached;
+    const beforeWrite = () => {
+      this.checkTurnStart();
+      if (!fencedWrite) { this.longBuild?.begin(); return; }
+      if (admission?.relaySessionId && (this.liveRelayThread !== admission.relaySessionId || this.inputRevision !== inputRevision ||
+          this.relayResumeStatus?.blocked)) throw new AdmissionCancelled();
+      if (resumeWorkspace && !resumedCwds?.every(cwd => physicalWorkspaceIdentity(cwd) === resumeWorkspace)) throw new AdmissionCancelled();
+      if (admission?.yieldToNewInput && inputRevision !== this.inputRevision) throw new AdmissionCancelled();
+      if (admission?.approvalNotice && (this.closed || !this.busy || this.stopping ||
+          this.state.runtime !== this || this.inputRevision !== inputRevision)) throw new AdmissionCancelled();
+      if (detached && (this.closed || !this.busy || this.stopping || this.turnId || this.detached ||
+        this.state.runtime !== this || this.state.interaction || this.pendingConfiguration)) throw new AdmissionCancelled();
+      checkAdmission(admission, true);
+      if (admission?.relaySessionId) this.relayObservation = true;
+      if (detached) this.detached = { hooks: detached, earlyEnds: new Map(), earlyInteractions: [], overflowed: false };
+    };
+    const longBuild = this.longBuild;
     const response = await this.rpc.request('turn/start', { threadId: this.threadId, input: content,
       ...(selection.model ? { model: selection.model } : {}), ...(selection.effort ? { effort: selection.effort } : {}),
       approvalPolicy, sandboxPolicy,
-    }, admission?.inboxOnly ? () => checkAdmission(admission, true) : undefined, publish);
-    if (this.busy) { this.turnId = string(object(response.turn).id) || this.turnId; this.configurationStarted(); }
+    }, beforeWrite, publish, detached ? result => {
+      const tracking = this.detached, id = string(object(result.turn).id);
+      if (!tracking || tracking.hooks !== detached || !id) throw Error('receipt_native_proof_missing');
+      detached.accepted(id);
+      this.confirmedTurnId = tracking.turnId = this.turnId = id;
+      if (admission?.relaySessionId) this.lastRelayTurnId = id;
+      this.finishRelayTransition(id);
+      for (const event of tracking.earlyInteractions.splice(0)) {
+        if (event.params.turnId === id) this.receive(event.method, event.params, event.requestId);
+        else if (event.requestId !== undefined) this.rpc.reject(event.requestId);
+      }
+      const early = tracking.earlyEnds.get(id);
+      tracking.earlyEnds.clear();
+      if (early) this.receive('turn/completed', early);
+    } : longBuild && (result => longBuild.prove(result)));
+    if (this.busy) {
+      this.confirmedTurnId = string(object(response.turn).id) || undefined;
+      this.turnId = this.confirmedTurnId || this.turnId;
+      if (this.relayTransition) {
+        if (!this.confirmedTurnId) throw Error('Provider returned no turn identity after relay');
+        this.finishRelayTransition(this.confirmedTurnId);
+      }
+      const request = this.state.interaction;
+      if (request && this.pendingCommandTurn(request.id)) notifyAgentGraph(this.state, { type: 'approvalTurnProven' });
+      this.configurationStarted();
+    }
   }
 
   async stop(): Promise<void> {
-    this.cancelConfiguration('The turn was stopped');
     if (this.stopping) return this.stopping;
-    this.stopping = (async () => {
-      if (this.startPending) await this.startPending.catch(() => {});
-      if (!this.busy || !this.turnId) return;
+    if (this.terminalSettlement) return this.terminalSettlement;
+    if (this.terminalStorage) return;
+    this.cancelConfiguration('The turn was stopped');
+    if (!this.busy) return;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.stopping = Promise.resolve().then(async () => {
       const completed = new Promise<void>(resolve => { this.interruptSettled = resolve; });
-      const timer = setTimeout(() => { this.fail(new Error('Stop was not acknowledged; the owned provider process was terminated')); this.dispose(); }, 5000);
+      const settled = Symbol();
+      const terminal = completed.then(() => settled);
+      const timer = setTimeout(() => {
+        if (!this.terminalStorage && this.busy) this.failStop('Stop was not acknowledged.');
+      }, 5000);
       try {
+        if (this.startPending) await Promise.race([this.startPending.catch(() => {}), completed]);
+        if (this.terminalSettlement) { await this.terminalSettlement; return; }
+        if (!this.busy || this.closed || this.terminalStorage) return;
+        if (!this.turnId) { this.failStop('Stop could not identify the native turn.'); return; }
         while (this.busy && !this.closed) {
           try {
-            await this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId });
+            if (await Promise.race([this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }), terminal]) === settled) return;
             break;
           } catch (error) {
+            if (this.terminalStorage) { await completed; return; }
             if (!this.busy || this.closed) break;
             // turn/start can reply before the native turn becomes interruptible.
             if (!/no active turn to interrupt/i.test((error as Error).message)) throw error;
             await new Promise(resolve => setTimeout(resolve, 50));
+            if (this.terminalStorage) { await completed; return; }
           }
         }
         await completed;
       } catch (error) {
-        this.fail(error as Error);
+        this.failStop((error as Error).message);
       } finally { clearTimeout(timer); this.interruptSettled = undefined; }
-    })().finally(() => { this.stopping = undefined; });
+    }).finally(() => { this.stopping = undefined; });
     return this.stopping;
+  }
+
+  private failStop(reason: string): void {
+    this.fail(new Error(reason), STOP_FAILURE_KIND);
   }
 
   respond(id: string, response: unknown): void {
     const pending = this.interactions.get(id);
-    if (!pending || id !== this.pendingInteractionIds[0]) throw new Error('This request is no longer pending');
+    if (!pending || this.terminalStorage || (this.detached && (!this.detached.turnId || pending.params.turnId !== this.detached.turnId)) || id !== this.pendingInteractionIds[0]) throw new Error('This request is no longer pending');
     const answer = object(response);
     let result: JsonObject;
     if (pending.method === 'item/tool/requestUserInput') {
@@ -566,6 +788,7 @@ export class CodexSession implements AgentSession {
   private clearAsyncQuestion(reason: 'superseded' | 'cancelled'): void {
     if (this.pendingAsyncQuestion) this.emit({ type: 'interaction_resolved', id: this.pendingAsyncQuestion.id, reason });
     this.pendingAsyncQuestion = undefined;
+    this.pendingAsyncTurn = undefined;
   }
 
   private resolveInteraction(id: string, reason: 'answered' | 'provider-resolved' = 'provider-resolved'): void {
@@ -590,7 +813,9 @@ export class CodexSession implements AgentSession {
         ...(typeof params.cwd === 'string' ? { cwd: params.cwd } : {}),
       } } : method === 'item/fileChange/requestApproval' ? { operation: { kind: 'fileChange' as const } } : {}),
       options: array(params.availableDecisions).length ? array(params.availableDecisions).filter(v => v === 'accept' || v === 'decline').map(string) : ['accept', 'decline'],
-      questions: array(params.questions).map(v => { const q = object(v); return { id: string(q.id), question: string(q.question), options: array(q.options).map(o => string(object(o).label)) }; }),
+      questions: method === 'item/tool/requestUserInput' ? array(params.questions).map(v => {
+        const q = object(v); return { id: string(q.id), question: string(q.question), options: array(q.options).map(o => string(object(o).label)) };
+      }) : [],
     } });
   }
 
@@ -601,9 +826,75 @@ export class CodexSession implements AgentSession {
     this.emit({ type: 'text_chunk', text: separator + text });
   }
 
-  private receive(method: string, params: JsonObject, requestId?: string | number): void {
+  private finishRelayTransition(turnId: string) {
+    const transition = this.relayTransition;
+    if (!transition) return;
+    this.relayTransition = undefined;
+    this.relayObservation = false;
+    for (const { method, params, requestId, hadLongBuildProof } of transition.frames) {
+      if ((string(params.turnId) || string(object(params.turn).id)) === turnId) this.receive(method, params, requestId, hadLongBuildProof);
+      else if (requestId !== undefined) this.rpc.reject(requestId);
+    }
+    const terminal = transition.terminals.get(turnId);
+    if (terminal) this.receive('turn/completed', terminal);
+    else if (transition.terminalOverflow) throw Error('Provider sent too many unconfirmed turn completions');
+  }
+
+  private receive(method: string, params: JsonObject, requestId?: string | number, allowLongBuildEvidence = true): void {
     if (this.closed) return;
+    const resume = this.relayResumeStatus;
+    if (resume && params.threadId === resume.thread &&
+        (method === 'turn/started' || method === 'thread/status/changed' && object(params.status).type !== 'idle')) {
+      resume.blocked = true;
+    }
+    const transition = this.relayTransition;
+    const eventTurn = string(params.turnId) || string(object(params.turn).id);
+    if (eventTurn && eventTurn === this.lastRelayTurnId && (transition || eventTurn !== this.turnId)) {
+      if (requestId !== undefined) this.rpc.reject(requestId);
+      return;
+    }
+    if (transition && params.threadId === this.threadId && method !== 'serverRequest/resolved') {
+      if (method === 'turn/completed' && requestId === undefined) {
+        const turn = object(params.turn), id = string(turn.id), status = string(turn.status);
+        if (!id || id.length > 160 || id !== eventTurn || !['completed', 'failed', 'interrupted'].includes(status)) return;
+        // Native completion must survive a full text buffer. Keep only bounded evidence and match it at acknowledgment.
+        if (!transition.terminals.has(id)) {
+          if (transition.terminals.size < 8) transition.terminals.set(id, {
+            threadId: params.threadId, turn: { id, status, ...(turn.error ? {
+              error: { message: string(object(turn.error).message).slice(0, 2048) || 'Provider turn failed' },
+            } : {}) },
+          });
+          else transition.terminalOverflow = true;
+        }
+        return;
+      }
+      const bytes = eventTurn ? Buffer.byteLength(JSON.stringify(params)) : 0;
+      if (eventTurn && transition.frames.length < 32 && transition.bytes + bytes <= 256 * 1024) {
+        // Replaying a frame must not retroactively give it acknowledgment proof.
+        transition.frames.push({ method, params, requestId, hadLongBuildProof: this.longBuild?.proves(eventTurn) === true });
+        transition.bytes += bytes;
+      } else if (requestId !== undefined) this.rpc.reject(requestId);
+      return;
+    }
     this.state.sendLog?.('debug', `Provider event: ${method}`);
+    const detached = this.detached;
+    const asyncItem = method === 'item/completed' && object(params.item).delivery === 'async';
+    if (this.terminalStorage || (this.preparingDetached && !detached && (requestId !== undefined || asyncItem))) {
+      if (requestId !== undefined) this.rpc.reject(requestId);
+      return;
+    }
+    if (detached && (requestId !== undefined || asyncItem)) {
+      if (params.threadId !== this.threadId || !string(params.turnId) ||
+        (detached.turnId && params.turnId !== detached.turnId)) {
+        if (requestId !== undefined) this.rpc.reject(requestId);
+        return;
+      }
+      if (!detached.turnId) {
+        if (detached.earlyInteractions.length < 8) detached.earlyInteractions.push({ method, params, requestId });
+        else if (requestId !== undefined) this.rpc.reject(requestId);
+        return;
+      }
+    }
     if (requestId !== undefined) {
       if (['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/tool/requestUserInput'].includes(method)
         && params.threadId === this.threadId && this.busy && (!params.turnId || !this.turnId || params.turnId === this.turnId)) {
@@ -614,6 +905,7 @@ export class CodexSession implements AgentSession {
     }
     if (params.threadId !== this.threadId) return;
     if (method === 'serverRequest/resolved') {
+      if (detached) detached.earlyInteractions = detached.earlyInteractions.filter(e => e.requestId !== params.requestId);
       for (const [id, entry] of this.interactions) if (entry.rpcId === params.requestId) this.resolveInteraction(id);
       return;
     }
@@ -626,6 +918,7 @@ export class CodexSession implements AgentSession {
       this.turnId = startedTurnId; this.configurationStarted(); this.armIdleTimer(); return;
     }
     if (params.turnId && this.turnId && params.turnId !== this.turnId) return;
+    if (allowLongBuildEvidence) this.longBuild?.observe(method, params);
     if ((method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta'
       || method === 'item/commandExecution/outputDelta') && string(params.delta)) this.armIdleTimer();
     else if (method === 'item/started' || method === 'item/completed') this.armIdleTimer();
@@ -639,6 +932,8 @@ export class CodexSession implements AgentSession {
         if (done && !this.deltas.has(`item/agentMessage/delta:${string(item.id)}`)) this.emitAgentText(string(item.id), string(item.text));
         if (done) { const question = asyncQuestion(item); if (question) {
           if (this.pendingAsyncQuestion && this.pendingAsyncQuestion.id !== question.id) this.clearAsyncQuestion('superseded');
+          if (this.detached) question.id = randomUUID();
+          this.pendingAsyncTurn = this.detached?.turnId;
           this.pendingAsyncQuestion = question; this.showInteraction();
         } }
       } else if (item.type === 'subAgentActivity') {
@@ -677,37 +972,106 @@ export class CodexSession implements AgentSession {
         this.emit({ type: 'contextUsage', percent: Math.min(100, inputTokens / usage.modelContextWindow * 100), inputTokens, outputTokens: lastOutputTokens, contextWindow: usage.modelContextWindow });
     } else if (method === 'turn/completed') {
       const turn = object(params.turn);
-      if (this.startingConfiguration && turn.id === this.startingConfiguration.request.expectedTurnId) return;
-      if (this.turnId && turn.id !== this.turnId) return;
-      if (this.startingConfiguration && string(turn.id)) { this.turnId = string(turn.id); this.configurationStarted(); }
-      const error = turn.error ? string(object(turn.error).message) || 'Provider turn failed' : '';
-      const configuration = this.pendingConfiguration?.status.status === 'queued'
-        && this.pendingConfiguration.request.expectedTurnId === turn.id ? this.pendingConfiguration : undefined;
-      const completed = turn.status === 'completed' && !error;
-      if (!completed) this.cancelConfiguration(error || 'The source turn did not complete normally');
-      if (error) this.emit({ type: 'error', text: error });
-      this.finish(turn.status === 'interrupted');
-      if (completed && configuration && this.pendingConfiguration === configuration)
-        setImmediate(() => this.continueConfiguration(configuration));
+      const duringStop = !!this.stopping;
+      const outcome = turn.status === 'interrupted' ? 'interrupted'
+        : turn.status === 'completed' && !turn.error ? 'success' : 'error';
+      const tracking = this.detached;
+      if (tracking) {
+        const id = string(turn.id);
+        if (!id || id.length > 160 || !['completed','failed','interrupted'].includes(string(turn.status))) return;
+        if (!tracking.turnId) {
+          if (!tracking.earlyEnds.has(id) && tracking.earlyEnds.size === 4) {
+            const oldest = tracking.earlyEnds.keys().next();
+            if (!oldest.done) tracking.earlyEnds.delete(oldest.value);
+            tracking.overflowed = true;
+          }
+          tracking.earlyEnds.set(id, { threadId: params.threadId,
+            turn: { id, status: turn.status, ...(turn.error ? { error: { message: 'Provider turn failed' } } : {}) } });
+          return;
+        }
+        if (id !== tracking.turnId) return;
+        // A local store error must never enter the provider's protocol parser.
+        // Retain just this correlated completion. Duplicate frames cannot replace it.
+        let settled!: () => void;
+        this.terminalSettlement = new Promise<void>(resolve => { settled = resolve; });
+        const settle = () => {
+          this.terminalSettlement = undefined;
+          settled();
+          this.interruptSettled?.();
+        };
+        let attempts = 0;
+        const persist = (): void => {
+          try { tracking.hooks.terminal(id, outcome); }
+          catch {
+            if (this.idleTimer) clearTimeout(this.idleTimer);
+            this.terminalStorage = ++attempts < 7 ? 'terminal-persistence-pending' : 'terminal-persistence-failed';
+            if (attempts < 7) {
+              setTimeout(persist, Math.min(1000, 100 * 2 ** (attempts - 1)));
+            } else settle();
+            return;
+          }
+          this.terminalStorage = undefined;
+          this.detached = undefined;
+          try {
+            // Retain the native outcome even if the provider exits during the write retry.
+            if (!attempts || (!this.closed && this.state.runtime === this)) {
+              this.completeTurn(turn, outcome, duringStop, true);
+              if (this.providerLostAfterTerminal) this.finishDispose(true);
+            }
+          } finally { settle(); }
+        };
+        persist();
+        return;
+      }
+      this.completeTurn(turn, outcome, duringStop);
     }
+  }
+
+  private completeTurn(turn: JsonObject, outcome: 'success' | 'error' | 'interrupted', duringStop: boolean, durable = false): void {
+    if (this.startingConfiguration && turn.id === this.startingConfiguration.request.expectedTurnId) return;
+    if (this.turnId && turn.id !== this.turnId) return;
+    if (this.startingConfiguration && string(turn.id)) { this.turnId = string(turn.id); this.configurationStarted(); }
+    const error = turn.error || outcome === 'error' ? string(object(turn.error).message) || 'Provider turn failed' : '';
+    const configuration = this.pendingConfiguration?.status.status === 'queued'
+      && this.pendingConfiguration.request.expectedTurnId === turn.id ? this.pendingConfiguration : undefined;
+    const completed = outcome === 'success';
+    if (typeof turn.id === 'string' && turn.id === this.confirmedTurnId) {
+      notifyNativeTerminal(this.state, turn.id, outcome);
+    }
+    if (!completed) this.cancelConfiguration(error || 'The source turn did not complete normally');
+    // The terminal frame may precede the interrupt's RPC response. It must
+    // never route a failed Stop through ordinary command retry.
+    if (error && duringStop && !durable) { this.failStop(error); return; }
+    if (error) this.emit({ type: 'error', text: error, ...(duringStop && { errorKind: STOP_FAILURE_KIND }),
+      notificationBody: this.completionNotificationBody, ...(this.relayRetrySuppressed && { relayedTurn: true }) });
+    this.finish(outcome === 'interrupted' || (duringStop && !durable && !completed));
+    if (completed && configuration && this.pendingConfiguration === configuration)
+      setImmediate(() => this.continueConfiguration(configuration));
   }
 
   private finish(interrupted = false): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.longBuild = undefined;
     this.busy = false; this.state.cliDone = true; this.turnId = undefined;
     this.activeSelection = undefined; this.activeMode = undefined;
     for (const id of this.interactions.keys()) this.emit({ type: 'interaction_resolved', id, reason: interrupted ? 'cancelled' : 'provider-resolved' });
     if (interrupted) this.clearAsyncQuestion('cancelled');
     this.interactions.clear(); this.pendingInteractionIds = [];
     this.showInteraction();
-    this.emit({ type: 'done', interrupted });
+    const notificationBody = this.completionNotificationBody;
+    this.completionNotificationBody = null;
+    this.emit({ type: 'done', interrupted, notificationBody, ...(this.relayRetrySuppressed && { relayedTurn: true }) });
+    this.relayTransition = undefined;
     this.interruptSettled?.();
   }
 
-  private fail(error: Error): void {
+  private fail(error: Error, errorKind = this.stopping ? STOP_FAILURE_KIND : undefined): void {
+    if (this.closed) return;
     if (this.pendingConfiguration) this.updateConfiguration(this.pendingConfiguration, 'failed', error.message);
-    this.emit({ type: 'error', text: error.message });
-    if (this.busy) this.finish();
+    const text = errorKind === STOP_FAILURE_KIND
+      ? `${error.message} Shutdown was requested; descendant cleanup is unverified. Inspect the workspace before retrying.` : error.message;
+    this.emit({ type: 'error', text, ...(errorKind && { errorKind }), notificationBody: this.busy ? this.completionNotificationBody : null, ...(this.relayRetrySuppressed && { relayedTurn: true }) });
+    if (this.busy) this.finish(errorKind === LONG_BUILD_TIMEOUT_KIND || errorKind === STOP_FAILURE_KIND);
     this.finishDispose(true);
   }
 
@@ -726,6 +1090,8 @@ export class CodexSession implements AgentSession {
     if (this.pendingConfiguration?.submitted) this.updateConfiguration(this.pendingConfiguration, 'cancelled', 'The provider session was closed');
     this.cancelConfiguration('The provider session was closed');
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.longBuild = undefined;
+    this.detached = undefined;
     this.closed = true; this.busy = false; this.state.cliDone = true;
     this.turnId = undefined; this.activeSelection = undefined; this.activeMode = undefined;
     this.interruptSettled?.(); this.rpc.dispose(false, graceful);

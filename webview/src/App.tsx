@@ -282,7 +282,9 @@ function AppInner() {
         if (soundOnComplete) playCompletionSound();
         if (notifyOnComplete) {
           const lastUserMsg = [...state.messages].reverse().find(m => m.role === 'user');
-          const body = lastUserMsg ? lastUserMsg.content.slice(0, 120) : 'Task complete';
+          const body = state.completedRelayedTurn ? 'Relayed turn complete'
+            : state.completionNotificationBody === null ? 'Task complete'
+            : (state.completionNotificationBody ?? lastUserMsg?.content)?.slice(0, 120) ?? 'Task complete';
           fireNotification(notifTitle(state.workspacePath), body, sessionIdRef.current ? 'argus:' + sessionIdRef.current : undefined);
         }
       }

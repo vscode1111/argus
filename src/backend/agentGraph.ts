@@ -1,8 +1,10 @@
+import { ownsDetachedStore } from './detachedOwner';
+import { persistReviewExtension, previewReviewExtension, REVIEW_EXTENSION_SCHEMA, type ReviewExtensionGrant, type ReviewExtensionPreview, type reviewExtensionRequest } from './reviewExtension';
 import { canonicalSessionId } from '../shared/sessionId';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
-import { graphNode, graphRole, scopeDocument, sessionId, name, integer, kinds, choice, workspaceIdentity, record, fields, bounded, type GraphNode, type ScopeDocument, type EdgeKind, type WorkerBinding } from './agentGraphValidation';
+import { DEFAULT_REVIEW_CYCLES, graphNode, graphRole, scopeDocument, sessionId, name, integer, kinds, choice, workspaceIdentity, record, fields, bounded, type GraphNode, type ScopeDocument, type EdgeKind, type WorkerBinding } from './agentGraphValidation';
 import { previewTransfer, type TransferPreviewRequest, type TransferSnapshot } from './agentTransferPreview';
 import { TransferRefusal } from './agentTransferOperator';
 import { transferReceiptInTransaction, type TransferReceiptRequest } from './agentTransferReceipt';
@@ -22,9 +24,10 @@ export function edgePush(value: unknown = DEFAULT_EDGE_PUSH): EdgePush {
   if (!Array.isArray(v.milestones) || v.milestones.length > 1 || v.milestones.some(m => m !== 'tool-failure')) throw Error('invalid_graph_push');
   return { questions: v.questions as boolean, errors: v.errors as boolean, turnEnd: v.turnEnd as boolean, milestones: [...v.milestones] };
 }
-export interface GraphEdge { id: string; from: string; to: string; kind: EdgeKind; createdAt: number; push?: EdgePush; forward: Exchange | null; reverse: Exchange | null }
+export interface GraphEdge { grantId?: string; id: string; from: string; to: string; kind: EdgeKind; createdAt: number; push?: EdgePush; forward: Exchange | null; reverse: Exchange | null }
 export interface GraphScope { company: string; goal: string; owned: true; revision: number; receipt: string | null; data: ScopeDocument | null }
 export interface StoredGraph { storeId: string; storeRevision: number; nodes: GraphNode[]; edges: GraphEdge[]; scopes: GraphScope[] }
+type ScopeAdmission = (scope: GraphScope, graph: StoredGraph, archived: ReadonlySet<string>) => void;
 interface SuperRegistration { company: string; sessionId: string }
 export type AgentGraphIdentity = Pick<GraphNode, 'id' | 'providerId' | 'workspace'>;
 export function ownsTaskScope(scope: GraphScope, graph: StoredGraph, identity: AgentGraphIdentity): boolean {
@@ -80,8 +83,10 @@ export function canonicalGraph(graph: StoredGraph): StoredGraph {
 export class AgentGraph {
   private listeners = new Set<() => void>();
   private runtimeGuard?: () => void;
+  readonly sealedVersion: boolean;
   setRuntimeGuard(guard: () => void): void { this.runtimeGuard = guard; }
   constructor(readonly file: string, private readonly options: { experimentalDisposableWriterGate?: boolean } = {}) {
+    this.sealedVersion = ownsDetachedStore(file);
     if (options.experimentalDisposableWriterGate && !fs.statSync(file).isFile()) throw Error('experimental_writer_gate_unavailable');
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.database(db => {
@@ -92,7 +97,12 @@ export class AgentGraph {
         CREATE TABLE IF NOT EXISTS graph_edges (id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES graph_nodes(id) ON DELETE CASCADE, target TEXT NOT NULL REFERENCES graph_nodes(id) ON DELETE CASCADE, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS graph_scopes (company TEXT NOT NULL, goal TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(company, goal));`);
       db.prepare('INSERT OR IGNORE INTO graph_meta VALUES (1, 1, ?, 0)').run(randomUUID());
-      if ((db.prepare('SELECT schema_version FROM graph_meta').get() as { schema_version: number }).schema_version !== 1) throw Error('graph_schema_unsupported');
+      const version = (db.prepare('SELECT schema_version FROM graph_meta').get() as { schema_version: number }).schema_version;
+      if (!(this.sealedVersion ? [2, 3, REVIEW_EXTENSION_SCHEMA] : [1]).includes(version)) throw Error('graph_schema_unsupported');
+      if (version === REVIEW_EXTENSION_SCHEMA &&
+          !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='graph_review_extensions'").get()) {
+        throw Error('graph_schema_unsupported');
+      }
       db.exec(`CREATE INDEX IF NOT EXISTS graph_edges_source_idx ON graph_edges(source);
         CREATE INDEX IF NOT EXISTS graph_edges_target_idx ON graph_edges(target);
         CREATE TABLE IF NOT EXISTS graph_scope_archive (
@@ -153,15 +163,19 @@ export class AgentGraph {
     return graph;
   }
   onChange(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
-  private publishChange(): void {
+  private publishChange(onFailure?: () => void): void {
     let failure: unknown;
     let failed = false;
     for (const listener of this.listeners) {
       try { listener(); } catch (error) { if (!failed) { failed = true; failure = error; } }
     }
-    if (failed) throw failure;
+    if (failed) {
+      if (!onFailure) throw failure;
+      onFailure();
+    }
   }
-  private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void, afterPersist?: () => void, wrapRollback?: (error: unknown) => Error): T {
+  private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void, afterPersist?: () => void,
+    wrapRollback?: (error: unknown) => Error, onPublishFailure?: () => void): T {
     let changed = false;
     const value = this.database(db => {
       db.exec('BEGIN IMMEDIATE');
@@ -188,7 +202,7 @@ export class AgentGraph {
         throw !committing && wrapRollback ? wrapRollback(error) : error;
       }
     });
-    if (changed) this.publishChange();
+    if (changed) this.publishChange(onPublishFailure);
     return value;
   }
   readTransferReceipt(storeId: string, operationId: string): unknown | null {
@@ -382,7 +396,21 @@ export class AgentGraph {
   }
   setUserStopped(id: string, stopped: boolean): void {
     id = sessionId(id); if (typeof stopped !== 'boolean') throw Error('invalid_graph_stop');
-    this.write(graph => { const node = graph.nodes.find(n => n.id === id); if (node && !!node.userStopped !== stopped) node.userStopped = stopped; });
+    this.write(graph => {
+      const node = graph.nodes.find(n => n.id === id);
+      if (!node) return;
+      if (stopped && this.sealedVersion) node.stopGeneration = (node.stopGeneration ?? 0) + 1;
+      if (!!node.userStopped !== stopped) node.userStopped = stopped;
+    });
+  }
+  supersedeIdle(id: string): void {
+    id = sessionId(id);
+    if (!this.sealedVersion) throw Error('detached_owner_unavailable');
+    this.write(graph => {
+      const node = graph.nodes.find(n => n.id === id);
+      if (!node) throw Error('graph_node_missing');
+      node.stopGeneration = (node.stopGeneration ?? 0) + 1;
+    });
   }
   configurePush(from: string, to: string, kind: EdgeKind, value: unknown, expected: number): void {
     from = sessionId(from); to = sessionId(to); choice(kind, kinds); integer(expected); const push = edgePush(value);
@@ -413,7 +441,7 @@ export class AgentGraph {
         for (const edge of graph.edges) if (edge.kind !== 'peer' && edge.from === next) pending.push(edge.to);
       }
     }
-    const edge: GraphEdge = { id, from, to, kind, createdAt: Date.now(), forward: null, reverse: null }; graph.edges.push(edge); return edge;
+    const edge: GraphEdge = { id, from, to, kind, ...(ownsDetachedStore(this.file) && { grantId: randomUUID() }), createdAt: Date.now(), forward: null, reverse: null }; graph.edges.push(edge); return edge;
   }
   link(from: string, to: string, kind: EdgeKind, nodes: unknown[] = [], role?: string): GraphEdge {
     return this.write(graph => { this.nodes(graph, nodes); if (role !== undefined && graph.nodes.find(n => n.id === to)?.role !== graphRole(role)) throw Error('graph_role_conflict'); return this.edge(graph, from, to, kind); });
@@ -536,20 +564,97 @@ export class AgentGraph {
       return scope;
     });
   }
-  bindWorker(company: string, goal: string, key: string, parent: GraphNode, child: GraphNode, expected: number): GraphScope {
+  enableReviewSlots(company: string, goal: string, expected: number, admit: ScopeAdmission): GraphScope {
+    return this.write((graph, db) => {
+      const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
+      if (!this.sealedVersion || !ownsDetachedStore(this.file)) throw Error('graph_worker_slots_unavailable');
+      if (!scope?.data) throw Error('graph_scope_missing');
+      admit(scope, graph, this.archivedWorkerIds(db));
+      if (scope.data.reviewSlots === 2) return scope;
+      const workers = Object.values(scope.data.workers);
+      if (workers.some(worker => !worker.sessionId) || workers.filter(worker => worker.role === 'review').length > 1 ||
+          workers.filter(worker => worker.role === 'work').length > 1) throw Error('graph_worker_conflict');
+      // A cold older daemon must refuse this store rather than rewrite expanded scopes.
+      db.exec('UPDATE graph_meta SET schema_version=3 WHERE schema_version < 3');
+      return this.scope(graph, db, company, goal, { ...scope.data, reviewSlots: 2 }, expected);
+    });
+  }
+  prepareWorkerSlot(company: string, goal: string, key: string, binding: WorkerBinding, admit: ScopeAdmission): GraphScope {
+    return this.write((graph, db) => {
+      const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
+      if (!ownsDetachedStore(this.file) || !scope?.data || scope.data.reviewSlots !== 2 || !binding.slotClaimId || binding.sessionId ||
+          (binding.role !== 'work' && binding.role !== 'review')) throw Error('graph_assignment_required');
+      admit(scope, graph, this.archivedWorkerIds(db));
+      const workers = Object.values(scope.data.workers);
+      if (Object.prototype.hasOwnProperty.call(scope.data.workers, key) || workers.some(w => w.slotClaimId === binding.slotClaimId) ||
+          workers.filter(w => w.role === binding.role).length >= (binding.role === 'review' ? 2 : 1)) throw Error('graph_worker_conflict');
+      return this.scope(graph, db, company, goal, { ...scope.data, workers: { ...scope.data.workers, [key]: binding } }, scope.revision);
+    });
+  }
+  releaseUnusedWorkerSlot(company: string, goal: string, key: string, claim: WorkerBinding): void {
+    this.write((graph, db) => {
+      const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
+      if (!ownsDetachedStore(this.file) || scope?.data?.reviewSlots !== 2 || !claim.slotClaimId ||
+          JSON.stringify(scope.data.workers[key]) !== JSON.stringify(claim)) return;
+      const workers = { ...scope.data.workers };
+      delete workers[key];
+      this.scope(graph, db, company, goal, { ...scope.data, workers }, scope.revision);
+    });
+  }
+  recordCorrection(company: string, goal: string, deliverable: string, correctionId: string, admit: ScopeAdmission) {
+    return this.write((graph, db) => {
+      const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
+      if (!ownsDetachedStore(this.file) || scope?.data?.reviewSlots !== 2) throw Error('graph_worker_slots_unavailable');
+      admit(scope, graph, this.archivedWorkerIds(db));
+      deliverable = name(deliverable);
+      correctionId = name(correctionId);
+      const current = scope.data.reviewCycles.find(cycle => cycle.deliverable === deliverable);
+      const maximum = DEFAULT_REVIEW_CYCLES + (current?.extraCycles ?? 0);
+      if (current?.correctionIds?.includes(correctionId)) return { scope, count: current.count, maximum };
+      const count = (current?.count ?? 0) + 1;
+      if (count > maximum) throw Error('graph_review_cycle_limit');
+      const reviewCycles = scope.data.reviewCycles.filter(cycle => cycle !== current);
+      reviewCycles.push({ ...current, deliverable, count, correctionIds: [...(current?.correctionIds ?? []), correctionId] });
+      return { scope: this.scope(graph, db, company, goal, { ...scope.data, reviewCycles }, scope.revision), count, maximum };
+    });
+  }
+  prepareReviewExtension(request: ReturnType<typeof reviewExtensionRequest>, owner: Pick<ReviewExtensionGrant, 'actor' | 'enrollment'>) {
+    return this.database(db => {
+      db.exec('BEGIN');
+      return previewReviewExtension(db, this.read(db), this.file, request, owner);
+    }, true);
+  }
+  confirmReviewExtension(preview: ReviewExtensionPreview, admit: () => void) {
+    return this.write((graph, db) => {
+      admit();
+      return persistReviewExtension(db, graph, this.file, preview, scope => {
+        this.scope(graph, db, scope.company, scope.goal, scope.data, scope.revision);
+      });
+    }, admit, undefined, undefined, () => {
+      // Publication follows COMMIT. A listener failure cannot invalidate the durable receipt.
+      console.warn('[argus] Review extension committed but a graph listener failed');
+    });
+  }
+  bindWorker(company: string, goal: string, key: string, parent: GraphNode, child: GraphNode, expected: number,
+    claim?: { binding: WorkerBinding; admit: ScopeAdmission }): GraphScope {
     return this.write((graph, db) => {
       const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
       if (scope?.data && Object.values(scope.data.workers).some(binding => binding.role === 'orchestrator') &&
         !ownsTaskScope(scope, graph, parent)) throw Error('graph_task_goal_owner_required');
-      const binding = scope?.data?.workers[key];
+      const binding = scope?.data && Object.prototype.hasOwnProperty.call(scope.data.workers, key) ? scope.data.workers[key] : undefined;
       if (!binding || binding.sessionId || graph.nodes.some(n => n.id === canonicalSessionId(child.id))) throw Error('graph_assignment_conflict');
       if (binding.providerId !== child.providerId || binding.role !== child.role || workspaceIdentity(binding.workspace) !== workspaceIdentity(child.workspace)) throw Error('graph_assignment_conflict');
+      if (claim) {
+        if (!ownsDetachedStore(this.file) || !scope?.data || scope.data.reviewSlots !== 2 || !binding.slotClaimId ||
+            JSON.stringify(binding) !== JSON.stringify(claim.binding)) throw Error('graph_assignment_conflict');
+        claim.admit(scope, graph, this.archivedWorkerIds(db));
+      } else if (scope?.data?.reviewSlots === 2) throw Error('graph_assignment_required');
       // Validate the parent's identity without passing server-owned stop state as node input.
-      const { userStopped: _userStopped, ...parentIdentity } = parent;
+      const { userStopped: _userStopped, stopGeneration: _stopGeneration, ...parentIdentity } = parent;
       this.nodes(graph, [parentIdentity, child]);
       this.edge(graph, parent.id, child.id, child.role === 'review' ? 'reviews' : 'delegates');
       const data = { ...scope!.data!, workers: { ...scope!.data!.workers, [key]: { ...binding, sessionId: child.id } } };
-      return this.scope(graph, db, company, goal, data, expected);
+      return this.scope(graph, db, company, goal, data, claim ? scope!.revision : expected);
     });
   }
   recordForward(parent: string, child: string, summary: string): void {
@@ -577,8 +682,23 @@ export class AgentGraph {
     const scope: GraphScope = { company, goal, owned: true, revision: expected + 1, receipt: receipt ?? previous?.receipt ?? null, data };
     graph.scopes = graph.scopes.filter(s => s !== previous); graph.scopes.push(scope); return scope;
   }
-  updateScope(company: string, goal: string, value: unknown, expectedRevision: number, admit?: (graph: StoredGraph, archived: () => ReadonlySet<string>) => boolean | void): GraphScope {
+  updateScope(company: string, goal: string, value: unknown, expectedRevision: number, admit?: (graph: StoredGraph, archived: () => ReadonlySet<string>) => boolean | void,
+    slotsVersion?: unknown): GraphScope {
     return this.write((graph, db) => {
+      const previous = graph.scopes.find(scope => scope.company === company && scope.goal === goal)?.data;
+      const data = value === null ? null : scopeDocument(value);
+      if (previous?.reviewSlots === 2) {
+        if (slotsVersion !== 1 || data?.reviewSlots !== 2 ||
+            JSON.stringify(previous.reviewCycles) !== JSON.stringify(data.reviewCycles) ||
+            Object.keys(data.workers).length !== Object.keys(previous.workers).length ||
+            Object.entries(previous.workers).some(([key, binding]) => {
+              if (!Object.prototype.hasOwnProperty.call(data.workers, key)) return true;
+              const next = data.workers[key];
+              return !binding.sessionId ? JSON.stringify(next) !== JSON.stringify(binding) :
+                next.sessionId !== binding.sessionId || next.slotClaimId !== binding.slotClaimId || next.focus !== binding.focus ||
+                JSON.stringify(next.slotLaunch) !== JSON.stringify(binding.slotLaunch);
+            })) throw Error('graph_worker_slots_incompatible');
+      } else if (data?.reviewSlots !== undefined) throw Error('graph_worker_slots_incompatible');
       if (admit?.(graph, () => this.archivedWorkerIds(db))) {
         const current = graph.scopes.find(scope => scope.company === company && scope.goal === goal);
         if (!current || current.revision !== integer(expectedRevision)) throw Error('graph_revision_conflict');
@@ -589,6 +709,7 @@ export class AgentGraph {
   }
   importSnapshot(input: { company: string; goal: string; data: ScopeDocument; nodes: GraphNode[]; receipt: string }, check: () => void) {
     if (!/^[a-f0-9]{64}$/.test(input.receipt)) throw Error('invalid_graph_receipt');
+    if (input.data.reviewSlots !== undefined || input.data.reviewCycles.some(cycle => cycle.extraCycles !== undefined)) throw Error('graph_worker_slots_incompatible');
     return this.write((graph, db) => {
       if (this.archivedRow(db, input.company, input.goal)) throw Error('graph_scope_archived_use_unarchive');
       const existing = graph.scopes.find(s => s.company === input.company && s.goal === input.goal);

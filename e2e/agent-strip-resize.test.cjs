@@ -98,6 +98,22 @@ test('agent strip resizes with keyboard and pointer while preserving transcript 
   await card.getByRole('img', { name: 'Review an approval' }).waitFor();
   assert.equal(await card.getByText('Private approval').count(), 0);
   await card.getByText('2 | 0m', { exact: true }).waitFor();
+  const wrappedTitle = 'Review inventory counts before updating warehouse records';
+  await emit({
+    type: 'agentGraph',
+    baseRevision: { epoch: 'inventory', seq: 2 },
+    revision: { epoch: 'inventory', seq: 3 },
+    upsert: { nodes: [{ ...node('worker1', 'work'), title: wrappedTitle }], edges: [], scopes: [] },
+    remove: { nodes: [], edges: [], scopes: [] },
+  });
+  const wrappedCard = list.getByRole('button', { name: new RegExp(wrappedTitle) });
+  const shortTitleBox = await card.getByText('worker0', { exact: true }).boundingBox();
+  const wrappedTitleBox = await wrappedCard.getByText(wrappedTitle, { exact: true }).boundingBox();
+  assert.ok(wrappedTitleBox.height > shortTitleBox.height, 'the neighboring title wraps');
+  assert.equal(wrappedTitleBox.y, shortTitleBox.y, 'titles stay aligned at the top');
+  const shortTotals = await card.getByText('2 | 0m', { exact: true }).boundingBox();
+  const wrappedTotals = await wrappedCard.getByText('Totals unavailable').boundingBox();
+  assert.equal(shortTotals.y, wrappedTotals.y, 'totals align at the bottom of the card row');
   await page.evaluate(() => {
     Date.now = () => window.__realDateNow() - 60_000;
     window.__totalsClock += 1000;
@@ -108,7 +124,7 @@ test('agent strip resizes with keyboard and pointer while preserving transcript 
     performance.now = window.__realPerformanceNow;
   });
   await page.screenshot({ path: path.join(artifacts, 'part-d-recorded-totals.png') });
-  await emit({type:'agentGraph',baseRevision:{epoch:'inventory',seq:2},revision:{epoch:'inventory',seq:3},upsert:{nodes:[node('worker0','work')],edges:[],scopes:[]},remove:{nodes:[],edges:[],scopes:[]}});
+  await emit({type:'agentGraph',baseRevision:{epoch:'inventory',seq:3},revision:{epoch:'inventory',seq:4},upsert:{nodes:[node('worker0','work'),node('worker1','work')],edges:[],scopes:[]},remove:{nodes:[],edges:[],scopes:[]}});
   await page.waitForFunction(() => !document.querySelector('[aria-label="Review an approval"]'));
   await page.setViewportSize({width:320,height:400}); await handle.scrollIntoViewIfNeeded(); assert.ok(await handle.isVisible());
   await page.mouse.move(0, 0);

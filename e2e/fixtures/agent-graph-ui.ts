@@ -34,12 +34,15 @@ export async function completeResume(page: Page, id: string) {
   expect(request?.selectionRequestId).toBeTruthy();
   await emit(page, { type: 'sessionLoaded', id, selectionRequestId: request.selectionRequestId, messages: [] });
 }
-export async function setup(page: Page) {
-  await page.addInitScript(() => {
+export async function setup(page: Page, { mockConnection = false } = {}) {
+  if (mockConnection) await page.routeWebSocket('**/agent-graph-fixture', () => {});
+  await page.addInitScript(mockConnection => {
     (window as any).graphRequests = [];
     let bridgeFactory: (options: any) => any;
     Object.defineProperty(window, 'createArgusBridge', { configurable: true, get: () => bridgeFactory, set: factory => {
-      bridgeFactory = options => factory({ ...options, acceptMessage: (message: any) => message.type !== 'workspaceInfo' && (!options.acceptMessage || options.acceptMessage(message)) });
+      bridgeFactory = options => factory({ ...options,
+        ...(mockConnection && { nextUrl: () => new URL('/agent-graph-fixture', location.href).href.replace(/^http/, 'ws') }),
+        acceptMessage: (message: any) => message.type !== 'workspaceInfo' && (!options.acceptMessage || options.acceptMessage(message)) });
     } });
     let acquire: () => any;
     Object.defineProperty(window, 'acquireVsCodeApi', { configurable: true, get: () => acquire, set: factory => {
@@ -48,7 +51,7 @@ export async function setup(page: Page) {
         api.postMessage(message);
       } }; };
     } });
-  });
+  }, mockConnection);
   await waitForApp(page);
   await expect.poll(async () => (await requests(page)).filter(m => m.type === 'getAgentGraph').length).toBeGreaterThan(0);
   await emit(page, { type: 'workspaceInfo', path: 'D:/inventory' });

@@ -21,7 +21,7 @@ export type ToolCallData = {
   error?: boolean;
 };
 
-export type ErrorKind = 'auth' | 'not_found' | 'session' | 'generic';
+export type ErrorKind = 'auth' | 'not_found' | 'session' | 'generic' | 'codex-long-build-timeout' | 'codex-stop-failed';
 
 export type LoginState =
   | { phase: 'idle' }

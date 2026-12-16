@@ -7,6 +7,7 @@ import type { SuperOwner } from './superOwnership';
 import { withAutomaticMarker } from './automaticMarker';
 import { projectAgentState, agentRetryPending } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
+import { managedApprovalWakeups } from './managedApproval';
 
 interface Dependencies {
   states(): SessionState[];
@@ -19,6 +20,8 @@ interface Dependencies {
 const StateRef = (globalThis as unknown as { WeakRef: new<T extends object>(value: T) => { deref(): T | undefined } }).WeakRef;
 const DISPATCH_LOCK_RETRY_MS = 1000;
 interface Report { generation: object; source: { deref(): SessionState | undefined }; question?: string; error: boolean; end: boolean; milestone: boolean; due: number; version: number }
+type ApprovalTarget = ReturnType<typeof managedApprovalWakeups>[number];
+interface ApprovalHead { id: string; due: number; targets: ApprovalTarget[]; attempted: Set<string> }
 const origins = new WeakMap<SessionState, boolean>();
 export const DELIVERY_LIMITS = { coalesce: 2000, interval: 5000, reports: 4000, concurrent: 4 };
 let active: AgentDelivery | undefined;
@@ -35,6 +38,7 @@ export class AgentDelivery {
   private graph: StoredGraph;
   private generations = new Map<string, object>();
   private reports = new Map<string, Report>();
+  private approvals = new Map<SessionState, ApprovalHead>();
   private lastAttempt = new Map<string, number>();
   private turns = new WeakMap<SessionState, { ended: boolean; question?: string }>();
   private busy = new Map<string, string>();
@@ -81,6 +85,7 @@ export class AgentDelivery {
       if (this.graph.nodes.find(n => n.id === edge.from)?.userStopped) this.reports.delete(edge.id);
     }
     this.refreshSuperTargets();
+    for (const [state, head] of this.approvals) this.refreshApproval(state, head);
     this.schedule();
   }
   stop(state: SessionState) {
@@ -93,6 +98,7 @@ export class AgentDelivery {
     if (state.sessionId && this.graph.nodes.find(n => n.id === state.sessionId)?.userStopped) this.store.setUserStopped(state.sessionId, false);
   }
   observe(state: SessionState, event: Record<string, unknown>) {
+    this.observeApproval(state, event);
     if (this.closed || !state.sessionId) return;
     if (['done', 'error', 'interaction_resolved', 'bgTasks', 'clear'].includes(String(event.type)))
       for (const [parent, owned] of this.owners) if (owned.release()) this.owners.delete(parent);
@@ -131,6 +137,30 @@ export class AgentDelivery {
     }
     this.schedule();
   }
+  private observeApproval(state: SessionState, event: Record<string, unknown>): void {
+    if (this.closed || !this.store.sealedVersion) return;
+    const head = this.approvals.get(state);
+    if ((event.type === 'interaction_resolved' && event.id === head?.id) || ['done', 'error', 'clear'].includes(String(event.type))) {
+      if (this.approvals.delete(state)) this.schedule();
+      return;
+    }
+    if (event.type !== 'interaction' && event.type !== 'approvalTurnProven') return;
+    const request = state.interaction;
+    if (!state.sessionId || request?.kind !== 'approval' || request.operation?.kind !== 'command' ||
+        !/^[0-9a-f-]{36}$/.test(request.id) || process.env.ARGUS_MANAGED_APPROVALS !== '1') {
+      if (this.approvals.delete(state)) this.schedule();
+      return;
+    }
+    if (!head && this.approvals.size >= this.limits.reports) return;
+    const current = head?.id === request.id ? head : { id: request.id, due: this.now() + this.limits.coalesce, targets: [], attempted: new Set<string>() };
+    this.approvals.set(state, current);
+    this.refreshApproval(state, current);
+    this.schedule();
+  }
+  private refreshApproval(state: SessionState, head: ApprovalHead): void {
+    try { head.targets = managedApprovalWakeups(this.store, state, head.id); }
+    catch { head.targets = []; } // Graph or owner uncertainty cannot authorize a wake-up.
+  }
   pending(parent: string) {
     const ids = new Set(this.graph.edges.filter(e => e.kind !== 'peer' && e.from === parent).map(e => e.to));
     const states = this.deps.states(); let pending = 0, unknown = 0;
@@ -151,16 +181,27 @@ export class AgentDelivery {
   }
   private schedule() {
     const states = this.deps.states();
-    const due = this.closed || (!this.reports.size && !this.superPushes.length) || this.busy.size >= this.limits.concurrent ? Infinity
+    const due = this.closed || (!this.reports.size && !this.superPushes.length && !this.approvals.size) || this.busy.size >= this.limits.concurrent ? Infinity
       : Math.min(...this.superPushes.filter(push => !this.superInFlight.has(push.id) && this.readySuper(this.superTargets.get(push.company), states))
         .map(push => this.superRetryAt.get(push.id) ?? 0), ...this.graph.edges.filter(e => this.reports.has(e.id) && this.readyParent(e.from, states))
-      .map(e => Math.max(this.reports.get(e.id)!.due, (this.lastAttempt.get(e.id) ?? -Infinity) + this.limits.interval)));
+      .map(e => Math.max(this.reports.get(e.id)!.due, (this.lastAttempt.get(e.id) ?? -Infinity) + this.limits.interval)),
+      ...this.approvalJobs(states).map(job => job.head.due));
     if (this.timer && this.timerDue === due) return;
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     this.timerDue = undefined;
     if (!Number.isFinite(due)) return;
     this.timerDue = due;
     this.timer = setTimeout(() => { this.timer = undefined; this.timerDue = undefined; void this.flush(); }, Math.max(25, due - this.now())); this.timer.unref();
+  }
+  private approvalJobs(states: SessionState[]) {
+    return [...this.approvals].flatMap(([source, head]) => {
+      if (!states.includes(source) || source.interaction?.id !== head.id) {
+        this.approvals.delete(source);
+        return [];
+      }
+      return head.targets.filter(target => !head.attempted.has(target.node.id) && this.readyParent(target.node.id, states))
+        .map(target => ({ source, head, target }));
+    });
   }
   private readyParent(id: string, states: SessionState[]) {
     const state = states.find(s => s.sessionId === id);
@@ -255,8 +296,44 @@ export class AgentDelivery {
       const report = this.reports.get(e.id);
       return report && this.readyParent(e.from, states) && report.due <= this.now() && (this.lastAttempt.get(e.id) ?? -Infinity) + this.limits.interval <= this.now();
     }).map(e => e.from));
-    await Promise.all([...supers, ...[...parents].slice(0, Math.max(0, this.limits.concurrent - this.busy.size)).map(id => this.flushParent(id))]);
+    const approvals: Promise<void>[] = [];
+    for (const { source, head, target } of this.approvalJobs(states)) {
+      if (this.busy.size >= this.limits.concurrent) break;
+      if (head.due <= this.now() && !this.busy.has(target.node.id)) {
+        approvals.push(this.flushApproval(source, head, target, states.find(state => state.sessionId === target.node.id)));
+      }
+    }
+    await Promise.all([...supers, ...approvals,
+      ...[...parents].filter(id => !this.busy.has(id)).slice(0, Math.max(0, this.limits.concurrent - this.busy.size)).map(id => this.flushParent(id))]);
     this.schedule();
+  }
+  private async flushApproval(source: SessionState, head: ApprovalHead, target: ApprovalTarget, live: SessionState | undefined) {
+    const { node, sessionId, company, goal, key, identity } = target;
+    this.busy.set(node.id, sessionId);
+    // A native submission can be ambiguous. Never send this head twice to the same parent.
+    head.attempted.add(node.id);
+    let owned: ReturnType<Dependencies['acquire']> | undefined;
+    try {
+      owned = this.acquireTarget(node, live);
+      const state = owned.state;
+      const wasActive = !!(state.runtime?.active || state.currentProc && !state.cliDone);
+      const valid = () => {
+        try {
+          return !this.closed && this.approvals.get(source) === head &&
+            state.sessionId === node.id && state.selection.providerId === node.providerId &&
+            sameWorkspace(state.workspaceDir, node.workspace) && !state.interaction && !scheduledRetry(state) &&
+            this.deps.states().filter(current => current.sessionId === sessionId).length === 1 &&
+            managedApprovalWakeups(this.store, source, head.id).some(current => current.identity === identity);
+        } catch { return false; }
+      };
+      if (!valid()) return;
+      const text = withAutomaticMarker(`Managed worker approval pending. Next action: inspect --company ${company} --goal ${goal} --key ${key} --approval-id ${head.id}`);
+      await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
+        automatic: true, approvalNotice: true, valid,
+        admitted: () => { if (!wasActive || state.autonomousTurn) origins.set(state, true); },
+      });
+    } catch { /* No blind retry after a failed or ambiguous wake-up. */ }
+    finally { if (owned && owned.release()) this.owners.delete(owned.state); this.busy.delete(node.id); }
   }
   private async flushParent(parent: string) {
     if (this.busy.has(parent)) return;
@@ -311,7 +388,7 @@ export class AgentDelivery {
     this.superInbox?.releaseDispatch();
     this.superInbox = undefined;
     this.unsubscribe(); if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.timerDue = undefined;
-    this.reports.clear(); this.superPushes.length = 0; this.generations.clear(); this.lastAttempt.clear();
+    this.reports.clear(); this.approvals.clear(); this.superPushes.length = 0; this.generations.clear(); this.lastAttempt.clear();
     for (const owned of this.owners.values()) owned.release(true);
     this.owners.clear();
   }

@@ -2,6 +2,7 @@ import { nativeClaudeSessionId } from '../../shared/sessionId';
 import { statSync } from 'fs';
 import * as path from 'path';
 import { requireWritableInput, stageInputEvents } from './nativeInput';
+import { AdmissionCancelled } from './types';
 import { spawn } from 'child_process';
 import { agentEnvironment } from '../agentEnvironment';
 import { nativeQuestionAnswers, resolveClaudeQuestion, clearClaudeQuestions } from './claudeQuestions';
@@ -29,7 +30,7 @@ function checkOwnership(s: SessionState, ownership?: CodexOwnershipBinding, proc
       !ownership.evidence.matchesStore(ownership.store)))) throw new Error('Claude session ownership unavailable');
 }
 
-export function handleSend(s: SessionState, msg: { type?: string; text?: string; images?: Array<{ data: string; mediaType: string; name?: string }>; mode?: string; _silent?: boolean; _askResume?: boolean }, beforeSubmit?: () => void, ownership?: CodexOwnershipBinding) {
+export function handleSend(s: SessionState, msg: { type?: string; text?: string; images?: Array<{ data: string; mediaType: string; name?: string }>; mode?: string; _silent?: boolean; _askResume?: boolean }, beforeSubmit?: () => void, ownership?: CodexOwnershipBinding, approvalNotice = false) {
   checkOwnership(s, ownership);
   const text = msg.text ?? '';
   const images = msg.images;
@@ -54,12 +55,14 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
       s.broadcast(JSON.stringify({ type: 'error', text: 'Claude VPN mode changed. Wait for the current turn to finish, then send again.' }));
       return;
     }
-    s.lastMessage = { text, images, mode: msg.mode };
-    s.lastInputMode = msg.mode;
+    if (!approvalNotice) {
+      s.lastMessage = { text, images, mode: msg.mode };
+      s.lastInputMode = msg.mode;
+    }
     // A question still open in this process blocks the CLI, so the message would never be
     // read. Writing instead of choosing is an answer of its own: decline the question and
     // let the model read the message next.
-    declinePendingAsks(s, 'The user wrote a message instead of choosing an option. Read it next and follow it.', 'superseded');
+    if (!approvalNotice) declinePendingAsks(s, 'The user wrote a message instead of choosing an option. Read it next and follow it.', 'superseded');
     const contentBlocks: Array<Record<string, unknown>> = [];
     if (images && images.length > 0) {
       for (const img of images) {
@@ -76,7 +79,15 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
     const stdinMsg = JSON.stringify({ type: 'user', message: { role: 'user', content: contentBlocks } });
     s.sendLog('info', `Mid-turn inject: ${stdinMsg.length} bytes to stdin`);
     checkOwnership(s, ownership);
-    s.currentProc.stdin.write(stdinMsg + '\n');
+    if (approvalNotice) {
+      const proc = s.currentProc;
+      const input = requireWritableInput(proc.stdin);
+      if (!beforeSubmit || s.currentProc !== proc || s.cliDone || s.stopping || s.pendingAskTools.size) throw new AdmissionCancelled();
+      beforeSubmit();
+      s.lastMessage = null;
+      s.lastInputMode = msg.mode;
+      input.write(stdinMsg + '\n');
+    } else s.currentProc.stdin.write(stdinMsg + '\n');
     // The turn stops being the CLI's own the moment the user speaks into it: they are now
     // waiting on this answer, so it must ring on completion. This branch returns before the
     // reset block below that normally clears the flag.
@@ -124,7 +135,7 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
   }
   const procKey = route + ':' + (supervisor ?? '') + ':' + (ownership ? ownership.owner.generation + ':' : '') + baseArgs.join(' ');
   const args = [...baseArgs];
-  if (s.sessionId && (!s.currentProc || s.currentProcKey !== procKey)) {
+  if (s.sessionId && (!s.currentProc || s.currentProcKey !== procKey || s.stopping)) {
     args.push('--resume', nativeClaudeSessionId(s.sessionId));
   }
 

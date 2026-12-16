@@ -9,7 +9,8 @@ export function AgentTierHierarchy({ snapshot, visibleIds, company }: { snapshot
     const nodes = snapshot.nodes.filter(node => visibleIds.has(node.id) && (!company || node.company === company));
     const ids = new Set(nodes.map(node => node.id));
     const edges = snapshot.edges.filter(edge => ids.has(edge.from) && ids.has(edge.to));
-    const names = new Map(nodes.map(node => [node.id, node.title || 'Untitled session']));
+    const names = new Map(nodes.map(node => [node.id, [node.title || 'Untitled session',
+      node.workerSlot?.key, node.workerSlot?.focus].filter(Boolean).join(' · ')]));
     return { ...projectAgentTiers({ ...snapshot, nodes, edges }), names };
   }, [snapshot, visibleIds, company]);
   const name = (id: string) => names.get(id) ?? 'Untitled session';

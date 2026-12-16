@@ -1,3 +1,4 @@
+import { detachedReceipts } from './detachedOwner';
 import { canonicalSessionId } from '../shared/sessionId';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -10,6 +11,8 @@ import { listAgentStates, findAgentState } from './channel';
 import { onAgentGraphChange, projectAgentState } from './agentGraphLive';
 import { provider } from './providers/registry';
 import { readSessionTotals, type SessionTotals } from './sessionStats';
+import { checkApprovalRelationshipMutation, hasApprovalHost } from './managedApproval';
+import { liveRelay } from './liveRelay';
 
 interface Filter { company?: string; goal?: string }
 interface Revision { epoch: string; seq: number }
@@ -40,7 +43,18 @@ export class AgentGraphService {
       this.schedule();
     })];
   }
-  capability() { return { version: 1, storeId: this.stored.storeId, orchestration: 1, scopeArchive: 1, superRegistration: 1 }; }
+  capability() {
+    const receipts = detachedReceipts(this.store.file);
+    return { version: 1, storeId: this.stored.storeId, orchestration: 1, ...(receipts && { detachedSend: 2 }),
+      ...(liveRelay(this.store)?.available() && { ownerRelay: 1 }),
+      ...(receipts?.idleEnabled && { sendWhenIdle: 1 }),
+      ...(this.store.sealedVersion && receipts ? { workerSlots: { version: 1, work: 1, review: 2 } } : {}),
+      scopeArchive: 1, superRegistration: 1 };
+  }
+  isExpandedWorker(id: string | undefined): boolean {
+    return !!id && this.stored.scopes.some(scope => scope.data?.reviewSlots === 2 &&
+      Object.values(scope.data.workers).some(worker => worker.sessionId === id && worker.role !== 'orchestrator'));
+  }
   private async refreshTitles(nodes: GraphNode[], force?: ReadonlySet<string>) {
     const needed = nodes.filter(node => force?.has(node.id) || !this.titles.has(node.id));
     const requested = new Map<string, { title: string; updatedAt?: number }>();
@@ -81,7 +95,12 @@ export class AgentGraphService {
     this.knownIds = ids;
     let totals: Record<string, SessionTotals> = {};
     try { totals = readSessionTotals(stored.nodes.map(node => node.id), states); } catch { /* Statistics are optional; graph controls remain usable. */ }
-    const nodes = stored.nodes.map(node => ({ ...node, title: this.titles.get(node.id)?.title ?? node.title, transcriptAt: this.titles.get(node.id)?.updatedAt ?? null, ...projectAgentState(states.find(s => s.sessionId === node.id)), sessionTotals: totals[node.id] ?? null }));
+    const slots = new Map(stored.scopes.filter(scope => scope.data?.reviewSlots === 2)
+      .flatMap(scope => Object.entries(scope.data!.workers).flatMap(([key, worker]) =>
+        worker.sessionId && worker.role !== 'orchestrator' ? [[worker.sessionId, { key, focus: worker.focus }] as const] : [])));
+    const nodes = stored.nodes.map(node => ({ ...node, workerSlot: slots.get(node.id),
+      title: this.titles.get(node.id)?.title ?? node.title, transcriptAt: this.titles.get(node.id)?.updatedAt ?? null,
+      ...projectAgentState(states.find(s => s.sessionId === node.id)), sessionTotals: totals[node.id] ?? null }));
     const value = { ...stored, nodes };
     const signature = JSON.stringify(value); if (Buffer.byteLength(signature) > 4 * 1024 * 1024) throw Error('graph_snapshot_limit');
     if (signature !== this.signature) { this.signature = signature; this.seq++; }
@@ -90,7 +109,7 @@ export class AgentGraphService {
   private refresh(): Promise<Snapshot> {
     return this.refreshing ?? (this.refreshing = this.current().finally(() => { this.refreshing = undefined; }));
   }
-  filter(snapshot: Omit<StoredGraph, 'nodes'> & { nodes: (StoredGraph['nodes'][number] & ReturnType<typeof projectAgentState> & { transcriptAt?: number | null; sessionTotals?: SessionTotals | null })[]; revision: Revision }, filter: Filter = {}) {
+  filter(snapshot: Omit<StoredGraph, 'nodes'> & { nodes: (StoredGraph['nodes'][number] & ReturnType<typeof projectAgentState> & { transcriptAt?: number | null; sessionTotals?: SessionTotals | null; workerSlot?: { key: string; focus?: string } })[]; revision: Revision }, filter: Filter = {}) {
     const matches = (company: string, goal: string) => (!filter.company || company === filter.company) && (!filter.goal || goal === filter.goal);
     const scopes = snapshot.scopes.filter(s => matches(s.company, s.goal)).map(scope => scope.data?.orchestratorConfiguration ? { ...scope, data: { ...scope.data, coordinatorConfiguration: scope.data.orchestratorConfiguration } } : scope);
     const members = new Set(scopes.flatMap(s => s.data ? [...Object.values(s.data.workers).map(w => w.sessionId), s.data.orchestratorConfiguration?.sessionId] : []).filter((id): id is string => typeof id === 'string'));
@@ -158,8 +177,10 @@ export class AgentGraphService {
         const old = new Map(before[key].map(value => [id(value), JSON.stringify(value)]));
         const now = new Set(after[key].map(id)); upsert[key] = after[key].filter(v => old.get(id(v)) !== JSON.stringify(v)); remove[key] = [...old.keys()].filter(id => !now.has(id));
       }
-      if (Object.values(upsert).some(v => v.length) || Object.values(remove).some(v => v.length)) {
-        this.send(ws, { type: 'agentGraph', baseRevision: before.revision, revision: after.revision, upsert, remove }); sub.snapshot = after;
+      if (before.storeId !== after.storeId || before.storeRevision !== after.storeRevision ||
+        Object.values(upsert).some(v => v.length) || Object.values(remove).some(v => v.length)) {
+        this.send(ws, { type: 'agentGraph', baseRevision: before.revision, revision: after.revision,
+          storeId: after.storeId, storeRevision: after.storeRevision, upsert, remove }); sub.snapshot = after;
       }
     }
   }
@@ -199,17 +220,19 @@ export async function handleAgentGraphRequest(ws: WebSocket, message: Record<str
     } else {
       const parent = sessionId(message.parent), child = sessionId(message.child), kind = choice(message.kind, kinds);
       const supplied = message.agentToken !== undefined; const caller = supplied ? findAgentState(message.agentToken) : undefined;
+      if (!supplied && kind !== 'peer' && !hasApprovalHost(ws) && graph.isExpandedWorker(child)) throw Error('graph_forbidden');
       if (supplied) {
         if (!caller?.sessionId || (kind === 'peer' ? ![parent, child].includes(caller.sessionId) : parent !== caller.sessionId)) throw Error('graph_forbidden');
         if (message.nodes !== undefined) throw Error('graph_forbidden');
         if (message.type === 'linkAgents' && kind !== 'peer' && !graph.store.snapshot().edges.some(e => e.from === parent && e.to === child && e.kind === kind)) throw Error('graph_assignment_required');
       }
+      const nodes = message.type === 'linkAgents' && message.nodes !== undefined ? message.nodes : [];
+      if (!Array.isArray(nodes) || nodes.length > 2 || nodes.some(n => ![parent, child].includes(canonicalSessionId((n as { id?: string })?.id ?? '')))) throw Error('graph_invalid_nodes');
+      checkApprovalRelationshipMutation(ws, graph.store, parent, child, kind, caller, nodes);
       if (message.type === 'setAgentEdgePush') {
         graph.store.configurePush(parent, child, kind, message.push, message.expectedStoreRevision as number);
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId, ok: true }));
       } else if (message.type === 'linkAgents') {
-        const nodes = message.nodes === undefined ? [] : message.nodes;
-        if (!Array.isArray(nodes) || nodes.length > 2 || nodes.some(n => ![parent, child].includes(canonicalSessionId((n as { id?: string })?.id ?? '')))) throw Error('graph_invalid_nodes');
         const edge = graph.store.link(parent, child, kind as EdgeKind, nodes, message.role === undefined ? undefined : bounded(message.role, 40));
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId, ok: true, edge }));
       } else { graph.store.unlink(parent, child, kind as EdgeKind); if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId, ok: true })); }

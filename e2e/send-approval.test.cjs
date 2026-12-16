@@ -788,22 +788,21 @@ test('host worker controls and approval enrollment and decisions require the sam
   const restore = withEnv({
     ARGUS_HOST_WORKER_CERT_FILE: client.certFile, ARGUS_CONFIG: join(root, 'daemon.json'),
     ARGUS_AUTH_FILE: join(root, 'daemon-auth.json'), ARGUS_GRAPH_DB: join(root, 'graph.sqlite'),
-    ARGUS_USAGE_POLL: '0',
+    ARGUS_USAGE_POLL: '0', ARGUS_MANAGED_APPROVALS: '1',
   });
   writeFileSync(join(root, 'daemon.json'), JSON.stringify({ watchdogEnabled: false }));
-  t.after(() => {
-    restore();
-  });
   const { startServer } = require('../out/backend/index');
   const channels = require('../out/backend/channel');
   const tlsPort = await unusedPort(local);
-  const daemon = await startServer({ port: 0, tls: { ...host.certs, port: tlsPort } });
+  const daemon = await startServer({ port: 0, tls: { ...host.certs, port: tlsPort }, detachedOwner: true, exclusiveGraphLease: true });
+  const graphService = require('../out/backend/agentGraphRequests').agentGraphService();
   const sockets = [];
   t.after(() => {
     for (const socket of sockets) socket.terminate();
     daemon.close();
     channels.destroyChannel(root);
-    require('../out/backend/agentGraphRequests').agentGraphService().dispose();
+    graphService.dispose();
+    restore();
     rmSync(root, { recursive: true, force: true });
   });
   const targetChannel = channels.getOrCreateChannel(root, daemon.port);
@@ -846,6 +845,55 @@ test('host worker controls and approval enrollment and decisions require the sam
   }
   await seen.promise;
   assert.deepEqual(effects, ['respond', 'stop']);
+  state.sessionId = 'codex:' + randomUUID();
+  state.selection = { providerId: 'codex', model: 'inventory-model', effort: 'low' };
+  const command = 'node --test stock.test.cjs';
+  state.interaction = { id: 'inventory-approval', kind: 'approval', title: 'Approve operation?',
+    operation: { kind: 'command', command, cwd: root }, detail: command };
+  const supervisor = 'claude:' + randomUUID();
+  graphService.store.putNodes([{
+    id: state.sessionId, providerId: 'codex', role: 'work', workspace: root, company: 'inventory', goal: 'stock',
+    title: 'Inventory', createdAt: 1, updatedAt: 1,
+  }, {
+    id: supervisor, providerId: 'claude', role: 'orchestrator', workspace: root, company: 'inventory', goal: 'stock',
+    title: 'Inventory supervisor', createdAt: 1, updatedAt: 1,
+  }]);
+  const requestWorkerFrame = (socket, message) => new Promise(resolve => {
+    function read(raw) {
+      const frame = JSON.parse(raw);
+      if (frame.requestId !== message.requestId) return;
+      socket.off('message', read);
+      resolve(frame);
+    }
+    socket.on('message', read);
+    socket.send(JSON.stringify(message));
+  });
+  const visible = await requestWorkerFrame(operatorWs, { type: 'getSessionControl', requestId: 'host-approval' });
+  const hidden = await requestWorkerFrame(worker, { type: 'getSessionControl', requestId: 'worker-approval' });
+  assert.equal(visible.pendingInteraction.operation.command, command);
+  assert.equal(hidden.pendingInteraction.protectedApproval, 1);
+  assert.equal(hidden.pendingInteraction.operation, undefined);
+  const edge = { parent: supervisor, child: state.sessionId, kind: 'delegates' };
+  route.searchParams.delete('purpose');
+  route.searchParams.delete('session');
+  route.searchParams.delete('provider');
+  const { ws: outsiderWs } = await connect(route, outsider);
+  for (const ws of [worker, outsiderWs]) {
+    const deniedLink = await requestWorkerFrame(ws, { type: 'linkAgents', ...edge, requestId: 'denied-link' });
+    assert.equal(deniedLink.error?.code, 'graph_forbidden');
+  }
+  for (const type of ['linkAgents', 'unlinkAgents', 'linkAgents']) {
+    const changed = await requestWorkerFrame(operatorWs, { type, ...edge, requestId: type });
+    assert.equal(changed.ok, true);
+  }
+  route.searchParams.set('purpose', 'dashboard-target');
+  route.searchParams.set('session', state.sessionId);
+  route.searchParams.set('provider', state.selection.providerId);
+  const { ws: approvalHost } = await connect(route, client);
+  const accepted = await requestWorkerFrame(approvalHost, { type: 'providerResponse', id: state.interaction.id,
+    expectedSessionId: state.sessionId, expectedWorkspace: root, response: { decision: 'accept' }, requestId: 'host-response' });
+  assert.equal(accepted.type, 'providerResponseAccepted');
+  assert.deepEqual(effects, ['respond', 'stop', 'respond']);
   assert.equal((await host.result(receipt)).body.status, 'pending');
   const daemonOrigin = new URL(`https://${local}:${tlsPort}`);
   const verification = identity => new HostWorkerAuthority(new X509Certificate(identity.cert))

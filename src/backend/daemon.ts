@@ -198,6 +198,8 @@ async function listen(attempt = 0): Promise<void> {
   try {
     const server = await startServer({
       port: PORT,
+      workdayHubMcpConfig: process.env.ARGUS_WORKDAY_HUB_MCP_CONFIG,
+      detachedOwner: process.env.ARGUS_DETACHED_OWNER === '1',
       exclusiveGraphLease: process.env.ARGUS_TRANSFER_EXCLUSIVE === '1',
       transferOperator: transferOperatorOptions(),
       dispatchSuper: !QUEUE_ONLY_SUPER,

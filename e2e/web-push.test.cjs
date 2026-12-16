@@ -97,6 +97,9 @@ test('which events push mirrors the webview rules', () => {
   const state = { sessionId: 'session-a', workspaceDir: path.join(dir, 'inventory'), lastMessage: { text: 'Count the stock' } };
   assert.deepEqual(push.pushMessageFor(state, { type: 'done' }),
     { title: 'Argus - inventory', body: 'Count the stock', tag: 'argus:session-a', url: '/?session=session-a' });
+  assert.equal(push.pushMessageFor(state, { type: 'done', notificationBody: 'List intake' }).body, 'List intake');
+  assert.equal(push.pushMessageFor(state, { type: 'done', notificationBody: null }).body, 'Task complete');
+  assert.equal(push.pushMessageFor(state, { type: 'done', relayedTurn: true, notificationBody: 'Protected text' }).body, 'Relayed turn complete');
   assert.equal(push.pushMessageFor(state, { type: 'done', interrupted: true }), null);
   assert.equal(push.pushMessageFor(state, { type: 'done', autonomous: true, pendingBackgroundTasks: 2 }), null);
   assert.ok(push.pushMessageFor(state, { type: 'done', autonomous: true, pendingBackgroundTasks: 0 }), 'the last turn of a chain still notifies');

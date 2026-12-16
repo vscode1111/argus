@@ -1,3 +1,6 @@
+import { detachedCommand, idleQueueStatus } from './detachedSend';
+import { hasApprovalHost, lookupManagedApproval } from './managedApproval';
+import { liveRelay } from './liveRelay';
 import { canonicalSessionId } from '../shared/sessionId';
 import type { WebSocket } from 'ws';
 import type { Channel } from './channel';
@@ -12,11 +15,11 @@ import type { TransferPreviewRequest } from './agentTransferPreview';
 import type { TransferReceiptRequest } from './agentTransferReceipt';
 import { TransferRefusal } from './agentTransferOperator';
 import type { TargetObservation } from './agentTransferTargetProof';
-import { name, bounded, scopeDocument, worker, integer, type WorkerBinding } from './agentGraphValidation';
+import { name, bounded, scopeDocument, worker, workerLaunch, integer, type WorkerBinding } from './agentGraphValidation';
 import { onAgentGraphChange } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
 
-interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; revision?: number; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
+interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; slotClaimId?: string; checkSlot?: () => void; slotBinding?: WorkerBinding; inputRequested?: boolean; revision?: number; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
 function legacyScope(scope: GraphScope | null | undefined) {
   if (!scope?.data?.orchestratorConfiguration) return scope ?? null;
   return { ...scope, data: { ...scope.data, coordinatorConfiguration: scope.data.orchestratorConfiguration } };
@@ -101,6 +104,16 @@ export function authorizeAgent(store: AgentGraph, token: unknown, state: Session
   throw Error('agent_forbidden');
 }
 export function cancelAgentClaim(ws: WebSocket) { bySocket.get(ws)?.close(); }
+export function workerSlotInputGuard(ws: WebSocket, state: SessionState, token: unknown, mode: unknown): (() => void) | undefined {
+  const claim = [...reservations.values()].find(r => r.state === state && r.slotClaimId);
+  if (!claim) return;
+  return () => {
+    if (bySocket.get(ws) !== claim || claim.token !== token || !claim.checkSlot ||
+        claim.binding?.mode !== undefined && claim.binding.mode !== mode) throw Error('graph_assignment_required');
+    claim.checkSlot();
+    claim.inputRequested = true;
+  };
+}
 // Capture the exact reservation before the provider can await admission. A turn
 // started through another socket must not inherit an unused reservation.
 export function reservedAgentTurnAdmission(ws: WebSocket, state: SessionState, token: unknown, input: 'send' | 'providerResponse') {
@@ -211,14 +224,43 @@ export function transferIdleSelected(store: AgentGraph, lease: object, input: Tr
     binding => assertTransferWorkerIdle(store, lease, input.target, binding), enrollment);
 }
 
+export function isAgentTurnReserved(id: string): boolean {
+  return [...reservations.values()].some(r => r.state.sessionId === id);
+}
+
 export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: Record<string, unknown>, store: AgentGraph, init: (state: SessionState) => void, strictTarget = false): Promise<boolean> {
   const type = String(msg.type);
   const freshLink = type === 'linkAgents' && msg.child === null;
   const lifecycle = ['archiveAgentScope', 'unarchiveAgentScope', 'listArchivedAgentScopes'].includes(type);
-  if (!freshLink && !lifecycle && !['registerAgentSuper', 'getAgentScope', 'filterLegacyAgentGoals', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn'].includes(type)) return false;
+  const detached = type === 'sendDetached' || type === 'getDetachedReceipt' || type === 'sendWhenIdle' || type === 'getIdleQueue';
+  const relay = type === 'requestRelay' || type === 'cancelRelay';
+  if (!freshLink && !lifecycle && !detached && !relay && !['getPendingApproval', 'registerAgentSuper', 'getAgentScope', 'filterLegacyAgentGoals', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn', 'enableReviewSlots', 'recordCorrection'].includes(type)) return false;
   const reply = (value: object) => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId: msg.requestId, ...value })); };
   try {
     if (typeof msg.requestId !== 'string' || !msg.requestId || msg.requestId.length > 128) throw Error('graph_invalid_request');
+    if (relay) {
+      const service = liveRelay(store);
+      if (strictTarget || !service) throw Error('graph_relay_unavailable');
+      reply({ ok: true, relay: service.request(
+        Object.fromEntries(Object.entries(msg).filter(([, value]) => value !== undefined)), isAgentTurnReserved, init) });
+      return true;
+    }
+    if (type === 'getPendingApproval') {
+      if (strictTarget) throw Error('agent_forbidden');
+      reply({ ok: true, approval: lookupManagedApproval(store, msg) });
+      return true;
+    }
+    if (detached) {
+      if (strictTarget) throw Error('agent_forbidden');
+      if (type === 'getIdleQueue') {
+        reply({ ok: true, entries: idleQueueStatus(store, msg) });
+        return true;
+      }
+      const receipt = await detachedCommand(store, msg, init,
+        isAgentTurnReserved);
+      reply({ ok: true, receipt });
+      return true;
+    }
     if (type === 'registerAgentSuper') {
       if (strictTarget) throw Error('graph_super_registration_forbidden');
       const caller = findScopeCaller(msg.agentToken);
@@ -263,12 +305,33 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     const goal = name(msg.goal);
     if (type === 'getAgentScope') { reply({ ok: true, scope: legacyScope(store.readScope(company, goal)) }); return true; }
     const caller = msg.agentToken === undefined ? undefined : agentCaller(msg.agentToken);
+    const admitSlots = (scope: GraphScope, graph: StoredGraph, archived: ReadonlySet<string>) => {
+      if (strictTarget) throw Error('agent_forbidden');
+      if (caller && agentCaller(msg.agentToken) === caller) requireScopeCoordinator(scope, graph, archived, caller);
+      else if (caller || !hasApprovalHost(ws)) throw Error('agent_forbidden');
+    };
+    if (type === 'enableReviewSlots') {
+      if ([...reservations.values()].some(r => r.fresh && r.company === company && r.goal === goal)) throw Error('graph_command_busy');
+      reply({ ok: true, scope: legacyScope(store.enableReviewSlots(company, goal, integer(msg.expectedRevision), admitSlots)) });
+      return true;
+    }
+    if (type === 'recordCorrection') {
+      const result = store.recordCorrection(company, goal, name(msg.deliverable), name(msg.correctionId), admitSlots);
+      reply({ ok: true, count: result.count, maximum: result.maximum, scope: legacyScope(result.scope) });
+      return true;
+    }
     if (type === 'updateAgentScope') {
       const data = msg.data === null ? null : scopeDocument(msg.data);
-      const admit = caller ? (graph: StoredGraph, archived: () => ReadonlySet<string>) => {
+      const admit = (graph: StoredGraph, archived: () => ReadonlySet<string>) => {
+        const scope = graph.scopes.find(scope => scope.company === company && scope.goal === goal);
+        const current = scope?.data;
+        const expanded = current?.reviewSlots === 2;
+        const scopeChanged = JSON.stringify(current?.goal) !== JSON.stringify(data?.goal) ||
+          JSON.stringify(current?.orchestratorConfiguration) !== JSON.stringify(data?.orchestratorConfiguration);
+        if (scope && expanded && (scopeChanged || !caller)) admitSlots(scope, graph, archived());
+        if (!caller) return;
         if (agentCaller(msg.agentToken) !== caller) throw Error('agent_forbidden');
-        checkTaskGoal(graph, archived(), caller, company, goal);
-        const current = graph.scopes.find(scope => scope.company === company && scope.goal === goal)?.data;
+        if (!expanded) checkTaskGoal(graph, archived(), caller, company, goal);
         // Metadata updates cannot manufacture worker/control grants or remove bindings.
         const before = current?.workers ?? {}, after = data?.workers ?? {};
         if (Object.keys(before).join() !== Object.keys(after).join()) throw Error('agent_forbidden');
@@ -282,7 +345,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
           }
         }
         const owner = current?.orchestratorConfiguration?.sessionId;
-        if (owner && owner !== caller.sessionId) {
+        if (expanded ? !scopeChanged : owner && owner !== caller.sessionId) {
           const reservation = bySocket.get(ws);
           const binding = reservation && before[reservation.key];
           if (ws.readyState !== 1 || !reservation || reservation.fresh || reservations.get(keyOf(company, goal, reservation.key)) !== reservation
@@ -298,15 +361,48 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
             || JSON.stringify(current.orchestratorConfiguration) !== JSON.stringify(data.orchestratorConfiguration)) throw Error('agent_forbidden');
           return changed.length === 0;
         } else if (data?.orchestratorConfiguration?.sessionId && data.orchestratorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
-      } : undefined;
-      reply({ ok: true, scope: legacyScope(store.updateScope(company, goal, data, integer(msg.expectedRevision), admit)) }); return true;
+      };
+      reply({ ok: true, scope: legacyScope(store.updateScope(company, goal, data, integer(msg.expectedRevision), admit, msg.workerSlotsVersion)) }); return true;
     }
     const key = name(msg.key), id = keyOf(company, goal, key);
     if (type === 'reserveAgentTurn') {
-      if (bySocket.has(ws) || reservations.has(id) || reservations.size >= 256) throw Error('graph_command_busy');
       const scope = store.readScope(company, goal); if (!scope?.data) throw Error('graph_scope_missing');
       let state = channel.getClientState(ws); const fresh = msg.fresh === true;
       const binding = fresh ? worker(msg.worker) : undefined;
+      const expanded = scope.data.reviewSlots === 2;
+      let slotClaimId: string | undefined;
+      if (!expanded && (msg.slotClaimId !== undefined || binding?.focus || binding?.slotClaimId ||
+          binding?.slotLaunch || binding?.thinking !== undefined)) throw Error('graph_worker_slots_incompatible');
+      if (expanded && binding && binding.role !== 'orchestrator') {
+        if (msg.workerSlotsVersion !== 1 || !caller || binding.slotClaimId || binding.slotLaunch || binding.sessionId || binding.role === 'review' && !binding.focus ||
+            (binding.role !== 'work' && binding.role !== 'review')) throw Error('graph_worker_slots_incompatible');
+        slotClaimId = name(msg.slotClaimId);
+        store.identitySnapshot((graph, archived) => admitSlots(scope, graph, archived));
+        const existing = Object.prototype.hasOwnProperty.call(scope.data.workers, key) ? scope.data.workers[key] : undefined;
+        const prior = reservations.get(id);
+        if (!existing?.sessionId && prior?.ws === ws && prior.slotClaimId === slotClaimId && prior.caller === caller &&
+            JSON.stringify(prior.binding) === JSON.stringify(binding)) {
+          reply({ ok: true, sessionId: null, slotClaimId });
+          return true;
+        }
+        if (existing) {
+          if (existing.slotClaimId !== slotClaimId) throw Error('graph_worker_exists');
+          if (!existing.sessionId) throw Error('graph_worker_claim_needs_reconciliation');
+          const launch = existing.slotLaunch;
+          if (!launch) throw Error('graph_worker_claim_unverifiable');
+          if (!sameWorkspace(launch.workspace, binding.workspace) ||
+              JSON.stringify({ ...launch, workspace: binding.workspace }) !== JSON.stringify(workerLaunch(binding))) throw Error('graph_worker_conflict');
+          reply({ ok: true, sessionId: existing.sessionId, slotClaimId, replayed: true });
+          return true;
+        }
+        const live = [...reservations.values()].filter(r => r.fresh && r.company === company && r.goal === goal);
+        if (live.some(r => r.slotClaimId === slotClaimId) ||
+            Object.values(scope.data.workers).some(w => w.slotClaimId === slotClaimId)) throw Error('graph_worker_conflict');
+        const occupied = new Set(Object.entries(scope.data.workers).filter(([, w]) => w.role === binding.role).map(([k]) => k));
+        for (const r of live) if (r.binding?.role === binding.role) occupied.add(r.key);
+        if (occupied.size >= (binding.role === 'review' ? 2 : 1)) throw Error('graph_worker_conflict');
+      }
+      if (bySocket.has(ws) || reservations.has(id) || reservations.size >= 256) throw Error('graph_command_busy');
       if (binding) {
         if (caller?.sessionId && store.isTransferEnrolled(caller.sessionId)) throw Error('agent_forbidden');
         if (caller && scope.data.orchestratorConfiguration?.sessionId && scope.data.orchestratorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
@@ -321,25 +417,39 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         }
         if (scope.data.workers[key]) throw Error('graph_worker_exists');
         if (!['work', 'review', 'orchestrator'].includes(binding.role) || binding.sessionId !== null ||
-          Object.values(scope.data.workers).filter(w => w.role !== 'orchestrator').length >= 2 ||
+          (!slotClaimId && (!expanded || binding.role !== 'orchestrator') && Object.values(scope.data.workers).filter(w => w.role !== 'orchestrator').length >= 2) ||
+          !slotClaimId && (
           Object.values(scope.data.workers).some(w => w.role === binding.role)
-          || [...reservations.values()].some(r => r.company === company && r.goal === goal && r.fresh && r.binding?.role === binding.role)) throw Error('graph_worker_conflict');
+          || [...reservations.values()].some(r => r.company === company && r.goal === goal && r.fresh && r.binding?.role === binding.role))) throw Error('graph_worker_conflict');
         state = channel.moveToNewSession(ws); init(state);
         if (!sameWorkspace(state.workspaceDir, binding.workspace)) throw Error('graph_worker_conflict');
       } else {
         const binding = scope.data.workers[key];
         if (!binding?.sessionId || binding.sessionId !== state.sessionId || channel.getViewingSessionId(ws)) throw Error('graph_target_mismatch');
+        if (expanded && !caller && !hasApprovalHost(ws)) throw Error('agent_forbidden');
         authorizeAgent(store, msg.agentToken, state, state.sessionId);
       }
-      const r: Reservation = { ws, state, caller, token: msg.agentToken, scopeToken: binding?.role === 'orchestrator' ? msg.scopeToken : undefined, company, goal, key, fresh, binding, registered: false, close() {
+      const r: Reservation = { ws, state, caller, token: msg.agentToken, scopeToken: binding?.role === 'orchestrator' ? msg.scopeToken : undefined, company, goal, key, fresh, binding, slotClaimId, registered: false, close() {
         if (reservations.get(id) !== r) return; reservations.delete(id); bySocket.delete(ws); r.off?.(); ws.removeListener('close', r.close);
         r.releaseOwner?.();
+        if (r.slotBinding && !r.inputRequested) {
+          try { store.releaseUnusedWorkerSlot(company, goal, key, r.slotBinding); }
+          catch { /* Uncertain cleanup leaves the persisted claim fenced. */ }
+        }
       } };
       reservations.set(id, r); bySocket.set(ws, r); ws.once('close', r.close);
       if (!fresh) { ownWorker(r); watchSettlement(r, channel); }
-      reply({ ok: true, sessionId: state.sessionId ?? null }); return true;
+      reply({ ok: true, sessionId: state.sessionId ?? null, ...(slotClaimId && { slotClaimId }) }); return true;
     }
     const r = bySocket.get(ws);
+    if (r?.registered && msg.workerSlotsVersion === 1 && r.slotClaimId && r.slotClaimId === msg.slotClaimId && r.company === company && r.goal === goal &&
+        caller === r.caller && r.state === channel.getClientState(ws) && !r.inputRequested &&
+        r.key === key && r.token === msg.agentToken && r.caller?.sessionId === canonicalSessionId(msg.parent) &&
+        JSON.stringify(r.binding) === JSON.stringify(worker(msg.worker)) && !r.state.sessionId && !r.turnStarted) {
+      r.checkSlot?.();
+      reply({ ok: true, pending: true, scope: legacyScope(store.readScope(company, goal)) });
+      return true;
+    }
     if (!r || !r.fresh || r.registered || r.company !== company || r.goal !== goal || r.key !== key || r.token !== msg.agentToken || r.state !== channel.getClientState(ws)
       || r.state.sessionId || r.state.runtime || r.state.currentProc || channel.getViewingSessionId(ws)) throw Error('graph_assignment_required');
     if (caller?.sessionId && store.isTransferEnrolled(caller.sessionId)) throw Error('agent_forbidden');
@@ -348,7 +458,9 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     if (caller && scope?.data?.orchestratorConfiguration?.sessionId && scope.data.orchestratorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
     if (!scope?.data || JSON.stringify(binding) !== JSON.stringify(r.binding) || binding.sessionId !== null || binding.providerId !== r.state.selection.providerId || binding.model !== r.state.selection.model || binding.effort !== r.state.selection.effort
       || !sameWorkspace(binding.workspace, r.state.workspaceDir)) throw Error('graph_worker_conflict');
-    if (scope.data.workers[key] || Object.values(scope.data.workers).some(w => w.role === binding.role)) throw Error('graph_worker_conflict');
+    if (Object.prototype.hasOwnProperty.call(scope.data.workers, key) ||
+        !r.slotClaimId && Object.values(scope.data.workers).some(w => w.role === binding.role)) throw Error('graph_worker_conflict');
+    if (r.slotClaimId && (msg.workerSlotsVersion !== 1 || msg.slotClaimId !== r.slotClaimId)) throw Error('graph_assignment_required');
     const expected = integer(msg.expectedRevision);
     const task = binding.role === 'orchestrator';
     if (task) {
@@ -356,8 +468,24 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     } else if (caller || Object.values(scope.data.workers).some(worker => worker.role === 'orchestrator')) {
       requireTaskGoal(store, caller, company, goal);
     }
-    const saved = task ? scope : store.updateScope(company, goal, { ...scope.data, workers: { ...scope.data.workers, [key]: binding } }, expected);
+    const slotBinding = r.slotClaimId ? { ...binding, slotClaimId: r.slotClaimId, slotLaunch: workerLaunch(binding) } : undefined;
+    const saved = slotBinding ? store.prepareWorkerSlot(company, goal, key, slotBinding, admitSlots)
+      : task ? scope : store.updateScope(company, goal, { ...scope.data, workers: { ...scope.data.workers, [key]: binding } }, expected);
     r.registered = true; r.binding = binding; r.revision = saved.revision;
+    r.slotBinding = slotBinding;
+    const selectionMatches = () => binding.providerId === r.state.selection.providerId &&
+      binding.model === r.state.selection.model && binding.effort === r.state.selection.effort &&
+      (binding.thinking === undefined || binding.thinking === r.state.selection.thinking) &&
+      sameWorkspace(binding.workspace, r.state.workspaceDir);
+    if (slotBinding) r.checkSlot = () => store.identitySnapshot((graph, archived) => {
+      const current = graph.scopes.find(scope => scope.company === company && scope.goal === goal);
+      if (current?.data?.reviewSlots !== 2 || reservations.get(id) !== r || ws.readyState !== 1 ||
+          !selectionMatches() || !Object.prototype.hasOwnProperty.call(current.data.workers, key)) throw Error('graph_assignment_required');
+      const held = current.data.workers[key];
+      if (held.slotClaimId !== r.slotClaimId || held.sessionId !== (r.state.sessionId ?? null) ||
+          JSON.stringify({ ...held, sessionId: null }) !== JSON.stringify(slotBinding)) throw Error('graph_assignment_required');
+      admitSlots(current, graph, archived);
+    });
     const parentId = canonicalSessionId(String(msg.parent));
     r.off = onAgentGraphChange((state, event) => {
       if (state !== r.state) return;
@@ -365,6 +493,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
       recordTurnStart(r, event);
       if (event?.type !== 'sessionId' || !state.sessionId) return;
       try {
+        if (slotBinding && (!r.inputRequested || !selectionMatches())) throw Error('graph_assignment_required');
         if (r.caller && agentCaller(r.token) !== r.caller) throw Error('agent_forbidden');
         if (r.caller?.sessionId && store.isTransferEnrolled(r.caller.sessionId)) throw Error('agent_forbidden');
         const currentScope = store.readScope(company, goal);
@@ -375,7 +504,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         const child: GraphNode = { id: state.sessionId, providerId: binding.providerId, role: binding.role, title: binding.title, company, goal, workspace: binding.workspace, createdAt: now, updatedAt: now };
         const bound = task
           ? store.bindTaskOrchestrator(company, goal, key, callerIdentity(taskCaller(r.caller, r.scopeToken)), child, binding, r.revision!)
-          : store.bindWorker(company, goal, key, parent, child, r.revision!);
+          : store.bindWorker(company, goal, key, parent, child, r.revision!, slotBinding ? { binding: slotBinding, admit: admitSlots } : undefined);
         ownWorker(r);
         store.recordForward(parent.id, child.id, 'Parent input');
         r.off?.(); watchSettlement(r, channel);

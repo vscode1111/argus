@@ -2,6 +2,8 @@ import { readConfig } from './config';
 import type { TurnInput } from './providers/types';
 
 const MAX_PATTERNS = 20;
+export const LONG_BUILD_TIMEOUT_KIND = 'codex-long-build-timeout';
+export const STOP_FAILURE_KIND = 'codex-stop-failed';
 const MAX_PATTERN_LENGTH = 200;
 const MAX_PATTERN_TEXT_LENGTH = 4096;
 
@@ -50,12 +52,13 @@ export function createErrorRetry(deps: ErrorRetryDeps): ErrorRetryController {
   function beginTurn(): void { ignoreLateTerminal = false; }
 
   function broadcast(message: string): void {
-    let event: { type?: string; text?: string };
+    let event: { type?: string; text?: string; errorKind?: string };
     try { event = JSON.parse(message); }
     catch { deps.broadcast(message); return; }
     if (event.type === 'thinking_start' || event.type === 'message') ignoreLateTerminal = false;
     if ((event.type === 'error' || event.type === 'done') && (timer || ignoreLateTerminal)) return;
-    if (event.type === 'error' && typeof event.text === 'string') {
+    if (event.type === 'error' && typeof event.text === 'string' &&
+      event.errorKind !== LONG_BUILD_TIMEOUT_KIND && event.errorKind !== STOP_FAILURE_KIND) {
       const config = readConfig();
       const { patterns } = parseErrorRetryPatterns(config.errorRetryPatterns);
       const maxRetries = Number.isFinite(config.errorRetryMaxRetries) ? Math.min(20, Math.max(0, Math.floor(config.errorRetryMaxRetries))) : 0;

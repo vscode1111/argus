@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { HubCompanySummary, HubObligationCard } from '../src/shared/workdayObligations';
-import { emit, node, requests, setup, snapshot, sync } from './fixtures/agent-graph-ui';
+import type { HubCompanySummary, HubGoalObservation, HubObligationCard } from '../src/shared/workdayObligations';
+import { emit, failBackendXhrInPage, node, requests, setup, snapshot, sync } from './fixtures/agent-graph-ui';
 
 const company = 'inventory';
 const task = {
@@ -32,6 +32,82 @@ async function showOverlay(page: Page) {
   await dashboard.getByRole('button', { name: 'Obligations', exact: true }).click();
   return dashboard.getByRole('region', { name: 'Obligations' });
 }
+
+test('H2 distinguishes scoped Hub evidence from runtime and legacy display', async ({ page }) => {
+  const outbound = await failBackendXhrInPage(page);
+  await setup(page, { mockConnection: true });
+  const graph = snapshot();
+  const binding = { storeId: graph.storeId, storeRevision: graph.storeRevision, revision: 1, receipt: null };
+  graph.scopes.push(...['reports', 'handoff', 'orders', 'catalog'].map(goal => ({ ...graph.scopes[0], goal })));
+  await sync(page, graph);
+  const overlay = await showOverlay(page);
+  await expect.poll(async () => (await requests(page)).some(message => message.type === 'getWorkdayObligations')).toBe(true);
+  const requestId = (await requests(page)).filter(message => message.type === 'getWorkdayObligations').at(-1).requestId;
+  const observedAt = '2026-12-01T12:00:00.000Z';
+  const match = { id: '000000000000000000000001', state: 'done', userOverride: true, tracker: null } as const;
+  const evidence: HubGoalObservation[] = [
+    { company, goal: 'stock', scope: binding, freshness: 'fresh', status: 'unique', complete: true, observedAt, matches: [match] },
+    { company, goal: 'reports', scope: binding, freshness: 'stale', status: 'missing', complete: true, observedAt, matches: [] },
+    { company, goal: 'handoff', scope: binding, freshness: 'fresh', status: 'missing', complete: true, observedAt, matches: [] },
+    { company, goal: 'orders', scope: binding, freshness: 'fresh', status: 'ambiguous', complete: true, observedAt,
+      matches: [match, { ...match, id: '000000000000000000000002' }] },
+    { company, goal: 'catalog', scope: binding, freshness: 'unavailable' },
+  ];
+  await emit(page, { type: 'workdayObligations', requestId, ok: true, summaries: [ready], goalObservations: evidence });
+  const reconciliation = overlay.getByRole('region', { name: 'Hub goal reconciliation' });
+  await expect(reconciliation.getByText(/Hub work state: done.*owner override/).first()).toBeVisible();
+  await expect(reconciliation.getByText('Previously missing from Hub')).toBeVisible();
+  await expect(reconciliation.getByText('Missing from Hub', { exact: true })).toBeVisible();
+  await expect(reconciliation.getByText('Ambiguous Hub links')).toBeVisible();
+  await expect(reconciliation.getByText('Hub evidence unavailable')).toBeVisible();
+  await expect(reconciliation.getByText(/Stale Hub evidence/)).toBeVisible();
+  await overlay.getByRole('button', { name: 'Confirm stock counts', exact: true }).click();
+  await expect(overlay.getByRole('list', { name: 'Linked sessions' }).getByRole('button', { name: /Stock worker/ })).toBeVisible();
+  await expect(page.getByRole('main', { name: 'Agent dashboard' }).getByRole('button', { name: /1 needs input/ })).toBeVisible();
+  expect(outbound).toEqual([]);
+});
+
+test('H2 revokes mounted evidence on owned scope changes and rejects late stale replies', async ({ page }) => {
+  await failBackendXhrInPage(page);
+  await setup(page, { mockConnection: true });
+  const graph = snapshot();
+  await sync(page, graph);
+  const overlay = await showOverlay(page);
+  let sequence = graph.revision.seq;
+  let requestId = '';
+  const send = async (freshness: 'fresh' | 'stale', storeRevision: number, scopeRevision: number, receipt: string | null = null) => {
+    await expect.poll(async () => (await requests(page)).filter(message => message.type === 'getWorkdayObligations').at(-1)?.requestId ?? '').not.toBe(requestId);
+    requestId = (await requests(page)).filter(message => message.type === 'getWorkdayObligations').at(-1).requestId;
+    await emit(page, { type: 'workdayObligations', requestId, ok: true, summaries: [ready], goalObservations: [{
+      company, goal: 'stock', scope: { storeId: graph.storeId, storeRevision, revision: scopeRevision, receipt },
+      freshness, status: 'missing', observedAt: '2026-12-01T12:00:00.000Z', complete: true, matches: [],
+    }] });
+  };
+  async function change(storeRevision: number, nextScope?: { revision: number; receipt: string | null }, storeId = graph.storeId) {
+    const baseRevision = { ...graph.revision, seq: sequence++ };
+    await emit(page, { type: 'agentGraph', baseRevision, revision: { ...graph.revision, seq: sequence }, storeId, storeRevision,
+      upsert: { nodes: [], edges: [], scopes: nextScope ? [{ ...graph.scopes[0], ...nextScope }] : [] },
+      remove: { nodes: [], edges: [], scopes: nextScope ? [] : [JSON.stringify([company, 'stock'])] },
+    });
+  }
+  const region = overlay.getByRole('region', { name: 'Hub goal reconciliation' });
+  await send('fresh', 1, 1);
+  await expect(region.getByText('Missing from Hub', { exact: true })).toBeVisible();
+  await change(2);
+  await expect(region).toHaveCount(0);
+  await change(3, { revision: 1, receipt: 'scope-replacement' });
+  await overlay.getByRole('button', { name: 'Refresh obligations' }).click();
+  await change(4, { revision: 2, receipt: 'scope-remap' });
+  await send('stale', 3, 1, 'scope-replacement');
+  // The legacy summary proves the late reply was consumed while its H2 evidence stays hidden.
+  await expect(overlay.getByRole('button', { name: 'Confirm stock counts' })).toBeVisible();
+  await expect(region).toHaveCount(0);
+  await overlay.getByRole('button', { name: 'Refresh obligations' }).click();
+  await send('fresh', 4, 2, 'scope-remap');
+  await expect(region).toBeVisible();
+  await change(4, { revision: 2, receipt: 'scope-remap' }, 'different-store');
+  await expect(region).toHaveCount(0);
+});
 
 test('hub groups, task reference, and company-goal Work and Review sessions render in the dashboard', async ({ page }) => {
   await setup(page);

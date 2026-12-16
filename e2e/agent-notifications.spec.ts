@@ -1,20 +1,42 @@
 import { test, expect, type Page } from '@playwright/test';
 import { waitForApp } from './helpers';
+import { failBackendXhrInPage } from './fixtures/agent-graph-ui';
 async function emit(page: Page, value: object) {
   await page.evaluate(value => new Promise<void>(resolve => { window.dispatchEvent(new MessageEvent('message', { data: value })); requestAnimationFrame(() => requestAnimationFrame(() => resolve())); }), value);
 }
 test.beforeEach(async ({ page }) => {
+  await failBackendXhrInPage(page);
   await page.addInitScript(() => {
     const counts = { sound: 0, notify: 0 }; Object.assign(window, { alertCounts: counts });
+    const notificationBodies: string[] = [];
+    Object.assign(window, { notificationBodies });
     const Audio = window.AudioContext;
     window.AudioContext = function() { counts.sound++; return new Audio(); } as unknown as typeof AudioContext;
     window.AudioContext.prototype = Audio.prototype;
-    class Notice { static permission = 'granted'; constructor() { counts.notify++; } close() {} }
+    class Notice {
+      static permission = 'granted';
+      constructor(_title: string, options?: NotificationOptions) {
+        counts.notify++;
+        if (options?.body !== undefined) notificationBodies.push(options.body);
+      }
+      close() {}
+    }
     Object.defineProperty(window, 'Notification', { value: Notice, configurable: true });
   });
   await waitForApp(page);
 });
 const counts = (page: Page) => page.evaluate(() => (window as unknown as { alertCounts: { sound: number; notify: number } }).alertCounts);
+test('relay completion hides prompt text and the next ordinary alert uses its own input', async ({ page }) => {
+  await emit(page, { type: 'message', message: { id: 'previous-inventory', role: 'user', content: 'Previous inventory prompt' } });
+  await emit(page, { type: 'message', message: { id: 'relay-inventory', role: 'user', content: 'Protected relay prompt' } });
+  await emit(page, { type: 'thinking_start' });
+  await emit(page, { type: 'done', relayedTurn: true });
+  await emit(page, { type: 'message', message: { id: 'next-inventory', role: 'user', content: 'Next inventory prompt' } });
+  await emit(page, { type: 'thinking_start' });
+  await emit(page, { type: 'done' });
+  const bodies = await page.evaluate(() => (window as unknown as { notificationBodies: string[] }).notificationBodies);
+  expect(bodies).toEqual(['Relayed turn complete', 'Next inventory prompt']);
+});
 for (const terminal of ['done', 'error']) test(`graph ${terminal} suppresses pending/unknown alerts but final all-clear rings`, async ({ page }) => {
   for (const pending of [{ pendingAgentChildren: 1 }, { unknownAgentChildren: 1 }]) {
     await emit(page, { type: 'thinking_start', notificationOrigin: 'graph' }); await emit(page, { type: 'text_chunk', text: 'Synthetic progress' });

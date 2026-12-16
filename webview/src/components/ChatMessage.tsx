@@ -42,6 +42,14 @@ const ERROR_HINTS: Record<ErrorKind, { title: string; hint: string }> = {
     title: 'Something went wrong',
     hint: 'Check the log panel for details.',
   },
+  'codex-long-build-timeout': {
+    title: 'Build watchdog timed out',
+    hint: 'Check the workspace and build processes before retrying.',
+  },
+  'codex-stop-failed': {
+    title: 'Stop could not be confirmed',
+    hint: 'Check the workspace and build processes before retrying.',
+  },
 };
 
 function LoginPanel({ login }: { login: LoginState }) {
@@ -108,7 +116,7 @@ function LoginPanel({ login }: { login: LoginState }) {
 
 function ErrorMessage({ message, login }: Props) {
   const { content, errorKind = 'generic' } = message;
-  const { title, hint } = ERROR_HINTS[errorKind];
+  const { title, hint } = Object.prototype.hasOwnProperty.call(ERROR_HINTS, errorKind) ? ERROR_HINTS[errorKind] : ERROR_HINTS.generic;
   const showLoginPanel = errorKind === 'auth' && login && login.phase !== 'idle';
 
   return (

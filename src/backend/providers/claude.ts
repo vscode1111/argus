@@ -24,13 +24,19 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
       if (ownership && disposed) throw new Error('Claude session is closed');
       const nativeAutonomous = state.autonomousTurn, wasActive = !!state.currentProc && !state.cliDone;
       if (admission?.nextTurnOnly && wasActive) throw new AdmissionCancelled();
-      if (admission?.inboxOnly) {
+      if (admission?.approvalNotice && wasActive && (!state.currentProc?.stdin?.writable || state.stopping)) throw new AdmissionCancelled();
+      if (admission?.inboxOnly || admission?.approvalNotice) {
         checkAdmission(admission);
+        const previousMessage = state.lastMessage;
         let admitted = false;
         try {
-          handleSend(state, input, () => { checkAdmission(admission, true); admitted = true; }, ownership);
+          handleSend(state, input, () => { checkAdmission(admission, true); admitted = true; }, ownership, admission.approvalNotice);
         } catch (error) {
-          if (!admitted) { state.cliDone = true; state.watchdog.state.active = false; }
+          if (!admitted && !wasActive) {
+            state.cliDone = true;
+            state.watchdog.state.active = false;
+            if (admission.approvalNotice && error instanceof AdmissionCancelled) state.lastMessage = previousMessage;
+          }
           throw error;
         }
       } else {

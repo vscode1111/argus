@@ -2,6 +2,7 @@ import type WebSocket from 'ws';
 import type { ReplayMessage } from './sessions';
 import type { ProviderHistoryPage } from './providers/types';
 import type { ChannelMessage } from './channel';
+import { projectApprovalHistory } from './managedApproval';
 
 export const SESSION_PAGE_SIZE = 30;
 export const INITIAL_HISTORY_BATCHES = 5;
@@ -47,24 +48,28 @@ export function sendCachedEarlierPage(ws: WebSocket, id: string, before: number,
   return true;
 }
 
-export async function sendProviderEarlierPage(ws: WebSocket, id: string, before: number, revision?: number, prefetch = false): Promise<boolean> {
+export async function sendProviderEarlierPage(
+  ws: WebSocket, id: string, before: number, revision?: number, prefetch = false, selectionCurrent = () => true,
+): Promise<boolean> {
   const replay = clientReplays.get(ws);
   if (!replay || replay.id !== id || !replay.source) return false;
+  const current = () => selectionCurrent() && clientReplays.get(ws) === replay;
   if (before <= replay.offset && replay.source.cursor !== undefined) {
     if (!replay.loading) {
-      replay.loading = extendReplay(replay).finally(() => { replay.loading = undefined; });
+      replay.loading = extendReplay(replay, current).finally(() => { replay.loading = undefined; });
     }
     await replay.loading;
   }
-  if (clientReplays.get(ws) === replay) sendSegmentPage(ws, replay, before, revision, prefetch);
+  if (current()) sendSegmentPage(ws, replay, before, revision, prefetch);
   return true;
 }
 
-async function extendReplay(replay: ClientReplay): Promise<void> {
+async function extendReplay(replay: ClientReplay, current: () => boolean): Promise<void> {
   const source = replay.source!;
   for (let skipped = 0; skipped < SESSION_PAGE_SIZE; skipped++) {
     const previous = JSON.stringify(source.cursor);
     const page = await source.load(source.cursor);
+    if (!current()) return;
     if (page.cursor !== undefined && JSON.stringify(page.cursor) === previous) throw new Error('History cursor did not advance');
     const segments = displaySegments(page.messages);
     replay.segments = [...segments, ...replay.segments];
@@ -127,7 +132,8 @@ export function sendInitialPage(ws: WebSocket, id: string | undefined, messages:
   rememberSessionReplay(ws, id, messages, source);
   const page = latestPage(messages);
   const before = replayPageBefore(ws, page.before);
-  ws.send(JSON.stringify({ type: 'sessionLoaded', id, ...page, before, hasMore: before > 0, ...(selectionRequestId === undefined ? {} : { selectionRequestId }) }));
+  ws.send(JSON.stringify({ type: 'sessionLoaded', id, ...page, messages: projectApprovalHistory(ws, id, page.messages),
+    before, hasMore: before > 0, ...(selectionRequestId === undefined ? {} : { selectionRequestId }) }));
 }
 
 export function sendEarlierPage(ws: WebSocket, id: string, messages: ReplayMessage[], before: number, revision?: number, prefetch = false): void {
@@ -139,5 +145,6 @@ function sendSegmentPage(ws: WebSocket, replay: ClientReplay, before: number, re
   const { id, segments, offset, source } = replay;
   const end = Math.max(0, Math.min(before - offset, segments.length));
   const start = pageBefore(segments, end);
-  ws.send(JSON.stringify({ type: 'historyPage', id, messages: segments.slice(start, end), before: start > 0 || source?.cursor !== undefined ? offset + start : 0, revision, ...(prefetch ? { prefetch: true } : {}) }));
+  ws.send(JSON.stringify({ type: 'historyPage', id, messages: projectApprovalHistory(ws, id, segments.slice(start, end)),
+    before: start > 0 || source?.cursor !== undefined ? offset + start : 0, revision, ...(prefetch ? { prefetch: true } : {}) }));
 }

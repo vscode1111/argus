@@ -28,6 +28,7 @@ export interface ProviderDescriptor {
 }
 
 export interface ProviderInteraction {
+  protectedApproval?: 1;
   operation?: { kind: 'command' | 'fileChange'; command?: string; cwd?: string };
   sourceToolId?: string;
   id: string;

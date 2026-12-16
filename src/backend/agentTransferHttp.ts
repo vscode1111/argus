@@ -12,6 +12,8 @@ import { validProtectedGraphLease } from './graphRuntimeLease';
 import { decodeBase64url, type OperatorCredential } from './sendApprovalAuthenticator';
 import { SendApprovalLogin } from './sendApprovalLogin';
 import type { TransferPreviewRequest } from './agentTransferPreview';
+import { startLiveRelay } from './liveRelay';
+import { fields } from './agentGraphValidation';
 export interface TransferOperatorOptions {
   origin: string;
   credential: OperatorCredential;
@@ -40,11 +42,15 @@ export function createTransferHttp(
 ) {
   const origin = validateTransferOperator(options, authority),
     credential = options.credential;
+  const enrollment = createHash('sha256').update(JSON.stringify([
+    authority.fingerprint, credential.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
+  ])).digest('hex');
   const sessions = new Map<string, {
     deadline: number;
     transfer: ConfirmedTransfer;
   }>();
   const login = new SendApprovalLogin(() => performance.now());
+  const relay = startLiveRelay(store, process.env.ARGUS_OWNER_RELAY === '1');
   let closed = false;
   let active = 0;
   const hash = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -148,13 +154,16 @@ export function createTransferHttp(
           error: 'operator_capacity'
         });
         const token = randomBytes(32).toString('hex');
+        const transfer = new ConfirmedTransfer(store, lease, credential.id, credential, origin, options.roots, enrollment);
         sessions.set(hash(token), {
           deadline: performance.now() + 15 * 60_000,
-          transfer: new ConfirmedTransfer(store, lease, credential.id, credential, origin, options.roots)
+          transfer
         });
         return reply(res, 200, {
           token,
-          credentialId: credential.id
+          credentialId: credential.id,
+          ...(transfer.reviewExtensionAvailable() && { reviewCycleExtension: 1 }),
+          ...(transfer.relayAvailable() && { ownerRelay: 1 })
         });
       }
       const token = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
@@ -163,6 +172,7 @@ export function createTransferHttp(
         error: 'operator_auth_required'
       });
       const transfer = session.transfer;
+      const admits = () => !closed && !req.socket.destroyed && authority.admits(req.socket) && session.deadline > performance.now();
       if (route === '/operator/transfer/snapshot') return reply(res, 200, store.snapshot({
         readOnly: true
       }));
@@ -171,6 +181,22 @@ export function createTransferHttp(
       }
       if (route === '/operator/transfer/confirm') {
         return reply(res, 200, await transfer.confirm(value.handle as string, value.assertion));
+      }
+      if (route === '/operator/transfer/prepare-review-extension') {
+        return reply(res, 200, transfer.prepareReviewExtension(value));
+      }
+      if (route === '/operator/transfer/confirm-review-extension') {
+        if (Object.keys(value).some(key => key !== 'handle' && key !== 'assertion')) throw Error('graph_review_extension_conflict');
+        return reply(res, 200, await transfer.confirmReviewExtension(value.handle as string, value.assertion, admits));
+      }
+      if (route === '/operator/transfer/list-relays') return reply(res, 200, transfer.listRelays());
+      if (route === '/operator/transfer/prepare-relay') {
+        fields(value, ['id', 'action', 'offlineResume']);
+        return reply(res, 200, transfer.prepareRelay(value.id, value.action, value.offlineResume));
+      }
+      if (route === '/operator/transfer/confirm-relay') {
+        fields(value, ['handle', 'assertion']);
+        return reply(res, 200, await transfer.confirmRelay(value.handle as string, value.assertion, admits));
       }
       if (route === '/operator/transfer/prepare-lookup') return reply(res, 200, {
         ...transfer.prepareLookup(value.operationId as string),
@@ -201,6 +227,7 @@ export function createTransferHttp(
     handle,
     close() {
       closed = true;
+      relay?.close();
       for (const item of sessions.values()) item.transfer.disconnect();
       sessions.clear();
     }

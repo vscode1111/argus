@@ -12,6 +12,7 @@ import { withAutomaticMarker } from '../automaticMarker';
 import { readConfig, writeConfig } from '../config';
 import type { ProviderSelection } from '../../shared/provider';
 import { deleteSessionStats, readSessionTaskKeys } from '../sessionStats';
+import { checkManagedApprovalAnswer, projectApproval } from '../managedApproval';
 
 function saveDefaultSelection(selection: ProviderSelection): void {
   const config = readConfig();
@@ -37,7 +38,7 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
     } else if (type === 'getSessionControl') {
       if (viewing) throw new Error('Return to the active conversation before inspecting its control state');
       reply({ type: 'sessionControl', sessionId: state.sessionId, workspace: state.workspaceDir, selection: state.selection,
-        pendingInteraction: state.interaction,
+        pendingInteraction: projectApproval(ws, state),
         active: !!state.runtime?.active || !!state.currentProc && !state.cliDone,
         ...state.runtime?.getSessionControl?.(),
         capabilities: { configureAfterTurn: !!state.runtime?.queueConfiguration } });
@@ -93,6 +94,7 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
     } else if (type === 'providerResponse') {
       if (viewing) throw new Error('Return to the active conversation before answering');
       authorize();
+      checkManagedApprovalAnswer(ws, state, msg);
       runtime(state).respond(string(msg.id), msg.response);
       admitted();
       if (isUiClient(ws)) manualAgentInput(state);

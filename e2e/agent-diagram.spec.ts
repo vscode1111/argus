@@ -11,9 +11,18 @@ export function drawing() {
   value.edges.push({id:'parallel-parent',from:'second',to:'child',kind:'delegates'});
   return value;
 }
-async function open(page: Page, value = drawing()) { await setup(page); await sync(page,value); await page.getByRole('button',{name:'Agent dashboard',exact:true}).click(); await page.getByRole('button',{name:'Diagram',exact:true}).click(); }
+async function open(page: Page, value = drawing(), options?: Parameters<typeof setup>[1]) { await setup(page, options); await sync(page,value); await page.getByRole('button',{name:'Agent dashboard',exact:true}).click(); await page.getByRole('button',{name:'Diagram',exact:true}).click(); }
 const positions = (page: Page) => page.locator('[data-node-id]').evaluateAll(elements => Object.fromEntries(elements.map(e=>[e.getAttribute('data-node-id'),e.getAttribute('transform')])));
 async function delta(page: Page, seq: number, nodes: any[] = [], edges: any[] = [], remove = {nodes:[] as string[],edges:[] as string[]}) { await emit(page,{type:'agentGraph',baseRevision:{epoch:'inventory',seq:seq-1},revision:{epoch:'inventory',seq},upsert:{nodes,edges,scopes:[]},remove:{...remove,scopes:[]}}); }
+
+test('A1 diagram hover title shows the complete reviewer key and focus', async ({ page }) => {
+ const value = drawing();
+ const reviewer = value.nodes.find(n => n.id === 'review')!;
+ Object.assign(reviewer, { workerSlot: { key: 'review-ledger-reconciliation', focus: 'Validate the closing inventory ledger' } });
+ await open(page, value, { mockConnection: true });
+ await expect(page.locator('[data-node-id="review"] > title')).toContainText(
+   'Inventory review with a complete descriptive title · review-ledger-reconciliation · Validate the closing inventory ledger');
+});
 
 test('diagram retains open-view slots across filters, shared collapse, modes and live updates; fresh reopening resets',async({page})=>{
  await open(page); const initial=await positions(page), subscriptions=(await requests(page)).filter(m=>m.type==='getAgentGraph').length;

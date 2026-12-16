@@ -4,7 +4,9 @@ import { getCliLaunchCount, resetCliLaunchCount } from './providers/claudeExecut
 import { runtime, providerForSession, restoreSelection, selectionMessage, installRuntimeOwnership } from './providers/registry';
 import { agentIdentity } from './agentIdentity';
 import { beginPendingInput } from './agentPendingInputs';
-import { handleAgentCommand, authorizeAgent, agentClaimAllowsConfiguration, cancelAgentClaim, agentCaller, disposeAgentCommands, borrowSessionEntry, reservedAgentTurnAdmission } from './agentCommands';
+import { handleAgentCommand, authorizeAgent, agentClaimAllowsConfiguration, cancelAgentClaim, agentCaller, disposeAgentCommands, borrowSessionEntry, reservedAgentTurnAdmission, isAgentTurnReserved, workerSlotInputGuard } from './agentCommands';
+import { hasApprovalHost, isProtectedApproval, managedApprovalAvailable, projectApprovalHistory, registerApprovalHost } from './managedApproval';
+import { startIdleQueue } from './detachedSend';
 import { watchSession } from './sessionWatch';
 import { agentGraphService, handleAgentGraphRequest } from './agentGraphRequests';
 import { notifyAgentGraph, onAgentGraphChange } from './agentGraphLive';
@@ -44,6 +46,7 @@ import { searchFiles, type FileSearchResult } from './fileSearch';
 import { workspaceChanges } from './workspaceChanges';
 import { listOrchestratorGoals } from './orchestratorGoals';
 import { readWorkdaySummaries } from './workdayHub';
+import type { WorkdayHubGoals } from './workdayHubGoals';
 import type { HubObligationsReply } from '../shared/workdayObligations';
 import { beginRequest, readRequestStats, readSessionTaskKey, readSessionTaskKeys, setSessionTaskKey } from './sessionStats';
 import { loadVapid, saveSubscription, removeSubscription } from './webPush';
@@ -90,6 +93,7 @@ export function buildAskFollowUp(rawQuestions: unknown, answers: Record<string, 
 }
 
 export interface ConnectionHooks {
+  workdayGoalRead?: WorkdayHubGoals['read'];
   strictTarget?: { sessionId: string; workspace: string; providerId: string };
   hostWorkerControl?: () => boolean;
   transferOperatorOrigin?: () => string | undefined;
@@ -113,13 +117,15 @@ export interface ConnectionHooks {
   panelId?: string;
 }
 
-async function replayStoredSession(ws: WebSocket, channel: Channel, id: string, workspaceDir: string): Promise<void> {
+async function replayStoredSession(ws: WebSocket, channel: Channel, id: string, workspaceDir: string, current: () => boolean): Promise<void> {
+  if (!current()) return;
   try {
     const { messages, source } = await loadSessionHistory(id, workspaceDir);
-    if (!channel.replayHistory(ws, messages, source)) sendInitialPage(ws, id, messages, source);
+    if (!current()) return;
+    if (!channel.replayHistory(ws, messages, source, undefined, id)) sendInitialPage(ws, id, messages, source);
   } catch (error) {
     // A live turn remains viewable if its provider cannot read the stored thread.
-    if (!channel.replayHistory(ws)) throw error;
+    if (current() && !channel.replayHistory(ws, undefined, undefined, undefined, id)) throw error;
   }
 }
 
@@ -132,7 +138,7 @@ function initChannelSession(s: SessionState, model: string): void {
   const broadcast = s.broadcast;
   s.errorRetry = createErrorRetry({
     broadcast,
-    getLastMessage: () => s.lastMessage,
+    getLastMessage: () => s.runtime?.relayRetrySuppressed ? null : s.lastMessage,
     retry: input => handleSend(s, input),
     log: message => s.sendLog('warn', message),
   });
@@ -220,8 +226,9 @@ export function startGraphDelivery(model: string, port: number, dispatchSuper = 
     superAdmission: ownership,
   }, {}, dispatchSuper, intakeSuper);
   installAgentDelivery(delivery);
+  const closeIdleQueue = startIdleQueue(store, state => { if (!state.sendLog) initChannelSession(state, model); }, isAgentTurnReserved);
   const remove = onAgentGraphChange((state, event) => { if (state && event) delivery.observe(state, event); else void delivery.flush(); });
-  return { delivery, stop: () => { remove(); disposeAgentCommands(); delivery.dispose(); installAgentDelivery(undefined); } };
+  return { delivery, stop: () => { closeIdleQueue(); remove(); disposeAgentCommands(); delivery.dispose(); installAgentDelivery(undefined); } };
 }
 
 // Attaches per-client WebSocket handlers to a channel. The client is added to the
@@ -234,6 +241,7 @@ export function attachClientHandlers(
   model: string,
   hooks: ConnectionHooks = {},
 ): void {
+  registerApprovalHost(ws, hooks.hostWorkerControl);
   const attached = channel.addClient(ws, hooks.fresh, hooks.sessionId, hooks.panelId);
   // A panel rejoin reports the same "attached, replay deferred" signal as a deep link,
   // but only the deep-link branch keys off hooks.sessionId - separate them here.
@@ -328,7 +336,12 @@ export function attachClientHandlers(
     const guarded = new Set(['send', 'steer', 'retry', 'stop', 'clear', 'forceError', 'toolAnswer', 'providerResponse', 'queueSessionConfiguration', 'configureSession', 'renameSession', 'deleteSession', 'switchModel', 'switchEffort', 'switchThinking', 'switchProvider']);
     let controlledState = s;
     const expectedTarget = channel.getViewingSessionId(ws) ?? s.sessionId;
+    const slotAdmission = msg.type === 'send' ? workerSlotInputGuard(ws, s, msg.agentToken, msg.mode) : undefined;
     const checkControl = () => {
+      slotAdmission?.();
+      const target = channel.getViewingSessionId(ws) ?? controlledState.sessionId;
+      if (msg.agentToken === undefined && agentGraphService().isExpandedWorker(target) && !hasApprovalHost(ws)) throw Error('agent_forbidden');
+      if (msg.type === 'toolAnswer' && isProtectedApproval(controlledState)) throw Error('agent_forbidden');
       if (msg.agentToken === undefined && hooks.hostWorkerControl
         && ['stop', 'toolAnswer', 'providerResponse'].includes(msg.type) && !hooks.hostWorkerControl()) {
         throw Error('agent_forbidden');
@@ -343,7 +356,6 @@ export function attachClientHandlers(
       if (msg.agentToken === undefined) return;
       if (channel.getClientState(ws) !== controlledState) throw Error('agent_forbidden');
       if (channel.getViewingSessionId(ws)) throw Error('agent_forbidden');
-      const target = channel.getViewingSessionId(ws) ?? channel.getClientState(ws).sessionId;
       if (expectedTarget && target !== expectedTarget) throw Error('agent_forbidden');
       if (msg.type === 'configureSession' && agentClaimAllowsConfiguration(ws, channel.getClientState(ws), msg.agentToken)) return;
       if (msg.type === 'configureSession' && controlledState.interaction) throw Error('agent_forbidden');
@@ -353,7 +365,7 @@ export function attachClientHandlers(
       if (['renameSession', 'deleteSession'].includes(msg.type) && msg.id !== target) throw Error('agent_forbidden');
       authorizeAgent(agentGraphService().store, msg.agentToken, channel.getClientState(ws), target, self);
     };
-    if (msg.agentToken !== undefined || hooks.strictTarget || msg.expectedSessionId !== undefined || msg.expectedWorkspace !== undefined) {
+    if (msg.agentToken !== undefined || hooks.strictTarget || msg.expectedSessionId !== undefined || msg.expectedWorkspace !== undefined || slotAdmission) {
       try {
         if (guarded.has(msg.type)) checkControl();
         if (['killAllCliProcesses', 'killCliProcess', 'restartDaemon', 'stopDaemon', 'updateSettings', 'saveProviderDefault'].includes(msg.type)) throw Error('agent_forbidden');
@@ -379,6 +391,9 @@ export function attachClientHandlers(
         try {
           const summaries = await readWorkdaySummaries(agentGraphService().store.snapshot());
           reply = { type: 'workdayObligations', requestId, ok: true, summaries };
+          const goalObservations = await hooks.workdayGoalRead?.(() => agentGraphService().store.snapshot({ readOnly: true }),
+            () => ws.readyState === 1);
+          if (goalObservations?.length) reply.goalObservations = goalObservations;
         } catch { /* Graph availability must not affect the conversation. */ }
       }
       if (ws.readyState === 1) ws.send(JSON.stringify(reply));
@@ -408,22 +423,33 @@ export function attachClientHandlers(
         // history was never streamed (it came from disk). replayHistory reports that,
         // and we read the transcript instead of leaving the page blank.
         const isLive = liveAttach || ((s.runtime?.active || !!s.currentProc && !s.cliDone) && s.sessionId === hooks.sessionId);
+        const id = hooks.sessionId;
+        const selected = captureHistorySelection(ws, channel, s, id);
+        const current = () => !selectionBlocked && selected();
         if (isLive) {
-          await replayStoredSession(ws, channel, hooks.sessionId, s.workspaceDir);
-        } else {
-          const { messages, source } = await loadSessionHistory(hooks.sessionId, s.workspaceDir);
-          s.sendLog('info', `Deep link replay of ${hooks.sessionId} (${plural(messages.length, 'message')})`);
-          try { sendInitialPage(ws, hooks.sessionId, messages, source); } catch {}
+          await replayStoredSession(ws, channel, id, s.workspaceDir, current);
+        } else if (current()) {
+          try {
+            const { messages, source } = await loadSessionHistory(id, s.workspaceDir);
+            if (!current()) return;
+            s.sendLog('info', `Deep link replay of ${id} (${plural(messages.length, 'message')})`);
+            sendInitialPage(ws, id, messages, source);
+          } catch (error) {
+            if (current()) throw error;
+          }
         }
       } else if (panelRejoin) {
         // Reconnecting panel (?panel= matched an existing entry): addClient skipped the
         // replay for the same mount-timing reason, so restore its conversation here.
         // Same disk fallback as the deep link: the entry may be bound to a session it
         // never streamed itself (it was resumed from history before the reconnect).
-        if (s.sessionId) await replayStoredSession(ws, channel, s.sessionId, s.workspaceDir);
-        else channel.replayHistory(ws);
+        const id = s.sessionId;
+        const current = captureHistorySelection(ws, channel, s, id);
+        if (id) await replayStoredSession(ws, channel, id, s.workspaceDir, () => !selectionBlocked && current());
+        else if (!selectionBlocked && current()) channel.replayHistory(ws);
       }
     } else if (msg.type === 'send' && msg.text?.trim() === '/clear') {
+      invalidateSessionLoad(ws);
       channel.setBrowsing(ws, false);
       s.errorRetry?.cancel(false);
       s.runtime?.dispose(); s.runtime = undefined;
@@ -483,18 +509,25 @@ export function attachClientHandlers(
     } else if (msg.type === 'getSubagentThread') {
       const parentId = msg.id;
       const childId = msg.childId;
-      const viewedId = channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId;
-      if (!parentId || !childId || viewedId !== parentId) {
+      const selected = captureHistorySelection(ws, channel, s, parentId);
+      const current = () => !selectionBlocked && selected();
+      if (!parentId || typeof childId !== 'string' || !childId || !current()) {
         ws.send(JSON.stringify({ type: 'subagentThread', parentId, childId, error: 'Conversation is not being viewed' }));
       } else {
         const provider = providerForSession(parentId);
         if (!provider.loadSubagent) {
           ws.send(JSON.stringify({ type: 'subagentThread', parentId, childId, error: 'This provider has no subagent transcript' }));
         } else {
-          provider.loadSubagent(parentId, childId, s.workspaceDir).then(messages => {
-            if ((channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId) === parentId)
-              ws.send(JSON.stringify({ type: 'subagentThread', parentId, childId, messages }));
-          }).catch(error => ws.send(JSON.stringify({ type: 'subagentThread', parentId, childId, error: (error as Error).message })));
+          // Native child IDs are bare. Qualify them using the provider that
+          // verifies parentage, since a native child may also be a managed worker.
+          const childSessionId = provider.descriptor.id + ':' + childId;
+          try {
+            const messages = await provider.loadSubagent(parentId, childId, s.workspaceDir);
+            if (current()) ws.send(JSON.stringify({ type: 'subagentThread', parentId, childId,
+              messages: projectApprovalHistory(ws, childSessionId, messages) }));
+          } catch (error) {
+            if (current()) ws.send(JSON.stringify({ type: 'subagentThread', parentId, childId, error: (error as Error).message }));
+          }
         }
       }
     } else if (msg.type === 'getSettings') {
@@ -580,7 +613,9 @@ export function attachClientHandlers(
       const currentSessionId = channel.getViewingSessionId(ws) ?? s.sessionId;
       ws.send(JSON.stringify({
         type: 'serverInfo',
-        capabilities: { agentGraph: agentGraphService().capability(), ...(hooks.transferOperatorOrigin?.() && { transferOperator: { origin: hooks.transferOperatorOrigin() } }) },
+        capabilities: { agentGraph: { ...agentGraphService().capability(),
+          ...(managedApprovalAvailable(agentGraphService().store) && { managedApproval: 1 }) },
+          ...(hooks.transferOperatorOrigin?.() && { transferOperator: { origin: hooks.transferOperatorOrigin() } }) },
         port: hooks.getServerPort?.() ?? 0,
         cliLaunchCount: getCliLaunchCount(),
         sessionId: currentSessionId,
@@ -752,15 +787,17 @@ export function attachClientHandlers(
       selectionBlocked = true;
       selectionBlocked = !await handleResumeSession(s, ws, channel, msg.id, typeof msg.selectionRequestId === 'string' ? msg.selectionRequestId : undefined);
     } else if (msg.type === 'loadEarlier' && typeof msg.id === 'string' && typeof msg.before === 'number' && Number.isSafeInteger(msg.before) && msg.before > 0 && typeof msg.revision === 'number' && Number.isSafeInteger(msg.revision) && msg.revision >= 0) {
-      const viewed = channel.getViewingSessionId(ws) ?? channel.getClientState(ws).sessionId;
-      if (msg.id !== viewed) return;
+      const { id, before, revision, prefetch } = msg;
+      const selected = captureHistorySelection(ws, channel, s, id);
+      const current = () => !selectionBlocked && selected();
+      if (!current()) return;
       try {
-        if (sendCachedEarlierPage(ws, msg.id, msg.before, msg.revision, msg.prefetch === true)) return;
-        if (await sendProviderEarlierPage(ws, msg.id, msg.before, msg.revision, msg.prefetch === true)) return;
-        const messages = await providerForSession(msg.id).load(msg.id, s.workspaceDir);
-        if (msg.id === (channel.getViewingSessionId(ws) ?? channel.getClientState(ws).sessionId)) sendEarlierPage(ws, msg.id, messages, msg.before, msg.revision, msg.prefetch === true);
+        if (sendCachedEarlierPage(ws, id, before, revision, prefetch === true)) return;
+        if (await sendProviderEarlierPage(ws, id, before, revision, prefetch === true, current) || !current()) return;
+        const messages = await providerForSession(id).load(id, s.workspaceDir);
+        if (current()) sendEarlierPage(ws, id, messages, before, revision, prefetch === true);
       } catch (error) {
-        ws.send(JSON.stringify({ type: 'historyPage', id: msg.id, messages: [], before: msg.before, revision: msg.revision, ...(msg.prefetch === true ? { prefetch: true } : {}), error: error instanceof Error ? error.message : String(error) }));
+        if (current()) ws.send(JSON.stringify({ type: 'historyPage', id, messages: [], before, revision, ...(prefetch === true ? { prefetch: true } : {}), error: error instanceof Error ? error.message : String(error) }));
       }
     } else if (msg.type === 'listWorkspaces') {
       const currentPath = s.workspaceDir;
@@ -886,6 +923,12 @@ async function sendSession(s: SessionState, msg: TurnInput, admission?: SendAdmi
 }
 
 const sessionLoadGeneration = new WeakMap<WebSocket, number>();
+function captureHistorySelection(ws: WebSocket, channel: Channel, state: SessionState, id: string | undefined): () => boolean {
+  const generation = sessionLoadGeneration.get(ws);
+  return () => ws.readyState === 1 && sessionLoadGeneration.get(ws) === generation &&
+    channel.getClientState(ws) === state && (channel.getViewingSessionId(ws) ?? state.sessionId) === id;
+}
+
 const pendingSessionLoads = new Set<{ id: string; workspace: string; deleted: boolean }>();
 function invalidateDeletedSessionLoads(id: string, workspace: string): void {
   for (const load of pendingSessionLoads) if (load.id === id && sameWorkspace(load.workspace, workspace)) load.deleted = true;
@@ -912,7 +955,7 @@ export async function handleResumeSession(s: SessionState, ws: WebSocket, channe
   if (!messages) throw loadError;
   const live = channel.attachToLiveSession(ws, id, messages !== undefined);
   if (live) {
-    if (messages) channel.replayHistory(ws, messages, source, selectionRequestId);
+    if (messages) channel.replayHistory(ws, messages, source, selectionRequestId, id);
     ws.send(JSON.stringify(selectionMessage(live)));
     live.sendLog('info', `Joined existing session ${id}`);
     return true;
@@ -936,7 +979,7 @@ export async function handleResumeSession(s: SessionState, ws: WebSocket, channe
   if ((channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId) !== id) return false;
   ws.send(JSON.stringify({ type: 'providerSelection', ...selectionFor(id, s.workspaceDir) }));
   target.sendLog('info', `Resuming session ${id} (${plural(messages.length, 'message')})`);
-  if ((source || selectionRequestId !== undefined) && !isBrowsing && procRunning && channel.replayHistory(ws, messages, source, selectionRequestId)) return true;
+  if ((source || selectionRequestId !== undefined) && !isBrowsing && procRunning && channel.replayHistory(ws, messages, source, selectionRequestId, id)) return true;
   sendInitialPage(ws, id, messages, source, selectionRequestId);
   if (!isBrowsing) {
     channel.replaySnapshot(ws);

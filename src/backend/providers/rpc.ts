@@ -115,7 +115,7 @@ export class AppServerRpc {
     this.write({ method: 'initialized' });
   }
 
-  request(method: string, params: JsonObject = {}, beforeWrite?: () => void, afterWrite?: () => void): Promise<JsonObject> {
+  request(method: string, params: JsonObject = {}, beforeWrite?: () => void, afterWrite?: () => void, onResult?: (result: JsonObject) => void): Promise<JsonObject> {
     if (this.closed) return Promise.reject(new Error('Provider connection is closed'));
     if ((method.startsWith('account/') || method === 'model/list') && this.launchMode !== vpnMode('codex')) {
       return Promise.reject(new Error('Codex VPN mode changed. Retry the provider request.'));
@@ -126,7 +126,14 @@ export class AppServerRpc {
         this.pending.delete(id);
         reject(new Error(`Provider request timed out: ${method}. Its execution status may be unknown.`));
       }, 30_000);
-      this.pending.set(id, { resolve, reject, timer });
+      // A terminal notification can be in the same stdout chunk as this reply.
+      // Record correlated proof synchronously, before the parser consumes the next frame.
+      this.pending.set(id, { reject, timer, resolve: onResult ? result => {
+        try {
+          onResult(result);
+          resolve(result);
+        } catch (error) { reject(error); }
+      } : resolve });
       try { this.write({ id, method, params }, beforeWrite, afterWrite); }
       catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
     });

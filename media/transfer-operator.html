@@ -46,6 +46,35 @@
       <button id="lookup" type="button">Find receipt with passkey</button>
       <pre id="receipt"></pre>
     </section>
+    <form id="reviewExtension" hidden>
+      <h2>Extend a review-cycle limit</h2>
+      <label>Expanded goal<select id="reviewGoal" required></select></label>
+      <label>Deliverable<select id="reviewDeliverable" required></select></label>
+      <label>Additional cycles<input id="reviewIncrement" type="number" min="1" max="3" value="1" required></label>
+      <label>Reason<input id="reviewReason" maxlength="200" required></label>
+      <label>Extension operation ID<input id="reviewOperation" maxlength="80" required></label>
+      <button id="newReviewOperation" type="button">New operation ID</button>
+      <button>Preview extension</button>
+      <section id="reviewExtensionPreview" hidden>
+        <h3>Confirm review-cycle extension</h3>
+        <pre id="reviewExtensionSummary"></pre>
+        <button id="reviewExtensionConfirm" type="button">Approve extension with passkey</button>
+      </section>
+      <pre id="reviewExtensionReceipt"></pre>
+    </form>
+    <section id="relayControls" hidden>
+      <h2>One-shot session relay</h2>
+      <button id="relayRefresh" type="button">Refresh relay requests</button>
+      <label>Relay request<select id="relayRequest"></select></label>
+      <button id="relayPreviewApprove" type="button">Preview relay</button>
+      <button id="relayPreviewReject" type="button">Preview rejection</button>
+      <section id="relayPreview" hidden>
+        <h3>Review the frozen request</h3>
+        <pre id="relaySummary"></pre>
+        <pre id="relayText"></pre>
+        <button id="relayConfirm" type="button">Confirm relay action with passkey</button>
+      </section>
+    </section>
     <p id="status" role="status" aria-live="polite"></p>
   </main>
 </body>

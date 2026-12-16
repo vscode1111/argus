@@ -45,6 +45,8 @@ export type AppState = {
   currentEffort: string;
   thinkingEnabled: boolean;
   turnCompletions: number;
+  completedRelayedTurn: boolean;
+  completionNotificationBody?: string | null;
 };
 
 export type AppAction =
@@ -57,11 +59,11 @@ export type AppAction =
   | { type: 'text_chunk'; text: string }
   | ({ type: 'tool_start'; call: ToolCallData } & NotificationFacts)
   | { type: 'tool_end'; call: ToolCallData }
-  | ({ type: 'done'; interrupted?: boolean; pendingBackgroundTasks?: number; backgroundTasksSince?: number; autonomous?: boolean } & NotificationFacts)
+  | ({ type: 'done'; interrupted?: boolean; pendingBackgroundTasks?: number; backgroundTasksSince?: number; autonomous?: boolean; relayedTurn?: boolean; notificationBody?: string | null } & NotificationFacts)
   | { type: 'bgTasks'; count: number }
   | { type: 'bg_notice'; notice: TaskNotice }
   | { type: 'stop' }
-  | ({ type: 'error'; text: string; errorKind?: string } & NotificationFacts)
+  | ({ type: 'error'; text: string; errorKind?: string; relayedTurn?: boolean; notificationBody?: string | null } & NotificationFacts)
   | { type: 'clear' }
   | { type: 'prefill'; text: string }
   | { type: 'workspaceInfo'; path: string; version?: string; model?: string; effort?: string; thinking?: boolean }
@@ -268,6 +270,8 @@ export function reducer(state: AppState, action: AppAction): AppState {
         // version skew is routine). The field is omitted when the set is empty.
         bgTasks: action.pendingBackgroundTasks ?? 0,
         turnCompletions: state.turnCompletions + 1,
+        completedRelayedTurn: action.relayedTurn === true,
+        completionNotificationBody: action.notificationBody,
       };
     }
 
@@ -308,6 +312,8 @@ export function reducer(state: AppState, action: AppAction): AppState {
         streaming: null,
         isStreaming: false,
         turnCompletions: state.turnCompletions + 1,
+        completedRelayedTurn: action.relayedTurn === true,
+        completionNotificationBody: action.notificationBody,
       };
     }
 
@@ -524,4 +530,5 @@ export const initialState: AppState = {
   currentEffort: 'high',
   thinkingEnabled: true,
   turnCompletions: 0,
+  completedRelayedTurn: false,
 };

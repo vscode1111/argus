@@ -22,8 +22,22 @@ cp.spawn = (binary, args, options) => {
   child.stdin.write = (data, ...rest) => {
     try {
       const message = JSON.parse(String(data));
+      if (rpc && process.env.ARGUS_TEST_DETACHED_OWNER === '1') {
+        if (message.method === 'turn/start') process.send?.({ type: 'nativeStart', pid: child.pid });
+        if (message.method === 'turn/start' && process.env.ARGUS_MANAGED_APPROVALS === '1') {
+          process.send?.({ type: 'approvalPolicy', approval: message.params.approvalPolicy, sandbox: message.params.sandboxPolicy.type });
+        }
+        if ([901, 902, 941, 942, 943].includes(message.id) && !message.method) {
+          process.send?.({ type: 'nativeAnswer', id: message.id, rejected: !!message.error, decision: message.result?.decision });
+        }
+      }
       const text = rpc ? ['turn/start', 'turn/steer'].includes(message.method) ? message.params.input?.filter(c => c.type === 'text').map(c => c.text).join('') : undefined
         : message.type === 'user' ? message.message.content?.filter(c => c.type === 'text').map(c => c.text).join('') : undefined;
+      if (text?.includes('Managed worker approval pending.')) {
+        process.send?.({ type: 'nativeApprovalWake', target: session ?? (!rpc && args.includes('--resume') ? 'claude:' + resumed : undefined), text });
+      }
+      if (text === 'Verify ordinary capacity recovery') process.send?.({ type: 'ordinaryCapacityWrite' });
+      if (text === 'Test provider watchdog hold') process.send?.({ type: 'ordinaryWatchdogWrite', text });
       if (text !== undefined) { if (session) histories.get(session).push({ id: String(histories.get(session).length), role: 'user', content: text }); else pending.push(text); }
     } catch {}
     return write(data, ...rest);
@@ -55,5 +69,13 @@ for (const provider of registry.providers()) {
   // The agent graph resolves node titles through listTitles, not list; without this the
   // real transcript reader finds nothing for these fake sessions and the graph falls back
   // to stored node titles, so the synthetic native title would never be exercised.
-  provider.listTitles = async (cwd, ids) => (await provider.list(cwd)).filter(s => ids.includes(s.id)).map(({ id, title }) => ({ id, title }));
+  const listTitles = provider.listTitles;
+  provider.listTitles = async (cwd, ids) => {
+    if (provider.descriptor.id === 'codex' && fs.existsSync(path.join(cwd, 'detached-production-codex-titles'))) {
+      const titles = await listTitles(cwd, ids);
+      process.send?.({ type: 'productionCatalogTitles', titles });
+      return titles;
+    }
+    return (await provider.list(cwd)).filter(s => ids.includes(s.id)).map(({ id, title }) => ({ id, title }));
+  };
 }

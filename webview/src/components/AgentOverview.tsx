@@ -15,7 +15,7 @@ export function AgentOverview({ nodes, onFocus }: Props) {
           const goalNodes = companyNodes.filter(node => node.goal === goal);
           return <details key={goal} className={styles.goal}>
             <summary><strong>{goal || 'No goal'}</strong><span>{counts(goalNodes)}</span></summary>
-            <div className={styles.groupList}>{goalNodes.map(node => <button type="button" key={node.id} onClick={() => onFocus(node.id)}>{node.title || 'Untitled session'} · {node.role} · {node.status ?? 'Unknown'}</button>)}</div>
+            <div className={styles.groupList}>{goalNodes.map(node => <button type="button" key={node.id} onClick={() => onFocus(node.id)}>{node.title || 'Untitled session'} · {node.role}{node.workerSlot && ` · ${node.workerSlot.key}${node.workerSlot.focus ? ` · ${node.workerSlot.focus}` : ''}`} · {node.status ?? 'Unknown'}</button>)}</div>
           </details>;
         })}
       </details>;

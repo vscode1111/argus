@@ -198,7 +198,9 @@ export function pushMessageFor(state: PushState, event: Record<string, unknown>)
     if (event.autonomous === true && Number(event.pendingBackgroundTasks ?? 0) > 0) return null;
     if (event.notificationOrigin === 'graph' && (Number(event.pendingAgentChildren ?? 0) > 0
       || Number(event.unknownAgentChildren ?? 0) > 0 || event.notificationBlocked === true)) return null;
-    body = state.lastMessage?.text?.trim().slice(0, 120) || 'Task complete';
+    body = event.relayedTurn === true ? 'Relayed turn complete'
+      : event.notificationBody === null ? 'Task complete'
+      : (typeof event.notificationBody === 'string' ? event.notificationBody : state.lastMessage?.text)?.trim().slice(0, 120) || 'Task complete';
   } else if (event.type === 'tool_start') {
     const call = event.call as { name?: string } | undefined;
     if (call?.name !== 'AskUserQuestion' || event.notificationOrigin === 'graph') return null;

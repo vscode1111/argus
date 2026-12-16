@@ -11,20 +11,27 @@ async function privateQuestionServer(options = {}) {
   const discovery = path.join(dir, 'daemon.json'), config = path.join(dir, 'settings.json');
   fs.writeFileSync(config, JSON.stringify({ defaultProvider: 'claude', watchdogEnabled: false, errorRetryEnabled: false }));
   const env = { ...process.env, ARGUS_CONFIG: config, ARGUS_AUTH_FILE: path.join(dir, 'auth.json'),
-    ARGUS_STATS_FILE: path.join(dir, 'stats.jsonl'), ARGUS_STATS_DB: path.join(dir, 'stats.sqlite'), ARGUS_GRAPH_DB: path.join(dir, 'graph.sqlite'),
+    ARGUS_STATS_FILE: path.join(dir, 'stats.jsonl'), ARGUS_STATS_DB: path.join(dir, 'stats.sqlite'), ARGUS_GRAPH_DB: options.graphFile || path.join(dir, 'graph.sqlite'), ARGUS_TEST_RUNTIME_HOME: dir,
     ARGUS_DAEMON_FILE: discovery, ARGUS_ORCHESTRATOR_RUNS: path.join(dir, 'runs'), ARGUS_ENTRY_GRACE_MS: String(options.entryGraceMs ?? 100) };
+  env.ARGUS_TEST_DETACHED_OWNER = options.detachedOwner ? '1' : '0';
+  env.ARGUS_MANAGED_APPROVALS = options.managedApprovals ? '1' : '0';
+  if (options.approvalCommand) env.ARGUS_TEST_APPROVAL_COMMAND = options.approvalCommand;
+  else delete env.ARGUS_TEST_APPROVAL_COMMAND;
+  env.ARGUS_TEST_EXCLUSIVE = (options.exclusive ?? options.detachedOwner) ? '1' : '0';
+  for (const [key, value] of Object.entries(options.queueLimits || {})) env['ARGUS_IDLE_' + key] = String(value);
   if (options.controllerScript) env.ARGUS_TEST_CONTROLLER = options.controllerScript;
   if (options.modelCatalog) env.ARGUS_TEST_MODEL_CATALOG = JSON.stringify(options.modelCatalog);
   if (options.answerDelayMs !== undefined) env.ARGUS_TEST_ANSWER_DELAY_MS = String(options.answerDelayMs);
   if (options.captureIdentity) env.ARGUS_TEST_CAPTURE_IDENTITY = '1';
   for (const key of Object.keys(env)) if (/^(CODEX_|CLAUDE|ANTHROPIC_|VSCODE_|ARGUS_AGENT_(?:SCOPE_)?TOKEN$|ARGUS_DAEMON_PORT$)/.test(key)) delete env[key];
-  const preload = process.env.ARGUS_TEST_SERVER_PRELOAD;
-  const server = spawn(process.execPath, ['--require', path.join(__dirname, 'private-runtime-home.cjs'), ...(preload ? ['--require', preload] : []), '--require', options.providerPreload || path.join(__dirname, 'question-spawn.cjs'),
+  const preload = options.serverPreload || process.env.ARGUS_TEST_SERVER_PRELOAD;
+  const launch = () => spawn(process.execPath, ['--require', path.join(__dirname, 'private-runtime-home.cjs'), ...(preload ? ['--require', preload] : []), '--require', options.providerPreload || path.join(__dirname, 'question-spawn.cjs'),
     path.join(__dirname, 'identity-server.cjs'), discovery], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+  let server = launch();
   const spawns = [], sockets = []; server.on('message', message => spawns.push(message));
   const alive = () => { try { process.kill(server.pid, 0); return true; } catch (error) { if (error.code === 'ESRCH') return false; throw error; } };
-  async function close() {
-    for (const socket of sockets) socket.terminate();
+  async function stop() {
+    for (const socket of sockets.splice(0)) socket.terminate();
     if (server.exitCode === null && server.signalCode === null && alive()) {
       try {
         if (process.platform === 'win32') execFileSync('taskkill', ['/T', '/F', '/PID', String(server.pid)], { windowsHide: true, stdio: 'ignore' });
@@ -34,15 +41,36 @@ async function privateQuestionServer(options = {}) {
     const end = Date.now() + 3000;
     while (alive() && Date.now() < end) await sleep(10);
     assert.equal(alive(), false, 'owned private server exited');
-    await sleep(100); fs.rmSync(dir, { recursive: true, force: true });
+    await sleep(100);
   }
-  try {
+  async function close() {
+    await stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  async function ready() {
     const until = Date.now() + 5000;
-    while (!fs.existsSync(discovery)) { assert.ok(Date.now() < until && server.exitCode === null, 'private server started'); await sleep(10); }
+    while (!fs.existsSync(discovery)) {
+      const refusal = spawns.find(frame => frame.type === 'startupRefusal');
+      if (refusal) throw Error(refusal.reason);
+      assert.ok(Date.now() < until && server.exitCode === null, 'private server started'); await sleep(10); }
     const info = JSON.parse(fs.readFileSync(discovery, 'utf8'));
     const health = await (await fetch(`http://127.0.0.1:${info.port}/health`)).json();
     assert.equal(health.pid, server.pid); assert.equal(health.configPath.toLowerCase(), config.toLowerCase());
     assert.ok(info.port > 0); assert.equal(info.pid, server.pid);
+    return info;
+  }
+  try {
+    const info = await ready();
+    async function restart(changes = {}) {
+      await stop();
+      if (changes.detachedOwner !== undefined) env.ARGUS_TEST_DETACHED_OWNER = changes.detachedOwner ? '1' : '0';
+      if (changes.exclusive !== undefined) env.ARGUS_TEST_EXCLUSIVE = changes.exclusive ? '1' : '0';
+      if (fs.existsSync(discovery)) fs.unlinkSync(discovery);
+      spawns.length = 0;
+      server = launch();
+      server.on('message', message => spawns.push(message));
+      Object.assign(info, await ready());
+    }
     async function connect(workspace = dir, sessionId, panel) {
       assert.ok(path.resolve(workspace) === dir || path.resolve(workspace).startsWith(dir + path.sep));
       fs.mkdirSync(workspace, { recursive: true });
@@ -65,7 +93,7 @@ async function privateQuestionServer(options = {}) {
       assert.equal(execution.serverHash, createHash('sha256').update(fs.readFileSync(execution.serverModule)).digest('hex'));
       assert.equal(execution.daemonPort, String(info.port));
     }
-    return { info, dir, config, connect, close, verifySpawn, spawns };
+    return { info, dir, config, connect, close, stop, restart, verifySpawn, spawns };
   } catch (error) { await close(); throw error; }
 }
 module.exports = { privateQuestionServer };

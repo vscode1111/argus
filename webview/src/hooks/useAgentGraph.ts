@@ -46,7 +46,10 @@ export function useAgentGraph(connected: boolean): GraphView {
         const { baseRevision: base, revision } = message;
         if (revision?.epoch === current.revision.epoch && revision.seq <= current.revision.seq) return;
         if (!revision || base?.epoch !== current.revision.epoch || base.seq !== current.revision.seq) { request(); return; }
-        const next = { ...current, revision };
+        const { storeId, storeRevision } = message;
+        const next = { ...current, revision,
+          ...(typeof storeId === 'string' && Number.isSafeInteger(storeRevision) ? { storeId, storeRevision } : {}),
+        };
         for (const key of ['nodes', 'edges', 'scopes'] as const) {
           const values = message.upsert?.[key], removed = message.remove?.[key];
           if (!Array.isArray(values) || !Array.isArray(removed)) { request(); return; }

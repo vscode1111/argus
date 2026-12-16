@@ -9,9 +9,17 @@ const oldUserInfo = os.userInfo; os.userInfo = () => ({ homedir: root });
 Object.assign(process.env, { ARGUS_CONFIG: path.join(root, 'config.json'), ARGUS_GRAPH_DB: path.join(root, 'graph.sqlite'), ARGUS_AUTH_FILE: path.join(root, 'auth.json'), ARGUS_STATS_DB: path.join(root, 'stats.sqlite'), ARGUS_ACCESS_LOG_DB: path.join(root, 'access.sqlite'), ARGUS_USAGE_POLL: '0', ARGUS_MODEL_REFRESH: '0' });
 fs.writeFileSync(process.env.ARGUS_CONFIG, '{}');
 const serverDir = path.join(root, 'server'), clientDir = path.join(root, 'client'), otherDir = path.join(root, 'other');
-for (const dir of [serverDir, clientDir, otherDir]) fs.mkdirSync(dir);
-const serverCert = makeCerts(serverDir), clientCert = makeCerts(clientDir, { client: true }), otherCert = makeCerts(otherDir, { client: true });
+for (const dir of [serverDir, clientDir, otherDir]) fs.mkdirSync(dir, { recursive: true });
+const phase = process.env.ARGUS_TEST_REVIEW_PHASE;
+function certificate(dir, client = false) {
+  const certFile = path.join(dir, 'server.crt');
+  if (!phase || phase === 'approve' || phase === 'relay') return makeCerts(dir, { client });
+  const read = file => fs.readFileSync(path.join(dir, file), 'utf8');
+  return { certFile, cert: read('server.crt'), key: read('server.key'), ca: read('ca.crt') };
+}
+const serverCert = certificate(serverDir), clientCert = certificate(clientDir, true), otherCert = certificate(otherDir, true);
 if (clientCert) process.env.ARGUS_HOST_WORKER_CERT_FILE = clientCert.certFile;
+if (phase === 'relay') require('./delivery-spawn.cjs');
 const { startServer } = require('../../out/backend/index');
 const { agentGraphService } = require('../../out/backend/agentGraphRequests');
 const { getOrCreateChannel, destroyChannel } = require('../../out/backend/channel');
@@ -76,6 +84,8 @@ test('authenticated HTTPS transfer and receipt recovery use pinned host and purp
   assert.equal((await request(tlsPort, base + 'login', login, { origin: 'https://wrong.example.test' })).status, 403);
   assert.equal((await request(tlsPort, base + 'login', { ...login, password: 'wrong' }, { origin })).status, 401);
   const signedIn = await request(tlsPort, base + 'login', login, { origin }); assert.equal(signedIn.status, 200); const token = signedIn.body.token;
+  assert.equal(signedIn.body.reviewCycleExtension, undefined);
+  assert.equal((await request(tlsPort, base + 'prepare-review-extension', {}, { origin, token })).body.error, 'graph_review_extension_unavailable');
   assert.equal((await request(tlsPort, base + 'prepare', {}, { origin })).status, 401);
   const ids = ['claude:11111111-1111-4111-8111-111111111111', 'claude:22222222-2222-4222-8222-222222222222', 'claude:33333333-3333-4333-8333-333333333333'];
   const states = ids.map(id => { const socket = new EventEmitter(); socket.readyState = 1; socket.send = () => {}; sockets.push(socket); channel.addClient(socket, true); const state = channel.getClientState(socket); state.sessionId = id; state.selection.providerId = 'claude'; state.cliDone = true; return state; });
@@ -97,7 +107,7 @@ test('authenticated HTTPS transfer and receipt recovery use pinned host and purp
   const receipt = await request(tlsPort, base + 'lookup', { handle: second.body.handle, assertion: sign(second.body.challenge), storeId: second.body.storeId, operationId: 'move-one' }, { origin, token: token2 }); assert.equal(receipt.status, 200); assert.ok(receipt.body);
   store.removeNode(target.sessionId); store.link(source.sessionId, worker.sessionId, 'delegates');
   const { chromium } = require('playwright');
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch(fs.existsSync(chromium.executablePath()) ? {} : { channel: 'chrome' });
   t.after(() => browser.close());
   const context = await browser.newContext({ ignoreHTTPSErrors: true, clientCertificates: [{ origin, cert: Buffer.from(clientCert.cert), key: Buffer.from(clientCert.key) }] });
   const page = await context.newPage(), cdp = await context.newCDPSession(page); page.setDefaultTimeout(4000); page.setDefaultNavigationTimeout(5000);
@@ -130,4 +140,300 @@ test('authenticated HTTPS transfer and receipt recovery use pinned host and purp
   const pending = request(tlsPort, base + 'login', { user: 'held', password: 'synthetic-password-value' }, { origin });
   await held; server.close(); releaseHeld(true);
   const late = await pending; assert.equal(late.status, 403); assert.equal(late.body.token, undefined);
+});
+
+test(phase === 'relay' ? 'A7 dedicated one-shot relay' : 'A5 dedicated owner approval and audit', async t => {
+  assert.ok(serverCert && clientCert && otherCert, 'Disposable TLS certificates required');
+  const reopen = phase === 'reopen' || phase === 'rotated' || process.env.ARGUS_TEST_OFFLINE_RELAY === 'reopen';
+  const tlsPort = await allocatePort(), origin = 'https://localhost:' + tlsPort;
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(workspace, { recursive: true });
+  const roots = { projectsRoot: workspace, codexHome: workspace, recordsFile: path.join(root, 'records.json') };
+  const credentialPath = path.join(root, 'synthetic-authenticator.json');
+  const savedCredential = reopen ? JSON.parse(fs.readFileSync(credentialPath, 'utf8')) : undefined;
+  const id = savedCredential?.id ?? crypto.randomBytes(24).toString('base64url');
+  const freshKeys = phase !== 'reopen' && process.env.ARGUS_TEST_OFFLINE_RELAY !== 'reopen' && crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const privateKey = freshKeys ? freshKeys.privateKey : crypto.createPrivateKey(savedCredential.key);
+  const keys = { privateKey, publicKey: crypto.createPublicKey(privateKey) };
+  if (!reopen) fs.writeFileSync(credentialPath, JSON.stringify({ id, key: privateKey.export({ type: 'pkcs8', format: 'pem' }) }));
+  const enrollment = JSON.stringify(['argus/host-worker-enrollment/v1', origin, id,
+    keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url')]);
+  const enrollmentSignature = crypto.sign('sha256', Buffer.from(enrollment), clientCert.key).toString('base64url');
+  const login = { user: 'operator', password: 'synthetic-password-value' };
+  if (!reopen) assert.equal(setPassword(login.user, login.password).ok, true);
+  const server = await startServer({ port: 0, exclusiveGraphLease: true, detachedOwner: true,
+    tls: { port: tlsPort, cert: serverCert.cert, key: serverCert.key },
+    transferOperator: { origin, credential: { id, publicKey: keys.publicKey }, enrollmentSignature, roots, verifyOperator: verifyPasswordAsync } });
+  const store = agentGraphService().store;
+  t.after(() => { server.close(); agentGraphService().dispose(); os.userInfo = oldUserInfo; });
+  const company = 'inventory', goal = 'stock', deliverable = 'ledger';
+  const read = () => store.readScope(company, goal);
+  const call = (route, value, options) => request(tlsPort, '/operator/transfer/' + route, value, { origin, ...options });
+  const signedIn = await call('login', login);
+  assert.equal(signedIn.status, 200, JSON.stringify(signedIn));
+  assert.equal(signedIn.body.reviewCycleExtension, 1);
+  const token = signedIn.body.token;
+  const post = (route, value, options) => call(route, value, { token, ...options });
+  const sign = (challenge, privateKey = keys.privateKey) => {
+    const clientData = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge, origin }));
+    const auth = Buffer.alloc(37);
+    crypto.createHash('sha256').update('localhost').digest().copy(auth);
+    auth[32] = 5;
+    return { id, authenticatorData: auth.toString('base64url'), clientDataJSON: clientData.toString('base64url'),
+      signature: crypto.sign('sha256', Buffer.concat([auth, crypto.createHash('sha256').update(clientData).digest()]), privateKey).toString('base64url') };
+  };
+  if (phase === 'relay') {
+    await require('./live-relay-https.cjs')({ t, server, store, workspace, origin, call, login, token,
+      sign, keys, id, serverCert, clientCert, otherCert });
+    return;
+  }
+  const WebSocket = require('ws');
+  const wsUrl = new URL('/agent', origin.replace('https:', 'wss:'));
+  wsUrl.searchParams.set('nonce', server.nonce);
+  wsUrl.searchParams.set('dir', workspace);
+  const ws = new WebSocket(wsUrl, { ca: serverCert.ca, cert: clientCert.cert, key: clientCert.key });
+  t.after(() => ws.terminate());
+  await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+  function wire(value) {
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { ws.off('message', receive); reject(Error('No graph response')); }, 3000);
+      function receive(data) {
+        const frame = JSON.parse(data);
+        if (frame.requestId !== requestId) return;
+        clearTimeout(timer);
+        ws.off('message', receive);
+        resolve(frame);
+      }
+      ws.on('message', receive);
+      ws.send(JSON.stringify({ ...value, company, goal, requestId }));
+    });
+  }
+  const correction = correctionId => wire({ type: 'recordCorrection', deliverable, correctionId });
+  const input = (operationId, changes = {}) => ({
+    storeId: store.snapshot().storeId, scopeRevision: read().revision, company, goal, deliverable,
+    increment: 1, reason: 'Verify inventory reconciliation', operationId, ...changes
+  });
+  const prepare = (operationId, changes) => post('prepare-review-extension', input(operationId, changes));
+  const confirm = ({ handle, challenge }, proof = sign(challenge), options) =>
+    post('confirm-review-extension', { handle, assertion: proof }, options);
+  const audit = () => {
+    const db = new (require('node:sqlite').DatabaseSync)(store.file, { readOnly: true });
+    try {
+      const { schema_version } = db.prepare('SELECT schema_version FROM graph_meta').get();
+      const rows = db.prepare('SELECT payload FROM graph_review_extensions ORDER BY operation_id').all();
+      return { schema_version, records: rows.map(row => JSON.parse(row.payload)) };
+    } finally { db.close(); }
+  };
+  if (reopen) {
+    assert.equal(audit().schema_version, 4);
+    assert.equal(audit().records.length, 2);
+    const recorded = audit().records.find(record => record.countAtApproval === 3);
+    const replay = await prepare(recorded.grant.operationId);
+    if (phase === 'rotated') {
+      assert.equal(replay.body.error, 'graph_review_extension_conflict', 'a different enrollment with the same actor ID cannot replay the grant');
+      return;
+    }
+    assert.equal(replay.status, 200);
+    assert.deepEqual((await confirm(replay.body)).body, { ...recorded, replayed: true });
+    assert.equal((await correction('round-four')).count, 4);
+    assert.equal((await correction('round-five')).maximum, 5);
+    assert.equal((await correction('round-six')).error.code, 'graph_review_cycle_limit');
+    assert.equal(audit().records.length, 2);
+    store.updateScope(company, 'dispatch', {
+      version: 1, goal: { title: 'Dispatch', status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
+      reviewCycles: [], workers: {}
+    }, 0);
+    store.enableReviewSlots(company, 'dispatch', 1, () => {});
+    assert.equal(audit().schema_version, 4);
+    return;
+  }
+  const admit = () => {};
+  const node = (id, role) => ({ id, role, providerId: 'claude', workspace, company, goal, title: role, createdAt: 1, updatedAt: 1 });
+  const owner = node('claude:11111111-1111-4111-8111-111111111111', 'orchestrator');
+  const data = { version: 1, goal: { title: 'Inventory', status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
+    reviewCycles: [{ deliverable, count: 1 }], workers: {} };
+  store.putNodes([owner]);
+  store.updateScope(company, goal, data, 0);
+  assert.equal((await prepare('unexpanded')).body.error, 'graph_review_extension_target');
+  store.enableReviewSlots(company, goal, read().revision, admit);
+  for (const [key, nativeId] of [['review-ledger', '22222222-2222-4222-8222-222222222222'], ['review-orders', '33333333-3333-4333-8333-333333333333']]) {
+    const binding = { role: 'review', providerId: 'claude', workspace, title: key, profile: 'normal',
+      model: '', effort: '', focus: key, sessionId: null, slotClaimId: key };
+    const prepared = store.prepareWorkerSlot(company, goal, key, binding, admit);
+    store.bindWorker(company, goal, key, owner, node('claude:' + nativeId, 'review'), prepared.revision,
+      { binding: prepared.data.workers[key], admit });
+  }
+  const reports = Object.keys(read().data.workers);
+  assert.deepEqual(reports, ['review-ledger', 'review-orders']);
+  const rounds = await Promise.all(reports.map(() => correction('round-two')));
+  assert.deepEqual(rounds.map(item => [item.count, item.maximum]), [[2, 3], [2, 3]]);
+  assert.equal((await correction('round-three')).count, 3);
+  const exhausted = read();
+  assert.equal((await correction('round-four')).error.code, 'graph_review_cycle_limit');
+  assert.equal((await call('prepare-review-extension', input('owner-round'))).status, 401);
+  assert.equal((await post('prepare-review-extension', input('owner-round'), { client: otherCert })).status, 403);
+  assert.equal((await prepare('owner-round', { increment: 0 })).status, 409);
+  assert.equal((await prepare('owner-round', { increment: 4 })).status, 409);
+  assert.equal((await prepare('owner-round', { reason: '' })).status, 409);
+  assert.equal((await prepare('owner-round', { company: 'orders' })).status, 409);
+  assert.equal((await prepare('owner-round', { goal: 'orders' })).status, 409);
+  assert.equal((await prepare('owner-round', { deliverable: 'ledger-extension' })).status, 409);
+  assert.deepEqual(read(), exhausted);
+  const newTicket = async operationId => {
+    const response = await prepare(operationId);
+    assert.equal(response.status, 200, JSON.stringify(response));
+    return response.body;
+  };
+  const denied = await newTicket('denied-round');
+  const unrelated = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  assert.equal((await confirm(denied, sign(denied.challenge, unrelated.privateKey))).status, 409);
+  const foreign = await newTicket('foreign-round');
+  const otherLogin = await call('login', login);
+  assert.equal((await confirm(foreign, sign(foreign.challenge), { token: otherLogin.body.token })).status, 409);
+  const expired = await newTicket('expired-round');
+  const { performance } = require('node:perf_hooks'), now = performance.now.bind(performance);
+  Object.defineProperty(performance, 'now', { configurable: true, value: () => now() + 31_000 });
+  try { assert.equal((await confirm(expired)).status, 409); }
+  finally { delete performance.now; }
+  const stale = await newTicket('stale-round');
+  await wire({ type: 'updateAgentScope', workerSlotsVersion: 1, expectedRevision: exhausted.revision,
+    data: { ...exhausted.data, goal: { ...exhausted.data.goal, title: 'Inventory review' } } });
+  assert.equal((await confirm(stale)).body.error, 'graph_revision_conflict');
+  assert.equal((await correction('round-four')).error.code, 'graph_review_cycle_limit');
+  assert.equal(read().data.reviewCycles[0].extraCycles, undefined);
+  const [first, duplicate, competing] = await Promise.all([newTicket('owner-round'), newTicket('owner-round'), newTicket('competing-round')]);
+  assert.equal((await confirm(duplicate, sign(first.challenge))).status, 409);
+  assert.equal((await post('confirm-review-extension', { handle: first.handle, assertion: sign(first.challenge), increment: 2 })).status, 409);
+  const [winner, loser] = await Promise.all([confirm(first), confirm(competing)]);
+  assert.deepEqual([winner.status, loser.status].sort(), [200, 409]);
+  const winnerTicket = winner.status === 200 ? first : competing;
+  const winnerReceipt = winner.status === 200 ? winner.body : loser.body;
+  const winningId = winnerTicket.preview.grant.operationId;
+  assert.equal(winnerReceipt.grant.actor, id);
+  assert.equal(winnerReceipt.maximum, 4);
+  assert.equal(winnerReceipt.countAtApproval, 3);
+  assert.equal(audit().schema_version, 4);
+  assert.equal(audit().records.length, 1);
+  assert.equal((await confirm(winnerTicket)).status, 409);
+  assert.equal((await prepare(winningId, { reason: 'Changed reason' })).body.error, 'graph_review_extension_conflict');
+  const retryTickets = await Promise.all([newTicket(winningId), newTicket(winningId)]);
+  const retries = await Promise.all(retryTickets.map(ticket => confirm(ticket)));
+  for (const retry of retries) assert.deepEqual(retry.body, { ...winnerReceipt, replayed: true });
+  assert.equal(audit().records.length, 1);
+  assert.equal((await correction('round-four')).count, 4);
+  assert.equal((await correction('round-five')).error.code, 'graph_review_cycle_limit');
+  const extended = read();
+  const [{ extraCycles: _extraCycles, ...oldCycle }] = extended.data.reviewCycles;
+  assert.equal((await wire({ type: 'updateAgentScope', workerSlotsVersion: 1, expectedRevision: extended.revision,
+    data: { ...extended.data, reviewCycles: [{ ...oldCycle, count: 3, correctionIds: oldCycle.correctionIds.slice(0, 2) }] } })).ok, false);
+  assert.deepEqual(read(), extended);
+  const { chromium } = require('playwright');
+  const browser = await chromium.launch(fs.existsSync(chromium.executablePath()) ? {} : { channel: 'chrome' });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ ignoreHTTPSErrors: true,
+    clientCertificates: [{ origin, cert: Buffer.from(clientCert.cert), key: Buffer.from(clientCert.key) }] });
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true
+  } });
+  await cdp.send('WebAuthn.addCredential', { authenticatorId, credential: {
+    credentialId: Buffer.from(id, 'base64url').toString('base64'), isResidentCredential: false, rpId: 'localhost',
+    privateKey: keys.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'), signCount: 0
+  } });
+  await page.goto(origin + '/operator/transfer/');
+  await page.locator('input[name=user]').fill(login.user);
+  await page.locator('input[name=password]').fill(login.password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByLabel('Reason', { exact: true }).fill('Audit the closing ledger');
+  await page.getByLabel('Extension operation ID').fill('browser-round');
+  await page.getByRole('button', { name: 'Preview extension' }).click();
+  await page.getByText('Increase the limit from 4 to 5.', { exact: false }).waitFor();
+  await page.getByLabel('Reason', { exact: true }).fill('Audit the closing ledger again');
+  assert.equal(await page.getByRole('button', { name: 'Approve extension with passkey' }).isVisible(), false);
+  const previewButton = page.getByRole('button', { name: 'Preview extension' });
+  const confirmButton = page.getByRole('button', { name: 'Approve extension with passkey' });
+  const confirmInBrowser = async () => {
+    const response = page.waitForResponse(response => response.url().endsWith('/confirm-review-extension'));
+    await confirmButton.click();
+    return response;
+  };
+  await previewButton.click();
+  await confirmButton.waitFor({ state: 'visible' });
+  const updated = await wire({ type: 'updateAgentScope', workerSlotsVersion: 1, expectedRevision: extended.revision,
+    data: { ...extended.data, goal: { ...extended.data.goal, title: 'Inventory closeout' } } });
+  assert.equal(updated.ok, true);
+  const beforeApproval = read();
+  const staleResponse = await confirmInBrowser();
+  assert.equal(staleResponse.status(), 409);
+  assert.deepEqual(await staleResponse.json(), { error: 'graph_revision_conflict' });
+  await page.getByRole('status').getByText('graph_revision_conflict', { exact: true }).waitFor();
+  assert.deepEqual(read(), beforeApproval);
+  assert.equal(audit().records.length, 1);
+
+  await page.getByRole('button', { name: 'Refresh goals' }).click();
+  await page.getByText('Select an exact worker and destination.', { exact: true }).waitFor();
+  await previewButton.click();
+  let publisherCalls = 0;
+  const removeFault = store.onChange(() => {
+    publisherCalls++;
+    throw Error('synthetic post-commit graph listener failure');
+  });
+  try {
+    const committedResponse = await confirmInBrowser();
+    const body = await committedResponse.json();
+    assert.equal(publisherCalls, 1);
+    assert.equal(audit().records.length, 2);
+    const receipt = audit().records.find(receipt => receipt.grant.operationId === 'browser-round');
+    assert.equal(receipt.maximum, 5);
+    assert.equal(read().data.reviewCycles[0].extraCycles, 2);
+    assert.equal(committedResponse.status(), 200, JSON.stringify(body));
+    assert.deepEqual(body, { ...receipt, replayed: false });
+    await page.getByText('Review-cycle extension approved.', { exact: true }).waitFor();
+    assert.equal(await page.getByLabel('Extension operation ID').inputValue(), 'browser-round');
+
+    const committedScope = read();
+    await page.getByRole('button', { name: 'Refresh goals' }).click();
+    await page.getByText('Select an exact worker and destination.', { exact: true }).waitFor();
+    await page.getByLabel('Reason', { exact: true }).fill('Changed recovery reason');
+    await previewButton.click();
+    await page.getByRole('status').getByText('graph_review_extension_conflict', { exact: true }).waitFor();
+    assert.equal(await confirmButton.isVisible(), false);
+    await page.getByLabel('Reason', { exact: true }).fill(receipt.grant.reason);
+    await previewButton.click();
+    await page.getByText('Recover the recorded approval.', { exact: false }).waitFor();
+    await page.evaluate(() => {
+      const fetchResponse = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await fetchResponse(...args);
+        if (response.url.endsWith('/confirm-review-extension')) {
+          window.fetch = fetchResponse;
+          throw Error('synthetic lost confirmation response');
+        }
+        return response;
+      };
+    });
+    await confirmInBrowser();
+    await page.getByRole('status').getByText(/Confirmation outcome is unknown for browser-round.*original details/).waitFor();
+    assert.equal(await page.getByLabel('Extension operation ID').inputValue(), 'browser-round');
+    assert.equal(await confirmButton.isVisible(), false);
+    assert.deepEqual(read(), committedScope);
+    await previewButton.click();
+    await page.getByText('Recover the recorded approval.', { exact: false }).waitFor();
+    const recoveredResponse = await confirmInBrowser();
+    assert.equal(recoveredResponse.status(), 200);
+    assert.deepEqual(await recoveredResponse.json(), { ...receipt, replayed: true });
+    await page.getByText('Existing extension receipt recovered.', { exact: true }).waitFor();
+    assert.deepEqual(read(), committedScope);
+    assert.equal(publisherCalls, 1);
+  } finally {
+    removeFault();
+  }
+  assert.equal(audit().records.length, 2);
+  assert.equal((await prepare('too-large', { increment: 2 })).body.error, 'graph_review_extension_limit');
+  assert.equal(read().data.reviewCycles[0].count, 4);
+  assert.equal(read().data.reviewCycles[0].extraCycles, 2);
 });

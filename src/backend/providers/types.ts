@@ -13,7 +13,11 @@ export interface TurnInput {
   _askResume?: boolean;
 }
 
-export interface SendAdmission { automatic?: boolean; nextTurnOnly?: boolean; inboxOnly?: boolean; valid(): boolean; admitted(): void }
+export interface DetachedAdmission {
+  accepted(turnId: string): void;
+  terminal(turnId: string, outcome: 'success' | 'error' | 'interrupted'): void;
+}
+export interface SendAdmission { yieldToNewInput?: () => void; detached?: DetachedAdmission; automatic?: boolean; nextTurnOnly?: boolean; inboxOnly?: boolean; approvalNotice?: true; relaySessionId?: string; resumeRelayWorkspace?: string; valid(): boolean; admitted(): void }
 export class AdmissionCancelled extends Error { constructor() { super('Automatic input is no longer current'); } }
 export function checkAdmission(admission?: SendAdmission, commit = false) {
   if (!admission) return;
@@ -47,8 +51,8 @@ export type AgentEvent =
   | { type: 'text_chunk' | 'thinking_chunk'; text: string }
   | { type: 'tool_start' | 'tool_end'; call: { id: string; name: string; input: Record<string, unknown>; result?: string; error?: boolean; kind?: string; exitCode?: number | null; outcome?: string } }
   | { type: 'sessionId'; id: string }
-  | { type: 'done'; interrupted?: boolean }
-  | { type: 'error'; text: string; errorKind?: string }
+  | { type: 'done'; interrupted?: boolean; notificationBody?: string | null }
+  | { type: 'error'; text: string; errorKind?: string; notificationBody?: string | null }
   | { type: 'token_update'; inputTokens: number; outputTokens: number }
   | { type: 'contextUsage'; percent: number; inputTokens: number; outputTokens: number; contextWindow: number }
   | { type: 'interaction'; request: ProviderInteraction | null }
@@ -59,8 +63,16 @@ export interface AgentSession {
   readonly ownedRetirement?: boolean;
   readonly active: boolean;
   readonly activeTurnId?: string;
+  readonly provenTurnId?: string;
+  hasDetachedInteraction?(turnId: string, interactionId: string): boolean;
+  pendingCommandTurn?(interactionId: string): string | undefined;
+  readonly detachedTerminalStorage?: 'terminal-persistence-pending' | 'terminal-persistence-failed';
+  readonly detachedTerminalGap?: boolean;
   readonly pid?: number;
   readonly reconnectNeeded?: boolean;
+  readonly liveRelayThread?: string;
+  readonly privateRelayObservation?: boolean;
+  readonly relayRetrySuppressed?: boolean;
   getSessionControl?(): SessionControl;
   queueConfiguration?(request: DeferredConfigurationRequest, isCurrent: () => boolean): Promise<DeferredConfigurationStatus>;
   cancelConfiguration?(reason: string): void;

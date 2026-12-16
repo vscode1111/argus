@@ -1,12 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { previewTransfer } from './agentTransferPreview';
+import type { ReviewExtensionPreview } from './reviewExtension';
 
 type Preview = ReturnType<typeof previewTransfer>;
 type Connection = object;
 type Verification = (assertion: unknown, challenge: string, principal: string) => boolean | Promise<boolean>;
 interface ConnectionState { principal: string; generation: string }
-interface Ticket { connection: Connection; generation: string; principal: string; purpose: 'confirm' | 'lookup'; binding: string; challenge: string; deadline: number }
+interface Ticket { connection: Connection; generation: string; principal: string; purpose: 'confirm' | 'lookup' | 'review-extension' | 'relay'; binding: string; challenge: string; deadline: number }
 interface Options { verify: Verification; now?: () => number; ttlMs?: number }
 
 /** A confirmation rejected before committing any effect. */
@@ -67,7 +68,10 @@ export class TransferOperatorCapabilities {
   }
   prepareConfirm(connection: Connection, preview: Preview, operationId: string) { return this.issue(connection, 'confirm', this.confirmBinding(preview, operationId)); }
   prepareLookup(connection: Connection, storeId: string, operationId: string) { return this.issue(connection, 'lookup', this.lookupBinding(storeId, operationId)); }
-  private async consume<T>(connection: Connection, handle: string, assertion: unknown, purpose: Ticket['purpose'], binding: () => string, action: () => T | PromiseLike<T>): Promise<T> {
+  prepareReviewExtension(connection: Connection, preview: ReviewExtensionPreview) {
+    return this.issue(connection, 'review-extension', JSON.stringify(preview));
+  }
+  private async consume<T>(connection: Connection, handle: string, assertion: unknown, purpose: Ticket['purpose'], binding: () => string, action: (current: () => boolean) => T | PromiseLike<T>): Promise<T> {
     const ticket = this.tickets.get(handle);
     if (!ticket) throw Error('transfer_capability_unavailable');
     this.tickets.delete(handle);
@@ -79,7 +83,7 @@ export class TransferOperatorCapabilities {
     try { verified = await this.options.verify(assertion, ticket.challenge, ticket.principal); }
     finally { this.verifying--; }
     if (verified !== true || !current() || ticket.binding !== binding()) throw Error('transfer_capability_refused');
-    try { return await action(); }
+    try { return await action(() => current() && ticket.binding === binding()); }
     catch (error) {
       // Once confirmation starts, arbitrary callback failures cannot prove whether a commit occurred.
       if (purpose === 'confirm' && !(error instanceof TransferRefusal)) throw Error('transfer_capability_outcome_unknown');
@@ -92,5 +96,12 @@ export class TransferOperatorCapabilities {
   }
   lookup<T>(connection: Connection, handle: string, assertion: unknown, storeId: string, operationId: string, read: (authorized: { storeId: string; operationId: string }) => T | PromiseLike<T>): Promise<T> {
     return this.consume(connection, handle, assertion, 'lookup', () => this.lookupBinding(storeId, operationId), () => read({ storeId, operationId }));
+  }
+  confirmReviewExtension<T>(connection: Connection, handle: string, assertion: unknown, preview: ReviewExtensionPreview, action: () => T): Promise<T> {
+    return this.consume(connection, handle, assertion, 'review-extension', () => JSON.stringify(preview), action);
+  }
+  prepareRelay(connection: Connection, binding: string) { return this.issue(connection, 'relay', binding); }
+  confirmRelay<T>(connection: Connection, handle: string, assertion: unknown, binding: string, action: (current: () => boolean) => Promise<T>): Promise<T> {
+    return this.consume(connection, handle, assertion, 'relay', () => binding, action);
   }
 }

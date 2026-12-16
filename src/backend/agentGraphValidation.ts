@@ -35,7 +35,7 @@ export const roles = ['super', 'orchestrator', 'work', 'review', 'other'] as con
 export function graphRole(value: unknown): typeof roles[number] { return choice(value === 'coordinator' ? 'orchestrator' : value, roles); }
 export const kinds = ['delegates', 'reviews', 'peer'] as const;
 export type EdgeKind = typeof kinds[number];
-export interface GraphNode { id: string; providerId: string; role: typeof roles[number]; title: string; company: string; goal: string; workspace: string; createdAt: number; updatedAt: number; userStopped?: boolean }
+export interface GraphNode { id: string; providerId: string; role: typeof roles[number]; title: string; company: string; goal: string; workspace: string; createdAt: number; updatedAt: number; userStopped?: boolean; stopGeneration?: number }
 export function graphNode(value: unknown): GraphNode {
   const v = record(value); fields(v, ['id', 'providerId', 'role', 'title', 'company', 'goal', 'workspace', 'createdAt', 'updatedAt']);
   const id = sessionId(v.id), providerId = bounded(v.providerId, 40);
@@ -60,18 +60,34 @@ export function configuration(value: unknown): Record<string, unknown> {
   if (v.reason !== undefined) result.reason = bounded(v.reason, 512, true);
   return result;
 }
-export interface ScopeDocument { version: 1; goal: { title: string; status: string; profile: string; profileRevision: number; createdAt: number; updatedAt: number }; reviewCycles: { deliverable: string; count: number }[]; orchestratorConfiguration?: Record<string, unknown>; workers: Record<string, WorkerBinding> }
-export interface WorkerBinding { role: typeof roles[number]; providerId: string; workspace: string; title: string; profile: string; model: string; effort: string; sessionId: string | null; mode?: 'full-access' | 'edit' | 'plan' }
+export const DEFAULT_REVIEW_CYCLES = 3;
+export const MAX_EXTRA_REVIEW_CYCLES = 3;
+export interface ScopeDocument { version: 1; reviewSlots?: 2; goal: { title: string; status: string; profile: string; profileRevision: number; createdAt: number; updatedAt: number }; reviewCycles: { deliverable: string; count: number; correctionIds?: string[]; extraCycles?: number }[]; orchestratorConfiguration?: Record<string, unknown>; workers: Record<string, WorkerBinding> }
+export interface WorkerLaunch { role: typeof roles[number]; providerId: string; workspace: string; title: string; profile: string; model: string; effort: string; mode?: 'full-access' | 'edit' | 'plan'; focus?: string; thinking?: boolean }
+export interface WorkerBinding extends WorkerLaunch { sessionId: string | null; slotClaimId?: string; slotLaunch?: WorkerLaunch }
+const launchFields = ['role', 'providerId', 'workspace', 'title', 'profile', 'model', 'effort', 'mode', 'focus', 'thinking'];
+export function workerLaunch(binding: WorkerBinding): WorkerLaunch {
+  const { sessionId: _sessionId, slotClaimId: _slotClaimId, slotLaunch: _slotLaunch, ...launch } = binding;
+  return launch;
+}
 export function worker(value: unknown): WorkerBinding {
-  const v = record(value); fields(v, ['role', 'providerId', 'workspace', 'title', 'profile', 'model', 'effort', 'sessionId', 'mode']);
+  const v = record(value); fields(v, [...launchFields, 'sessionId', 'slotClaimId', 'slotLaunch']);
   const providerId = bounded(v.providerId, 40); provider(providerId); const id = v.sessionId === null ? null : sessionId(v.sessionId);
   if (id && providerForSession(id).descriptor.id !== providerId) throw Error('invalid_graph_provider');
+  if (v.thinking !== undefined && typeof v.thinking !== 'boolean') throw Error('invalid_graph_selection');
+  const launch = v.slotLaunch === undefined ? undefined : record(v.slotLaunch);
+  if (launch) fields(launch, launchFields);
   return { role: graphRole(v.role), providerId, workspace: workspace(v.workspace), title: bounded(v.title, 200, true),
     profile: choice(v.profile, ['normal', 'important']), model: bounded(v.model, 200, true), effort: bounded(v.effort, 40, true), sessionId: id,
-    ...(v.mode === undefined ? {} : { mode: choice(v.mode, ['full-access', 'edit', 'plan'] as const) }) };
+    ...(v.mode === undefined ? {} : { mode: choice(v.mode, ['full-access', 'edit', 'plan'] as const) }),
+    ...(v.focus === undefined ? {} : { focus: bounded(v.focus, 120) }),
+    ...(v.thinking === undefined ? {} : { thinking: v.thinking }),
+    ...(v.slotClaimId === undefined ? {} : { slotClaimId: name(v.slotClaimId) }),
+    ...(launch ? { slotLaunch: workerLaunch(worker({ ...launch, sessionId: null })) } : {}) };
 }
 export function scopeDocument(value: unknown): ScopeDocument {
-  const v = record(value); fields(v, ['version', 'goal', 'reviewCycles', 'coordinatorConfiguration', 'orchestratorConfiguration', 'workers']);
+  const v = record(value); fields(v, ['version', 'reviewSlots', 'goal', 'reviewCycles', 'coordinatorConfiguration', 'orchestratorConfiguration', 'workers']);
+  if (v.reviewSlots !== undefined && v.reviewSlots !== 2) throw Error('invalid_graph_review_slots');
   if (v.coordinatorConfiguration !== undefined && v.orchestratorConfiguration !== undefined && JSON.stringify(configuration(v.coordinatorConfiguration)) !== JSON.stringify(configuration(v.orchestratorConfiguration))) throw Error('invalid_graph_scope');
   if (v.version !== 1) throw Error('invalid_graph_version'); const g = record(v.goal);
   fields(g, ['title', 'status', 'profile', 'profileRevision', 'createdAt', 'updatedAt']);
@@ -79,16 +95,28 @@ export function scopeDocument(value: unknown): ScopeDocument {
     profileRevision: integer(g.profileRevision), createdAt: integer(g.createdAt), updatedAt: integer(g.updatedAt) };
   if (goal.profileRevision < 1 || !Array.isArray(v.reviewCycles) || v.reviewCycles.length > 128) throw Error('invalid_graph_scope');
   const seen = new Set<string>(); const reviewCycles = v.reviewCycles.map(value => {
-    const r = record(value); fields(r, ['deliverable', 'count']); const deliverable = name(r.deliverable);
-    if (seen.has(deliverable)) throw Error('invalid_graph_duplicate'); seen.add(deliverable); return { deliverable, count: integer(r.count, 3) };
+    const r = record(value); fields(r, ['deliverable', 'count', 'correctionIds', 'extraCycles']); const deliverable = name(r.deliverable);
+    if (seen.has(deliverable)) throw Error('invalid_graph_duplicate');
+    seen.add(deliverable);
+    const extraCycles = r.extraCycles === undefined ? 0 : integer(r.extraCycles, MAX_EXTRA_REVIEW_CYCLES);
+    if (r.extraCycles !== undefined && (v.reviewSlots !== 2 || !extraCycles)) throw Error('invalid_graph_review_extension');
+    const count = integer(r.count, DEFAULT_REVIEW_CYCLES + extraCycles);
+    const cycle = { deliverable, count, ...(extraCycles && { extraCycles }) };
+    if (r.correctionIds === undefined) return cycle;
+    if (v.reviewSlots !== 2 || !Array.isArray(r.correctionIds) || r.correctionIds.length > count) throw Error('invalid_graph_corrections');
+    const correctionIds = r.correctionIds.map(name);
+    if (new Set(correctionIds).size !== correctionIds.length) throw Error('invalid_graph_corrections');
+    return { ...cycle, correctionIds };
   });
   const raw = record(v.workers); if (Object.keys(raw).length > 128) throw Error('invalid_graph_workers');
   const workers: Record<string, WorkerBinding> = Object.create(null); const sessions = new Set<string>();
   for (const key of Object.keys(raw).sort()) {
     name(key); const binding = worker(raw[key]); if (binding.sessionId && sessions.has(binding.sessionId)) throw Error('invalid_graph_duplicate_session');
+    if ((binding.slotLaunch && !binding.slotClaimId) ||
+        v.reviewSlots !== 2 && (binding.slotClaimId || binding.focus || binding.thinking !== undefined)) throw Error('invalid_graph_worker_slots');
     if (binding.sessionId) sessions.add(binding.sessionId); workers[key] = binding;
   }
   const config = v.orchestratorConfiguration !== undefined ? v.orchestratorConfiguration : v.coordinatorConfiguration;
-  const result: ScopeDocument = { version: 1, goal, reviewCycles, workers, ...(config === undefined ? {} : { orchestratorConfiguration: configuration(config) }) };
+  const result: ScopeDocument = { version: 1, ...(v.reviewSlots === 2 ? { reviewSlots: 2 } : {}), goal, reviewCycles, workers, ...(config === undefined ? {} : { orchestratorConfiguration: configuration(config) }) };
   if (Buffer.byteLength(JSON.stringify(result)) > 65536) throw Error('invalid_graph_scope_size'); return result;
 }

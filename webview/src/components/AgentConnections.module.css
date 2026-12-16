@@ -31,8 +31,8 @@
 /* One row of children stays visible; the rest scroll. The cap is measured from the first row (see useFirstRowCap). */
 .list[data-capped] { overflow-y: auto; overscroll-behavior: contain; scroll-snap-type: y mandatory; }
 .list[data-capped] > .session { scroll-snap-align: start; }
-/* Content starts at the top, so titles line up across a row whose height a two-line card sets. */
-.session { display: flex; flex-wrap: wrap; align-items: baseline; align-content: flex-start; gap: 4px 10px; border: 1px solid var(--border); border-radius: 4px; padding: 5px 8px; color: var(--fg); background: var(--tool-bg); text-align: left; min-width: 0; cursor: pointer; }
+/* Keep titles at the top and metadata at the bottom when a neighboring title wraps. */
+.session { display: flex; flex-wrap: wrap; align-items: baseline; align-content: space-between; gap: 4px 10px; border: 1px solid var(--border); border-radius: 4px; padding: 5px 8px; color: var(--fg); background: var(--tool-bg); text-align: left; min-width: 0; cursor: pointer; }
 .session:hover { background: var(--assistant-bg); }
 .session:is([data-status="idle"], [data-status="running"], [data-status="error"], [data-status="needs-input"], [data-status="stopped"]) {
   background: color-mix(in srgb, var(--session-accent) var(--session-tint, 20%), var(--tool-bg));

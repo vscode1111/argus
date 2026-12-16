@@ -1,0 +1,1995 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { homedir } = require('node:os');
+const { privateQuestionServer } = require('./fixtures/private-question-server.cjs');
+
+async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude') {
+  const server = await privateQuestionServer({
+    providerPreload: path.join(__dirname, 'fixtures/delivery-spawn.cjs'),
+    serverPreload: path.join(__dirname, 'fixtures/detached-rpc.cjs'),
+    captureIdentity: true,
+    detachedOwner,
+    managedApprovals,
+    queueLimits,
+    entryGraceMs: 30000,
+  });
+  t.after(() => server.close());
+  const parent = await server.connect();
+  if (parentProviderId === 'codex') {
+    parent.send({ type: 'configureSession', providerId: 'codex', model: 'inventory-model', effort: 'low' });
+    await parent.wait(frame => frame.type === 'sessionConfigured');
+  }
+  parent.send({ type: 'send', text: 'Prepare inventory' });
+  const owner = (await parent.wait(f => f.type === 'sessionId')).id;
+  await parent.wait(f => f.type === 'done');
+  const token = server.spawns.find(f => f.type === 'identity' && f.id === owner).agentToken;
+  const client = await server.connect();
+  async function request(socket, message) {
+    const requestId = randomUUID();
+    const frame = { ...message, requestId };
+    if (frame.type === 'getDetachedReceipt') {
+      for (const field of ['expectedStoreId', 'expectedRevision', 'expectedMode', 'observedGrants']) delete frame[field];
+    }
+    socket.send(frame);
+    return socket.wait(f => f.requestId === requestId);
+  }
+  const doc = { version: 1, goal: { title: 'Inventory', status: 'active', profile: 'normal',
+    profileRevision: 1, createdAt: 1, updatedAt: 1 }, workers: {}, reviewCycles: [] };
+  const scope = { company: 'inventory', goal: 'stock' };
+  const worker = { role: 'work', workspace: server.dir, providerId: 'codex', model: 'inventory-model',
+    effort: 'low', mode: 'edit', title: 'Stock', profile: 'normal', sessionId: null };
+  async function registerWorker(socket, bindingScope) {
+    assert.equal((await request(socket, { type: 'updateAgentScope', ...bindingScope, expectedRevision: 0, data: doc })).ok, true);
+    assert.equal((await request(socket, { type: 'reserveAgentTurn', ...bindingScope, key: 'worker', fresh: true, worker })).ok, true);
+    await request(socket, { type: 'configureSession', providerId: 'codex', model: worker.model, effort: worker.effort });
+    assert.equal((await request(socket, { type: 'linkAgents', ...bindingScope, key: 'worker', child: null,
+      parent: owner, parentProviderId, expectedRevision: 1, worker })).pending, true);
+    socket.send({ type: 'send', text: 'Prepare inventory' });
+    const id = (await socket.wait(f => f.type === 'agentRegistration' && f.ok)).sessionId;
+    await socket.wait(f => f.type === 'done');
+    return id;
+  }
+  const id = await registerWorker(client, scope);
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  const operation = { ...scope, key: 'worker', sessionId: id, operationId: randomUUID(), agentToken: token,
+    expectedStoreId: snapshot.storeId, expectedRevision: snapshot.scopes.find(s => s.goal === scope.goal).revision,
+    expectedMode: worker.mode, observedGrants: snapshot.edges.filter(e => e.to === id).map(e => e.grantId) };
+  return { server, parent, client, request, operation, owner, registerWorker };
+}
+
+function reviewSlotsFixture(setup) {
+  const { server, parent, request, operation, owner } = setup;
+  const scope = { company: operation.company, goal: operation.goal };
+  const token = operation.agentToken;
+  const read = async () => (await request(parent, { type: 'getAgentScope', ...scope })).scope;
+  const enable = async () => request(parent, { type: 'enableReviewSlots', ...scope, agentToken: token,
+    expectedRevision: (await read()).revision });
+  async function reviewer(key, focus, expanded = true) {
+    const socket = await server.connect();
+    const claim = { ...scope, key, agentToken: token,
+      ...(expanded && { workerSlotsVersion: 1, slotClaimId: randomUUID() }) };
+    const worker = { role: 'review', workspace: server.dir, providerId: 'codex', model: 'inventory-model',
+      effort: 'low', title: 'Inventory review', profile: 'normal', sessionId: null, mode: 'plan',
+      ...(expanded && { focus }) };
+    return {
+      socket, claim, worker,
+      reserve: (target = socket) => request(target, { ...claim, type: 'reserveAgentTurn', fresh: true, worker }),
+      async prepare(expectedRevision) {
+        assert.equal((await request(socket, { type: 'configureSession', agentToken: token,
+          providerId: worker.providerId, model: worker.model, effort: worker.effort })).type, 'sessionConfigured');
+        return this.link(expectedRevision);
+      },
+      link: expectedRevision => request(socket, { ...claim, type: 'linkAgents', child: null, parent: owner,
+        parentProviderId: 'claude', worker, expectedRevision }),
+      async start() {
+        socket.send({ type: 'send', text: 'Review inventory', mode: 'plan', agentToken: token });
+        const registration = await socket.wait(frame => frame.type === 'agentRegistration');
+        assert.equal(registration.ok, true, JSON.stringify(registration));
+        assert.equal(registration.key, key);
+        await socket.wait(frame => frame.type === 'done');
+        return registration.sessionId;
+      },
+    };
+  }
+  return { scope, token, read, enable, reviewer };
+}
+
+test('A1 version skew retains legacy one Review slot and rejects expansion on v1', async t => {
+  const setup = await fixture(t, false);
+  const { parent, request, server } = setup;
+  const slots = reviewSlotsFixture(setup);
+  parent.send({ type: 'getServerInfo' });
+  assert.equal((await parent.wait(frame => frame.type === 'serverInfo')).capabilities.agentGraph.workerSlots, undefined);
+  assert.equal((await slots.enable()).error.code, 'graph_worker_slots_unavailable');
+  const first = await slots.reviewer('review', undefined, false);
+  const second = await slots.reviewer('other-review', undefined, false);
+  assert.equal((await first.reserve()).ok, true);
+  assert.equal((await second.reserve()).ok, false);
+  assert.equal((await first.prepare((await slots.read()).revision)).pending, true);
+  const sessionId = await first.start();
+  const resume = await server.connect(server.dir, sessionId);
+  assert.equal((await request(resume, { type: 'reserveAgentTurn', ...slots.scope, key: 'review', agentToken: slots.token })).sessionId, sessionId);
+});
+
+test('A1 two claims bind in reverse order after unrelated and sibling revisions', async t => {
+  const setup = await fixture(t, true, undefined, true);
+  const { parent, request, owner, server } = setup;
+  const slots = reviewSlotsFixture(setup);
+  const legacy = await slots.read();
+  const seeded = await request(parent, { type: 'updateAgentScope', ...slots.scope, expectedRevision: legacy.revision,
+    data: { ...legacy.data, reviewCycles: [{ deliverable: 'inventory', count: 1 }] } });
+  assert.equal(seeded.ok, true);
+  assert.equal((await slots.enable()).scope.data.reviewSlots, 2);
+  parent.send({ type: 'getServerInfo' });
+  const capabilities = (await parent.wait(frame => frame.type === 'serverInfo')).capabilities.agentGraph;
+  assert.deepEqual(capabilities.workerSlots, { version: 1, work: 1, review: 2 });
+  assert.equal(capabilities.managedApproval, 1);
+  assert.equal(capabilities.detachedSend, 2);
+  assert.equal(capabilities.sendWhenIdle, 1);
+  const left = await slots.reviewer('review-ledger', 'Ledger reconciliation');
+  const right = await slots.reviewer('review-orders', 'Order validation');
+  assert.equal((await left.reserve()).slotClaimId, left.claim.slotClaimId);
+  assert.equal((await left.reserve()).slotClaimId, left.claim.slotClaimId);
+  const conflicting = await slots.reviewer('review-ledger', 'Concurrent claim');
+  assert.equal((await conflicting.reserve()).ok, false);
+  assert.equal((await right.reserve()).slotClaimId, right.claim.slotClaimId);
+  const revision = (await slots.read()).revision;
+  assert.equal((await left.prepare(revision)).pending, true);
+  assert.equal((await left.link(revision)).pending, true);
+  assert.equal((await right.prepare(revision)).pending, true);
+  const prepared = await slots.read();
+  const changed = { ...prepared.data, goal: { ...prepared.data.goal, title: 'Audited stock' } };
+  assert.equal((await request(parent, { type: 'updateAgentScope', ...slots.scope, agentToken: slots.token,
+    expectedRevision: prepared.revision, data: changed })).error.code, 'graph_worker_slots_incompatible');
+  assert.equal((await request(parent, { type: 'updateAgentScope', ...slots.scope, agentToken: slots.token,
+    expectedRevision: prepared.revision, workerSlotsVersion: 1, data: changed })).ok, true);
+  assert.equal((await request(right.socket, { type: 'send', text: 'Use a different session mode',
+    agentToken: slots.token, mode: 'edit' })).code, 'agent_forbidden');
+  const rightSession = await right.start();
+  const leftSession = await left.start();
+  assert.notEqual(rightSession, leftSession);
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  for (const [id, entry] of [[leftSession, left], [rightSession, right]]) {
+    assert.deepEqual(snapshot.nodes.find(node => node.id === id).workerSlot, { key: entry.claim.key, focus: entry.worker.focus });
+    assert.deepEqual(snapshot.edges.filter(edge => edge.to === id).map(edge => [edge.from, edge.kind]), [[owner, 'reviews']]);
+  }
+  const saved = await slots.read();
+  assert.equal(saved.data.goal.title, 'Audited stock');
+  assert.equal(saved.data.workers['review-ledger'].sessionId, leftSession);
+  assert.equal(saved.data.workers['review-orders'].sessionId, rightSession);
+  const empty = await server.connect();
+  assert.equal((await left.reserve(empty)).sessionId, leftSession);
+  assert.equal((await left.reserve(empty)).replayed, true);
+  const third = await slots.reviewer('review-extra', 'Extra slot');
+  assert.equal((await third.reserve()).ok, false);
+
+  const attached = await server.connect(server.dir, rightSession);
+  const resume = { type: 'reserveAgentTurn', ...slots.scope, key: right.claim.key };
+  const sibling = server.spawns.find(frame => frame.type === 'identity' && frame.id === leftSession).agentToken;
+  assert.equal((await request(attached, { ...resume, agentToken: sibling })).ok, false);
+  assert.equal((await request(attached, { ...resume, agentToken: slots.token })).sessionId, rightSession);
+  const tokenless = await request(attached, { type: 'send', text: 'Unassigned inventory work', mode: 'plan' });
+  assert.equal(tokenless.code, 'agent_forbidden');
+  const forged = await request(empty, { type: 'linkAgents', parent: leftSession, child: rightSession, kind: 'reviews' });
+  assert.equal(forged.error.code, 'graph_forbidden');
+  assert.equal((await request(parent, { type: 'unlinkAgents', parent: owner, child: leftSession,
+    kind: 'reviews', agentToken: slots.token })).ok, true);
+  const revoked = await server.connect(server.dir, leftSession);
+  assert.equal((await request(revoked, { ...resume, key: left.claim.key, agentToken: slots.token })).ok, false);
+  attached.frames.length = 0;
+  attached.send({ type: 'send', text: 'Continue reviewing orders', mode: 'plan', agentToken: slots.token });
+  await attached.wait(frame => frame.type === 'done');
+
+  const correction = { type: 'recordCorrection', ...slots.scope, deliverable: 'inventory', correctionId: 'round-two', agentToken: slots.token };
+  const counts = await Promise.all([request(parent, correction), request(empty, correction)]);
+  assert.deepEqual(counts.map(frame => frame.count), [2, 2], JSON.stringify(counts));
+  assert.equal((await request(parent, { ...correction, correctionId: 'round-three' })).count, 3);
+  assert.equal((await request(parent, correction)).count, 3);
+  assert.equal((await request(parent, { ...correction, correctionId: 'round-four' })).error.code, 'graph_review_cycle_limit');
+  const expected = await slots.read();
+  await server.restart();
+  const reopened = await server.connect();
+  assert.deepEqual((await request(reopened, { type: 'getAgentScope', ...slots.scope })).scope, expected);
+});
+
+test('A1 last-slot contention registers exactly one reviewer', async t => {
+  const setup = await fixture(t);
+  const slots = reviewSlotsFixture(setup);
+  assert.equal((await slots.enable()).ok, true);
+  const first = await slots.reviewer('review-ledger', 'Ledger');
+  assert.equal((await first.reserve()).ok, true);
+  assert.equal((await first.prepare((await slots.read()).revision)).pending, true);
+  await first.start();
+  const candidates = await Promise.all([slots.reviewer('review-orders', 'Orders'), slots.reviewer('review-stock', 'Stock')]);
+  const claims = await Promise.all(candidates.map(candidate => candidate.reserve()));
+  assert.equal(claims.filter(claim => claim.ok).length, 1);
+  const winner = candidates[claims.findIndex(claim => claim.ok)];
+  const before = setup.server.spawns.filter(frame => frame.type === 'nativeStart').length;
+  assert.equal((await winner.prepare((await slots.read()).revision)).pending, true);
+  await winner.start();
+  assert.equal(setup.server.spawns.filter(frame => frame.type === 'nativeStart').length, before + 1);
+});
+
+test('A1 reconnect reclaims an unused key and fences a prepared claim', async t => {
+  const setup = await fixture(t);
+  const slots = reviewSlotsFixture(setup);
+  assert.equal((await slots.enable()).ok, true);
+  const first = await slots.reviewer('review-ledger', 'Ledger');
+  const disconnect = socket => new Promise(resolve => { socket.ws.once('close', resolve); socket.ws.close(); });
+  assert.equal((await first.reserve()).ok, true);
+  await disconnect(first.socket);
+  const next = await slots.reviewer('review-ledger', 'Ledger');
+  next.claim.slotClaimId = first.claim.slotClaimId;
+  assert.equal((await next.reserve()).ok, true);
+  assert.equal((await next.prepare((await slots.read()).revision)).pending, true);
+  await disconnect(next.socket);
+  assert.equal((await slots.read()).data.workers['review-ledger'], undefined);
+  const third = await slots.reviewer('review-ledger', 'Ledger');
+  third.claim.slotClaimId = first.claim.slotClaimId;
+  assert.equal((await third.reserve()).ok, true);
+  assert.equal((await third.prepare((await slots.read()).revision)).pending, true);
+  const hold = marker(setup.server, 'slot-start-hold');
+  fs.writeFileSync(hold, '');
+  third.socket.send({ type: 'send', text: 'Review inventory', mode: 'plan', agentToken: slots.token });
+  await until(() => fs.existsSync(marker(setup.server, 'slot-start-ready')));
+  await disconnect(third.socket);
+  const replay = await setup.server.connect();
+  assert.equal((await third.reserve(replay)).error.code, 'graph_worker_claim_needs_reconciliation');
+  assert.equal((await slots.read()).data.workers['review-ledger'].sessionId, null);
+  fs.unlinkSync(hold);
+});
+
+test('A1 stopped supervisor resumes the same identity and binds exactly one reviewer grant', async t => {
+  const setup = await fixture(t);
+  const { parent, request, owner } = setup;
+  const slots = reviewSlotsFixture(setup);
+  assert.equal((await slots.enable()).ok, true);
+  await silenceOrdinaryReports(setup);
+  parent.frames.length = 0;
+  parent.send({ type: 'send', text: 'Hold inventory' });
+  await parent.wait(frame => frame.type === 'thinking_start');
+  await request(parent, { type: 'stop' });
+  await parent.wait(frame => frame.type === 'done' && frame.interrupted);
+  const stopped = (await request(parent, { type: 'getAgentGraph' })).snapshot.nodes.find(node => node.id === owner);
+  assert.equal(stopped.userStopped, true);
+  assert.equal(stopped.stopGeneration, 1);
+  parent.frames.length = 0;
+  parent.send({ type: 'send', text: 'Prepare inventory' });
+  await parent.wait(frame => frame.type === 'done');
+  const identity = await request(parent, { type: 'whoami', agentToken: slots.token });
+  assert.equal(identity.sessionId, owner, 'resume must keep the original supervisor identity');
+  const reviewer = await slots.reviewer('review-resumed', 'Ledger');
+  const reserved = await reviewer.reserve();
+  assert.equal(reserved.ok, true, JSON.stringify(reserved));
+  assert.equal((await reviewer.prepare((await slots.read()).revision)).pending, true);
+  const id = await reviewer.start();
+  assert.match(id, /^codex:/);
+  const scope = await slots.read();
+  assert.equal(scope.data.workers['review-resumed'].sessionId, id);
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  const resumed = snapshot.nodes.find(node => node.id === owner);
+  assert.equal(resumed.userStopped, false);
+  assert.equal(resumed.stopGeneration, 1);
+  assert.equal(snapshot.nodes.filter(node => node.id === id).length, 1);
+  const grants = snapshot.edges.filter(edge => edge.to === id);
+  assert.deepEqual(grants.map(edge => [edge.from, edge.kind]), [[owner, 'reviews']]);
+  assert.ok(grants[0].grantId);
+});
+
+test('A1 unrelated authenticated sessions cannot edit expanded goal or coordinator metadata', async t => {
+  const setup = await fixture(t);
+  const { server, parent, request, operation, owner } = setup;
+  const slots = reviewSlotsFixture(setup);
+  assert.equal((await slots.enable()).ok, true);
+  const observer = await server.connect(path.join(server.dir, 'observer'));
+  observer.send({ type: 'send', text: 'Inspect inventory' });
+  const other = (await observer.wait(frame => frame.type === 'sessionId')).id;
+  await observer.wait(frame => frame.type === 'done');
+  const unrelated = server.spawns.find(frame => frame.type === 'identity' && frame.id === other).agentToken;
+  const original = await slots.read();
+  const changes = [
+    { ...original.data, goal: { ...original.data.goal, title: 'Unrelated inventory' } },
+    { ...original.data, goal: { ...original.data.goal, status: 'blocked' } },
+    { ...original.data, coordinatorConfiguration: { sessionId: other, reason: 'Unrelated editor' } },
+  ];
+  const edit = { type: 'updateAgentScope', ...slots.scope, workerSlotsVersion: 1, expectedRevision: original.revision };
+  for (const data of changes) {
+    const reply = await request(observer, { ...edit, agentToken: unrelated, data });
+    assert.equal(reply.ok, false, JSON.stringify(reply));
+    assert.deepEqual(await slots.read(), original);
+  }
+  const attached = await server.connect(server.dir, operation.sessionId);
+  assert.equal((await request(attached, { type: 'reserveAgentTurn', ...slots.scope,
+    key: operation.key, agentToken: slots.token })).ok, true);
+  const binding = original.data.workers[operation.key];
+  assert.equal((await request(attached, { ...edit, agentToken: slots.token,
+    data: { ...original.data, workers: { ...original.data.workers, [operation.key]: { ...binding, title: 'Reserved inventory' } } } })).ok, true);
+  const saved = await slots.read();
+  assert.equal(saved.data.workers[operation.key].title, 'Reserved inventory');
+  const host = await server.connect(server.dir, undefined, 'fixture-approved-operator');
+  assert.equal((await request(host, { ...edit, expectedRevision: saved.revision,
+    data: { ...saved.data, coordinatorConfiguration: { sessionId: owner } } })).ok, true);
+});
+
+test('A1 replays only the original immutable launch metadata without a second native start', async t => {
+  const setup = await fixture(t);
+  const { server, request } = setup;
+  const slots = reviewSlotsFixture(setup);
+  assert.equal((await slots.enable()).ok, true);
+  const reviewer = await slots.reviewer('review-ledger', 'Ledger');
+  assert.equal((await reviewer.reserve()).ok, true);
+  assert.equal((await reviewer.prepare((await slots.read()).revision)).pending, true);
+  const id = await reviewer.start();
+  const attached = await server.connect(server.dir, id);
+  const key = reviewer.claim.key;
+  assert.equal((await request(attached, { type: 'reserveAgentTurn', ...slots.scope,
+    key, agentToken: slots.token })).ok, true);
+  const saved = await slots.read();
+  const original = saved.data.workers[key];
+  const update = { type: 'updateAgentScope', ...slots.scope, workerSlotsVersion: 1,
+    expectedRevision: saved.revision, agentToken: slots.token };
+  const edited = { ...original, mode: 'edit', title: 'Different review' };
+  const edit = binding => request(attached, { ...update,
+    data: { ...saved.data, workers: { ...saved.data.workers, [key]: binding } } });
+  assert.equal((await edit({ ...edited, slotLaunch: { ...original.slotLaunch, mode: 'edit' } })).ok, false);
+  assert.deepEqual(await slots.read(), saved);
+  assert.equal((await edit(edited)).ok, true);
+  assert.equal((await slots.read()).data.workers[key].mode, 'edit');
+  const before = server.spawns.filter(frame => frame.type === 'nativeStart').length;
+  const other = await server.connect();
+  const replay = await reviewer.reserve(other);
+  assert.equal(replay.sessionId, id);
+  assert.equal(replay.replayed, true);
+  for (const change of [{ mode: 'edit' }, { model: 'other-model' }, { title: 'Different review' }, { thinking: true },
+    { workspace: path.join(server.dir, 'another-workspace') }, { focus: 'Orders' }, { providerId: 'claude' }]) {
+    const reply = await request(other, { ...reviewer.claim, type: 'reserveAgentTurn', fresh: true,
+      worker: { ...reviewer.worker, ...change } });
+    assert.equal(reply.error?.code, 'graph_worker_conflict', JSON.stringify(reply));
+  }
+  assert.equal(server.spawns.filter(frame => frame.type === 'nativeStart').length, before);
+});
+
+test('A1 shared controller negotiates expansion, runs and resumes exact reviewer keys', async t => {
+  const controller = process.env.ARGUS_TEST_CONTROLLER ||
+    path.join(homedir(), '.agents', 'skills', 'orchestrate', 'scripts', 'control.js');
+  if (!fs.existsSync(controller)) return t.skip('Shared controller checkout is unavailable');
+  const setup = await fixture(t);
+  const control = (fixture, action, ...args) => promisify(execFile)(process.execPath,
+    [controller, action, '--company', 'inventory', '--goal', 'stock', ...args], {
+      cwd: fixture.server.dir,
+      env: { ...process.env, ARGUS_AGENT_TOKEN: fixture.operation.agentToken,
+        ARGUS_DAEMON_FILE: path.join(fixture.server.dir, 'daemon.json'),
+        ARGUS_ORCHESTRATOR_RUNS: path.join(fixture.server.dir, 'runs'),
+        ARGUS_PROJECTS_ROOT: fixture.server.dir },
+      windowsHide: true, timeout: 10000,
+    });
+  const legacy = await fixture(t, false);
+  await assert.rejects(control(legacy, 'goal', '--review-slots', '2'), /does not support expanded worker slots/);
+  assert.equal(JSON.parse((await control(setup, 'goal', '--review-slots', '2')).stdout).reviewSlots, 2);
+  const model = ['--role', 'review', '--model', 'inventory-model', '--effort', 'low',
+    '--text', 'Review inventory', '--mode', 'plan'];
+  const ledger = ['--key', 'review-ledger', '--focus', 'Ledger', '--claim-id', 'ledger-claim', ...model];
+  await control(setup, 'run', ...ledger);
+  await control(setup, 'run', '--key', 'review-orders', '--focus', 'Orders', '--claim-id', 'orders-claim', ...model);
+  const status = async () => JSON.parse((await control(setup, 'status')).stdout);
+  const original = (await status()).workers.filter(worker => worker.role === 'review');
+  assert.deepEqual(original.map(worker => [worker.key, worker.focus, worker.parentIds]), [
+    ['review-ledger', 'Ledger', [setup.owner]], ['review-orders', 'Orders', [setup.owner]],
+  ]);
+  const before = setup.server.spawns.filter(frame => frame.type === 'nativeStart').length;
+  const replay = JSON.parse((await control(setup, 'run', ...ledger)).stdout);
+  assert.equal(replay.sessionId, original[0].sessionId);
+  assert.equal(replay.replayed, true);
+  for (const change of [['--mode', 'edit'], ['--model', 'other-model'], ['--title', 'Different review'], ['--thinking', 'true'],
+    ['--workspace', path.join(setup.server.dir, 'another-workspace')]]) {
+    await assert.rejects(control(setup, 'run', ...ledger, ...change), /launch metadata conflicts/);
+  }
+  assert.equal(setup.server.spawns.filter(frame => frame.type === 'nativeStart').length, before);
+  await control(setup, 'send', '--key', 'review-orders', ...model);
+  assert.deepEqual((await status()).workers.filter(worker => worker.role === 'review').map(worker => worker.sessionId),
+    original.map(worker => worker.sessionId));
+  const correction = ['--deliverable', 'inventory', '--correction-id', 'round-one'];
+  assert.equal(JSON.parse((await control(setup, 'review-cycle', ...correction)).stdout).correctionCycles, 1);
+  assert.equal(JSON.parse((await control(setup, 'review-cycle', ...correction)).stdout).correctionCycles, 1);
+});
+
+test('bound Codex detached send returns native proof, survives lost reply, and protects the receipt', async t => {
+  const { server, parent, client, request, operation } = await fixture(t);
+  parent.send({ type: 'getServerInfo' });
+  const info = await parent.wait(frame => frame.type === 'serverInfo');
+  assert.equal(info.capabilities?.agentGraph?.detachedSend, 2);
+  const message = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+  const receipt = { ...operation, type: 'getDetachedReceipt' };
+  const lost = await server.connect();
+  lost.send({ ...message, requestId: randomUUID() });
+  lost.ws.close();
+  let initial;
+  for (let i = 0; i < 60; i++) {
+    initial = await request(parent, receipt);
+    if (initial.receipt?.status === 'admitted') break;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  assert.equal(initial.receipt?.status, 'admitted', JSON.stringify(initial));
+  assert.equal(initial.receipt.sessionId, operation.sessionId);
+  assert.ok(initial.receipt.turnId);
+  assert.deepEqual((await request(parent, message)).receipt, initial.receipt);
+  assert.equal((await request(parent, { ...message, text: 'Different' })).ok, false);
+  assert.equal((await request(parent, { ...receipt, agentToken: 'invalid' })).ok, false);
+  assert.equal((await request(parent, { ...message, operationId: randomUUID() })).ok, false);
+  client.send({ type: 'stop' });
+  await client.wait(f => f.type === 'done' && f.interrupted);
+  const final = (await request(parent, receipt)).receipt;
+  assert.equal(final.turnId, initial.receipt.turnId);
+  assert.equal(final.outcome, 'interrupted');
+  assert.equal(final.status, 'terminal');
+});
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test('A9 only the current direct supervisor can inspect and answer a disconnected approval', async t => {
+  const { server, parent, client, request, operation, owner, registerWorker } = await fixture(t, true, undefined, true);
+  const unrelated = await server.connect();
+  const unrelatedId = await registerWorker(unrelated, { company: operation.company, goal: 'orders' });
+  const otherToken = server.spawns.find(frame => frame.type === 'identity' && frame.id === unrelatedId).agentToken;
+  const liveObserver = await server.connect(server.dir, operation.sessionId);
+  client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+  const first = (await liveObserver.wait(frame => frame.type === 'interaction' && frame.request)).request;
+  const command = 'node --test stock.test.cjs; node --test orders.test.cjs';
+  assert.equal(first.operation?.command, undefined, 'the live observer must receive a summary');
+  assert.equal(first.detail, undefined);
+  assert.ok(liveObserver.frames.some(frame => frame.type === 'tool_start'));
+  assert.equal(JSON.stringify(liveObserver.frames).includes(command), false);
+  client.ws.terminate();
+  liveObserver.ws.terminate();
+  const attached = await server.connect(server.dir, operation.sessionId);
+  attached.send({ type: 'webviewReady' });
+  const replay = await attached.wait(frame => frame.type === 'interaction' && frame.request?.id === first.id);
+  assert.equal(JSON.stringify(attached.frames).includes(command), false);
+  const status = await request(attached, { type: 'getSessionControl' });
+  const journal = await request(parent, { type: 'watchSession', full: true, sessionId: operation.sessionId });
+  const graph = await request(parent, { type: 'getAgentGraph', sessionId: operation.sessionId });
+  assert.equal(status.pendingInteraction.id, first.id);
+  assert.equal(graph.observation.pendingInteraction.id, first.id);
+  assert.ok(journal.events.some(event => event.data.id === first.id));
+  for (const view of [replay.request, status.pendingInteraction, journal, graph]) {
+    assert.equal(JSON.stringify(view).includes(command), false);
+    assert.equal(JSON.stringify(view).includes('inventory-tests'), false);
+    assert.equal(JSON.stringify(view).includes('Review inventory batch details'), false);
+  }
+  const discovery = await server.connect(path.join(server.dir, 'approval-supervisor'));
+  discovery.send({ type: 'getServerInfo' });
+  assert.equal((await discovery.wait(frame => frame.type === 'serverInfo')).capabilities.agentGraph.managedApproval, 1);
+  const lookup = { type: 'getPendingApproval', version: 1, ...operation, interactionId: first.id };
+  assert.equal((await request(discovery, { ...lookup, agentToken: undefined })).ok, false);
+  const edge = { parent: owner, child: operation.sessionId, kind: 'delegates' };
+  for (const agentToken of [otherToken, undefined]) {
+    assert.equal((await request(unrelated, { type: 'linkAgents', ...edge, parent: unrelatedId, agentToken })).ok, false);
+    assert.equal((await request(unrelated, { type: 'unlinkAgents', ...edge, agentToken })).ok, false);
+    assert.equal((await request(discovery, { ...lookup, agentToken })).ok, false);
+  }
+  const { approval } = await request(discovery, lookup);
+  assert.equal(approval.operation.command, command);
+  assert.equal(approval.operation.cwd, path.join(server.dir, 'inventory-tests'));
+  const answer = { type: 'providerResponse', id: first.id, approvalProof: approval.proof,
+    agentToken: operation.agentToken, response: { decision: 'accept' } };
+  assert.notEqual((await request(attached, { ...answer, agentToken: otherToken })).type, 'providerResponseAccepted');
+  const bypassId = randomUUID();
+  attached.send({ type: 'toolAnswer', requestId: bypassId, id: first.id, answers: { decision: 'accept' } });
+  const bypass = await attached.wait(frame => frame.requestId === bypassId ||
+    frame.type === 'interaction' && frame.request && frame.request.id !== first.id);
+  assert.equal(bypass.code, 'agent_forbidden', 'legacy toolAnswer cannot bypass approval proof');
+  assert.notEqual((await request(attached, { ...answer, agentToken: undefined })).type, 'providerResponseAccepted');
+  assert.notEqual((await request(attached, { ...answer, approvalProof: undefined })).type, 'providerResponseAccepted');
+  assert.equal((await request(attached, answer)).type, 'providerResponseAccepted');
+  const second = (await attached.wait(frame => frame.type === 'interaction' && frame.request && frame.request.id !== first.id)).request;
+  assert.notEqual((await request(attached, answer)).type, 'providerResponseAccepted');
+  const followUp = { ...lookup, interactionId: second.id };
+  const next = (await request(discovery, followUp)).approval;
+  assert.equal(next.operation.command, 'node --test follow-up.test.cjs');
+  const decline = { ...answer, id: second.id, approvalProof: next.proof, response: { decision: 'decline' } };
+  assert.ok((await request(parent, { type: 'unlinkAgents', ...edge, agentToken: operation.agentToken })).ok);
+  assert.equal((await request(discovery, followUp)).ok, false);
+  assert.notEqual((await request(attached, decline)).type, 'providerResponseAccepted');
+  assert.equal((await request(parent, { type: 'linkAgents', ...edge })).ok, false);
+  assert.equal((await request(parent, { type: 'linkAgents', ...edge, agentToken: operation.agentToken })).ok, false);
+  const operator = await server.connect(server.dir, undefined, 'fixture-approved-operator');
+  assert.ok((await request(operator, { type: 'linkAgents', ...edge })).ok);
+  assert.notEqual((await request(attached, decline)).type, 'providerResponseAccepted');
+  const fresh = (await request(discovery, followUp)).approval;
+  assert.equal((await request(attached, { ...decline, approvalProof: fresh.proof })).type, 'providerResponseAccepted');
+  await attached.wait(frame => frame.type === 'done');
+  assert.deepEqual(server.spawns.filter(frame => frame.type === 'nativeAnswer').map(({ id, decision }) => [id, decision]),
+    [[941, 'accept'], [942, 'decline']]);
+  assert.ok(server.spawns.some(frame => frame.type === 'approvalPolicy' && frame.approval === 'on-request' && frame.sandbox === 'readOnly'));
+});
+
+test('A9 does not activate on a v1 streaming graph', async t => {
+  const { server, client, parent, request, operation, owner } = await fixture(t, false, undefined, true);
+  parent.send({ type: 'getServerInfo' });
+  assert.equal((await parent.wait(frame => frame.type === 'serverInfo')).capabilities.agentGraph.managedApproval, undefined);
+  const edge = { parent: owner, child: operation.sessionId, kind: 'delegates' };
+  assert.equal((await request(parent, { type: 'unlinkAgents', ...edge })).ok, true);
+  assert.equal((await request(parent, { type: 'linkAgents', ...edge })).ok, true);
+  client.frames.length = 0;
+  client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+  const first = (await client.wait(frame => frame.type === 'interaction' && frame.request)).request;
+  assert.equal(first.operation.command, 'node --test stock.test.cjs; node --test orders.test.cjs');
+  assert.equal((await request(parent, { type: 'getPendingApproval', version: 1, ...operation, interactionId: first.id })).ok, false);
+  await sleep(2300);
+  assert.deepEqual(approvalWakes(server), []);
+  assert.equal((await request(client, { type: 'providerResponse', id: first.id, response: { decision: 'accept' } })).type, 'providerResponseAccepted');
+  const second = (await client.wait(frame => frame.type === 'interaction' && frame.request?.id && frame.request.id !== first.id)).request;
+  assert.equal((await request(client, { type: 'providerResponse', id: second.id, response: { decision: 'decline' } })).type, 'providerResponseAccepted');
+  await client.wait(frame => frame.type === 'done');
+  assert.deepEqual(approvalWakes(server), []);
+});
+
+function approvalWakes(server) {
+  return server.spawns.filter(frame => frame.type === 'nativeApprovalWake');
+}
+
+test('A9 wake-up delivers each proven approval once after the streaming controller disconnects', async t => {
+  const { server, parent, client, request, operation, owner, registerWorker } = await fixture(t, true, undefined, true);
+  const unrelated = await server.connect();
+  const unrelatedId = await registerWorker(unrelated, { company: operation.company, goal: 'orders' });
+  const unrelatedToken = server.spawns.find(frame => frame.type === 'identity' && frame.id === unrelatedId).agentToken;
+  fs.writeFileSync(marker(server, 'repeat-approval-events'), '');
+  client.send({ type: 'send', text: 'Verify delayed inventory batch', mode: 'plan' });
+  await until(() => fs.existsSync(path.join(server.dir, 'waiting-inventory-approval')));
+  await new Promise(resolve => { client.ws.once('close', resolve); client.ws.terminate(); });
+  assert.deepEqual(approvalWakes(server), []);
+  fs.writeFileSync(path.join(server.dir, 'release-inventory-approval'), '');
+  let observer;
+  let previous;
+  const nativeAnswers = () => server.spawns.filter(frame => frame.type === 'nativeAnswer' && frame.decision);
+  for (const [index, decision] of ['accept', 'decline'].entries()) {
+    await until(() => approvalWakes(server).length > index);
+    if (!observer) {
+      observer = await server.connect(server.dir, operation.sessionId);
+      observer.send({ type: 'webviewReady' });
+    }
+    const { request: pending } = await observer.wait(frame =>
+      frame.type === 'interaction' && frame.request && frame.request.id !== previous);
+    const wakes = approvalWakes(server);
+    assert.equal(wakes.length, index + 1);
+    assert.equal(wakes[index].target, owner);
+    assert.equal(wakes[index].text, `🤖 Managed worker approval pending. Next action: inspect --company inventory --goal stock --key worker --approval-id ${pending.id}`);
+    assert.equal(nativeAnswers().length, index);
+    assert.equal(pending.operation, undefined);
+    assert.equal(unrelated.frames.some(frame => JSON.stringify(frame).includes('Managed worker approval pending.')), false);
+    const lookup = { type: 'getPendingApproval', version: 1, ...operation, interactionId: pending.id };
+    const answer = { type: 'providerResponse', id: pending.id, response: { decision } };
+    for (const agentToken of [undefined, unrelatedToken]) {
+      assert.equal((await request(observer, { ...lookup, agentToken })).ok, false);
+      assert.notEqual((await request(observer, { ...answer, agentToken })).type, 'providerResponseAccepted');
+    }
+    const { approval } = await request(parent, lookup);
+    assert.match(approval.operation.command, index ? /follow-up\.test\.cjs/ : /stock\.test\.cjs/);
+    assert.equal(approval.operation.cwd, path.join(server.dir, 'inventory-tests'));
+    const authenticated = { ...answer, agentToken: operation.agentToken, approvalProof: approval.proof };
+    previous = pending.id;
+    assert.equal((await request(observer, authenticated)).type, 'providerResponseAccepted');
+    assert.notEqual((await request(observer, authenticated)).type, 'providerResponseAccepted');
+  }
+  await observer.wait(frame => frame.type === 'done');
+  await until(() => nativeAnswers().length === 2);
+  assert.deepEqual(nativeAnswers().map(({ id, decision }) => [id, decision]), [[941, 'accept'], [942, 'decline']]);
+  assert.equal(approvalWakes(server).length, 2);
+});
+
+for (const cancel of ['revoke', 'stop', 'resolve']) {
+  test(`A9 wake-up cancels a queued notice on ${cancel}`, async t => {
+    const { server, client, parent, request, operation, owner } = await fixture(t, true, undefined, true);
+    client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+    const { request: pending } = await client.wait(frame => frame.type === 'interaction' && frame.request);
+    const lookup = { type: 'getPendingApproval', version: 1, ...operation, interactionId: pending.id };
+    const { approval } = await request(parent, lookup);
+    assert.ok(approval);
+    if (cancel === 'revoke') {
+      const removed = await request(parent, { type: 'unlinkAgents', parent: owner, child: operation.sessionId,
+        kind: 'delegates', agentToken: operation.agentToken });
+      assert.equal(removed.ok, true);
+    } else if (cancel === 'stop') {
+      client.send({ type: 'stop' });
+      await client.wait(frame => frame.type === 'done' && frame.interrupted);
+    } else {
+      const accepted = await request(client, { type: 'providerResponse', id: pending.id, agentToken: operation.agentToken,
+        approvalProof: approval.proof, response: { decision: 'decline' } });
+      assert.equal(accepted.type, 'providerResponseAccepted');
+      await client.wait(frame => frame.type === 'done');
+    }
+    assert.equal((await request(parent, lookup)).ok, false);
+    await sleep(2300);
+    assert.deepEqual(approvalWakes(server), []);
+  });
+}
+
+test('A9 wake-up cannot submit under a grant replaced while the native send is pending', async t => {
+  const { server, client, parent, request, operation, owner } = await fixture(t, true, undefined, true);
+  const hold = marker(server, 'approval-admission-hold');
+  fs.writeFileSync(hold, '');
+  client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+  const { request: pending } = await client.wait(frame => frame.type === 'interaction' && frame.request);
+  const lookup = { type: 'getPendingApproval', version: 1, ...operation, interactionId: pending.id };
+  const original = (await request(parent, lookup)).approval;
+  assert.ok(original);
+  await until(() => fs.existsSync(marker(server, 'approval-admission-ready')));
+  const edge = { parent: owner, child: operation.sessionId, kind: 'delegates' };
+  assert.equal((await request(parent, { type: 'unlinkAgents', ...edge, agentToken: operation.agentToken })).ok, true);
+  const operator = await server.connect(server.dir, undefined, 'fixture-approved-operator');
+  assert.equal((await request(operator, { type: 'linkAgents', ...edge })).ok, true);
+  const current = (await request(parent, lookup)).approval;
+  assert.ok(current);
+  assert.notEqual(current.proof, original.proof);
+  fs.unlinkSync(hold);
+  await until(() => fs.existsSync(marker(server, 'approval-admission-returned')));
+  assert.deepEqual(approvalWakes(server), []);
+});
+
+for (const provider of ['claude', 'codex']) {
+  test(`A9 wake-up excludes ${provider} notice from capacity and manual retry`, async t => {
+    const setup = await fixture(t, true, undefined, true, provider);
+    const { server, client, parent, request, operation, owner } = setup;
+    await silenceOrdinaryReports(setup);
+    fs.writeFileSync(server.config, JSON.stringify({ watchdogEnabled: true, watchdogTimeout: 60,
+      errorRetryPatterns: 'Inventory capacity unavailable', errorRetryMaxRetries: 1, errorRetryDelay: 1 }));
+    fs.writeFileSync(path.join(server.dir, 'capacity-on-approval-notice'), '');
+    const start = parent.frames.length;
+    client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+    await until(() => approvalWakes(server).length === 1);
+    await parent.wait((frame) => parent.frames.indexOf(frame) >= start &&
+      (frame.errorRetry || frame.type === 'error'));
+    assert.equal((await request(parent, { type: 'unlinkAgents', parent: owner, child: operation.sessionId,
+      kind: 'delegates', agentToken: operation.agentToken })).ok, true);
+    await sleep(1400);
+    assert.equal(approvalWakes(server).length, 1, 'generic capacity retry must not replay the notice');
+    parent.send({ type: 'retry' });
+    await request(parent, { type: 'getSessionControl' });
+    await sleep(300);
+    assert.equal(approvalWakes(server).length, 1, 'manual retry must not replay the notice');
+    assert.equal(server.spawns.filter(frame => frame.type === 'nativeAnswer' && frame.decision).length, 0);
+
+    parent.send({ type: 'send', text: 'Verify ordinary capacity recovery' });
+    const ordinary = () => server.spawns.filter(frame => frame.type === 'ordinaryCapacityWrite').length;
+    await until(() => ordinary() === 2);
+    await parent.wait(frame => frame.errorRetry === true);
+    await until(() => parent.frames.filter(frame => frame.type === 'error').length >= 2);
+    parent.send({ type: 'retry' });
+    await until(() => ordinary() >= 3);
+  });
+}
+
+test('A9 wake-up excludes a stalled notice from the Claude watchdog', async t => {
+  const setup = await fixture(t, true, undefined, true);
+  const { server, client, parent } = setup;
+  await silenceOrdinaryReports(setup);
+  fs.writeFileSync(server.config, JSON.stringify({ watchdogEnabled: true, watchdogTimeout: 1,
+    watchdogAutoRetries: 1, watchdogRetryDelay: 1 }));
+  fs.writeFileSync(path.join(server.dir, 'stall-approval-notice'), '');
+  client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+  await until(() => approvalWakes(server).length === 1);
+  const watchdog = await parent.wait(frame => frame.type === 'retry_status' && (frame.timedOut || frame.autoRetry === 1), 9000);
+  await sleep(1300);
+  assert.equal(approvalWakes(server).length, 1);
+  assert.equal(watchdog.timedOut, true);
+  assert.equal(watchdog.autoRetry, 0);
+  assert.equal(server.spawns.filter(frame => frame.type === 'nativeAnswer' && frame.decision).length, 0);
+});
+
+function publishedWakes(socket) {
+  return socket.frames.filter(frame => (frame.type === 'message' ? frame.message.content :
+    frame.type === 'user_inject' ? frame.text : '')?.includes('Managed worker approval pending.'));
+}
+
+async function silenceOrdinaryReports({ parent, request, owner, operation }) {
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  const configured = await request(parent, { type: 'setAgentEdgePush', parent: owner, child: operation.sessionId,
+    kind: 'delegates', agentToken: operation.agentToken, expectedStoreRevision: snapshot.storeRevision,
+    push: { questions: false, errors: false, turnEnd: false, milestones: [] } });
+  assert.equal(configured.ok, true);
+}
+
+for (const active of [false, true]) {
+  for (const cancel of ['stop', 'revoke', 'regrant', 'resolve']) {
+    test(`A9 wake-up Codex ${active ? 'active' : 'idle'} native boundary rejects ${cancel}`, async t => {
+      const setup = await fixture(t, true, undefined, true, 'codex');
+      const { server, client, parent, request, operation, owner } = setup;
+      await silenceOrdinaryReports(setup);
+      if (active) {
+        parent.frames.length = 0;
+        parent.send({ type: 'send', text: 'Hold inventory' });
+        await parent.wait(frame => frame.type === 'text_chunk');
+        assert.equal((await request(parent, { type: 'getSessionControl' })).active, true);
+      }
+      const hold = marker(server, 'approval-write-hold');
+      fs.writeFileSync(hold, '');
+      client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+      const { request: pending } = await client.wait(frame => frame.type === 'interaction' && frame.request);
+      await until(() => fs.existsSync(marker(server, 'approval-write-ready')));
+      assert.equal(fs.readFileSync(marker(server, 'approval-write-ready'), 'utf8'), active ? 'turn/steer' : 'turn/start');
+      const edge = { parent: owner, child: operation.sessionId, kind: 'delegates' };
+      if (cancel === 'stop') {
+        client.send({ type: 'stop' });
+        await client.wait(frame => frame.type === 'done' && frame.interrupted);
+      } else if (cancel === 'resolve') {
+        const lookup = { type: 'getPendingApproval', version: 1, ...operation, interactionId: pending.id };
+        const { approval } = await request(parent, lookup);
+        const result = await request(client, { type: 'providerResponse', id: pending.id, agentToken: operation.agentToken,
+          approvalProof: approval.proof, response: { decision: 'decline' } });
+        assert.equal(result.type, 'providerResponseAccepted');
+        await client.wait(frame => frame.type === 'done' && !frame.interrupted);
+      } else {
+        assert.equal((await request(parent, { type: 'unlinkAgents', ...edge, agentToken: operation.agentToken })).ok, true);
+        if (cancel === 'regrant') {
+          const operator = await server.connect(server.dir, undefined, 'fixture-approved-operator');
+          assert.equal((await request(operator, { type: 'linkAgents', ...edge })).ok, true);
+        }
+      }
+      fs.unlinkSync(hold);
+      await until(() => fs.existsSync(marker(server, 'approval-write-returned')));
+      await request(parent, { type: 'getSessionControl' });
+      assert.deepEqual(approvalWakes(server), []);
+      assert.deepEqual(publishedWakes(parent), []);
+      const decisions = server.spawns.filter(frame => frame.type === 'nativeAnswer' && frame.decision);
+      assert.deepEqual(decisions.map(frame => frame.decision), cancel === 'resolve' ? ['decline'] : []);
+    });
+  }
+  for (const cancel of ['stop', 'revoke', 'regrant', 'resolve']) {
+    test(`A9 wake-up Claude ${active ? 'active' : 'idle'} stdin boundary rejects ${cancel}`, async t => {
+      const setup = await fixture(t, true, undefined, true);
+      const { server, client, parent, request, operation, owner } = setup;
+      await silenceOrdinaryReports(setup);
+      if (active) {
+        parent.frames.length = 0;
+        parent.send({ type: 'send', text: 'Hold inventory' });
+        await parent.wait(frame => frame.type === 'thinking_start');
+      }
+      fs.writeFileSync(marker(server, 'approval-claude-boundary'), JSON.stringify({ parent: owner, child: operation.sessionId, cancel }));
+      client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+      await until(() => fs.existsSync(marker(server, 'approval-claude-reached')));
+      await request(parent, { type: 'getSessionControl' });
+      assert.deepEqual(approvalWakes(server), []);
+      assert.deepEqual(publishedWakes(parent), []);
+      assert.equal(server.spawns.filter(frame => frame.type === 'nativeAnswer' && frame.decision).length, 0);
+    });
+  }
+}
+
+for (const provider of ['claude', 'codex']) {
+  test(`A9 wake-up ${provider} active native boundary admits a current notice once`, async t => {
+    const setup = await fixture(t, true, undefined, true, provider);
+    const { server, client, parent, owner } = setup;
+    await silenceOrdinaryReports(setup);
+    parent.frames.length = 0;
+    parent.send({ type: 'send', text: 'Hold inventory' });
+    await parent.wait(frame => frame.type === 'thinking_start');
+    client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+    const notice = await parent.wait(frame => frame.type === 'user_inject' && frame.text.includes('Managed worker approval pending.'), 5000);
+    await until(() => approvalWakes(server).length === 1);
+    assert.equal(approvalWakes(server)[0].target, owner);
+    assert.equal(approvalWakes(server)[0].text, notice.text);
+    assert.equal(publishedWakes(parent).length, 1);
+    assert.equal(server.spawns.filter(frame => frame.type === 'nativeAnswer' && frame.decision).length, 0);
+  });
+}
+
+async function productionCatalogTitle(server, request, sessionId) {
+  const observer = await server.connect();
+  const start = server.spawns.length;
+  const reads = () => server.spawns.slice(start).flatMap(frame =>
+    frame.type === 'productionCatalogTitles' ? frame.titles : []);
+  try {
+    assert.equal((await request(observer, { type: 'getAgentGraph', subscribe: true })).ok, true);
+    await until(() => reads().some(row => row.id === sessionId));
+    return reads().find(row => row.id === sessionId).title;
+  } finally {
+    await new Promise(resolve => { observer.ws.once('close', resolve); observer.ws.terminate(); });
+  }
+}
+
+for (const revoke of [true, false]) {
+  test(`A9 Codex catalog preserves an empty supervisor title for a ${revoke ? 'rejected' : 'current'} notice`, async t => {
+    const setup = await fixture(t, true, undefined, true, 'codex');
+    const { server, client, parent, request, operation, owner } = setup;
+    await silenceOrdinaryReports(setup);
+    const catalog = path.join(server.dir, 'argus-provider-sessions.json');
+    const records = JSON.parse(fs.readFileSync(catalog, 'utf8'));
+    records.find(row => row.id === owner).title = '';
+    fs.writeFileSync(catalog, JSON.stringify(records));
+    fs.writeFileSync(marker(server, 'production-codex-titles'), '');
+    assert.equal(await productionCatalogTitle(server, request, owner), '');
+
+    const hold = marker(server, 'approval-write-hold');
+    fs.writeFileSync(hold, '');
+    const start = parent.frames.length;
+    client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+    await until(() => fs.existsSync(marker(server, 'approval-write-ready')));
+    assert.equal(fs.readFileSync(marker(server, 'approval-write-ready'), 'utf8'), 'turn/start');
+    const preparedTitle = await productionCatalogTitle(server, request, owner);
+    if (revoke) {
+      const result = await request(parent, { type: 'unlinkAgents', parent: owner, child: operation.sessionId,
+        kind: 'delegates', agentToken: operation.agentToken });
+      assert.equal(result.ok, true);
+    }
+    fs.unlinkSync(hold);
+    await until(() => fs.existsSync(marker(server, 'approval-write-returned')));
+    if (!revoke) await parent.wait(frame => parent.frames.indexOf(frame) >= start && frame.type === 'done');
+    await request(parent, { type: 'getSessionControl' });
+    assert.equal(approvalWakes(server).length, Number(!revoke));
+    assert.equal(publishedWakes(parent).length, Number(!revoke));
+    if (!revoke) {
+      assert.equal(approvalWakes(server)[0].target, owner);
+      assert.equal(publishedWakes(parent)[0].message.content, approvalWakes(server)[0].text);
+    }
+    assert.equal(preparedTitle, '');
+    assert.equal(await productionCatalogTitle(server, request, owner), '');
+
+    const ordinary = 'Review the stocktake';
+    const ordinaryStart = parent.frames.length;
+    parent.send({ type: 'send', text: ordinary });
+    await parent.wait(frame => parent.frames.indexOf(frame) >= ordinaryStart && frame.type === 'done');
+    assert.equal(await productionCatalogTitle(server, request, owner), ordinary);
+  });
+}
+
+test('ordinary Claude watchdog retries its stalled ordinary input once through native stdin', async t => {
+  const setup = await fixture(t);
+  const { server, parent } = setup;
+  await silenceOrdinaryReports(setup);
+  fs.writeFileSync(server.config, JSON.stringify({ watchdogEnabled: true, watchdogTimeout: 1,
+    watchdogAutoRetries: 1, watchdogRetryDelay: 1 }));
+  const input = 'Test provider watchdog hold';
+  parent.send({ type: 'send', text: input });
+  await parent.wait(frame => frame.type === 'retry_status' && frame.autoRetry === 1 && !frame.timedOut, 12000);
+  await parent.wait(frame => frame.type === 'retry_status' && frame.autoRetry === 1 && frame.timedOut, 16000);
+  const writes = server.spawns.filter(frame => frame.type === 'ordinaryWatchdogWrite');
+  assert.deepEqual(writes.map(frame => frame.text), [input, input]);
+});
+
+const inventoryCommand = 'node --test inventory-history.test.cjs';
+function inventoryHistory(id, cwd) {
+  return {
+    id, role: 'assistant', content: '',
+    blocks: [{ type: 'tool', call: {
+      id: id + '-tool', kind: 'command', name: 'commandExecution', input: { command: inventoryCommand, cwd },
+    } }],
+  };
+}
+
+test('A9 discards delayed deep-link replay across a session switch and keeps the new pagination source', async t => {
+  const { server, client, operation } = await fixture(t, true, undefined, true);
+  const managed = operation.sessionId;
+  const ordinary = 'claude:' + randomUUID();
+  const cwd = path.join(server.dir, 'private-history-cwd');
+  fs.writeFileSync(marker(server, 'approval-history'), JSON.stringify({
+    delayed: managed,
+    [managed]: { initial: [inventoryHistory('stale-initial', cwd)], earlier: [inventoryHistory('stale-page', cwd)] },
+    [ordinary]: {
+      initial: [{ id: 'current-initial', role: 'assistant', content: 'Current inventory' }],
+      earlier: [{ id: 'current-page', role: 'assistant', content: 'Previous inventory' }],
+    },
+  }));
+  client.send({ type: 'send', text: 'Verify inventory batch', mode: 'plan' });
+  await client.wait(frame => frame.type === 'interaction' && frame.request);
+  fs.writeFileSync(marker(server, 'history-initial-hold'), '');
+  const viewer = await server.connect(server.dir, managed);
+  viewer.send({ type: 'webviewReady' });
+  await until(() => fs.existsSync(marker(server, 'history-initial-ready')));
+  viewer.send({ type: 'resumeSession', id: ordinary, selectionRequestId: 'inventory-switch' });
+  const selected = await viewer.wait(frame => frame.type === 'sessionLoaded' && frame.selectionRequestId === 'inventory-switch');
+  fs.unlinkSync(marker(server, 'history-initial-hold'));
+  await until(() => fs.existsSync(marker(server, 'history-initial-returned')));
+  viewer.send({ type: 'loadEarlier', id: ordinary, before: selected.before, revision: 1 });
+  const earlier = await viewer.wait(frame => frame.type === 'historyPage' && frame.revision === 1);
+  assert.equal(viewer.frames.filter(frame => frame.type === 'sessionLoaded').length, 1);
+  assert.deepEqual(earlier.messages.map(message => message.id), ['current-page']);
+  assert.equal(JSON.stringify(viewer.frames).includes(inventoryCommand), false);
+  assert.equal(JSON.stringify(viewer.frames).includes('private-history-cwd'), false);
+});
+
+test('A9 discards a pending provider page as soon as a new selection starts', async t => {
+  const { server, operation } = await fixture(t, true, undefined, true);
+  const managed = operation.sessionId;
+  const ordinary = 'claude:' + randomUUID();
+  const cwd = path.join(server.dir, 'private-history-cwd');
+  fs.writeFileSync(marker(server, 'approval-history'), JSON.stringify({
+    delayed: ordinary,
+    [managed]: { initial: [inventoryHistory('managed-initial', cwd)], earlier: [inventoryHistory('managed-page', cwd)] },
+    [ordinary]: { initial: [{ id: 'ordinary-initial', role: 'assistant', content: 'Current inventory' }] },
+  }));
+  const viewer = await server.connect();
+  viewer.send({ type: 'resumeSession', id: managed, selectionRequestId: 'managed-selection' });
+  const selected = await viewer.wait(frame => frame.type === 'sessionLoaded' && frame.selectionRequestId === 'managed-selection');
+  assert.equal(JSON.stringify(selected).includes(inventoryCommand), false);
+  assert.equal(JSON.stringify(selected).includes('private-history-cwd'), false);
+  fs.writeFileSync(marker(server, 'history-page-hold'), '');
+  viewer.send({ type: 'loadEarlier', id: managed, before: selected.before, revision: 1 });
+  await until(() => fs.existsSync(marker(server, 'history-page-ready')));
+  fs.writeFileSync(marker(server, 'history-initial-hold'), '');
+  viewer.send({ type: 'resumeSession', id: ordinary, selectionRequestId: 'ordinary-selection' });
+  await until(() => fs.existsSync(marker(server, 'history-initial-ready')));
+  fs.unlinkSync(marker(server, 'history-page-hold'));
+  await until(() => fs.existsSync(marker(server, 'history-page-returned')));
+  fs.unlinkSync(marker(server, 'history-initial-hold'));
+  await viewer.wait(frame => frame.type === 'sessionLoaded' && frame.selectionRequestId === 'ordinary-selection');
+  assert.equal(viewer.frames.some(frame => frame.type === 'historyPage' && frame.revision === 1), false);
+  viewer.send({ type: 'resumeSession', id: managed, selectionRequestId: 'managed-return' });
+  const reopened = await viewer.wait(frame => frame.type === 'sessionLoaded' && frame.selectionRequestId === 'managed-return');
+  viewer.send({ type: 'loadEarlier', id: managed, before: reopened.before, revision: 2 });
+  const page = await viewer.wait(frame => frame.type === 'historyPage' && frame.revision === 2);
+  assert.deepEqual(page.messages.map(message => message.id), ['managed-page']);
+  assert.deepEqual(page.messages[0].blocks[0].call.input, {});
+  assert.equal(JSON.stringify(page).includes(inventoryCommand), false);
+  assert.equal(JSON.stringify(page).includes('private-history-cwd'), false);
+});
+
+test('A9 projects native child history by the child identity after native parentage validation', async t => {
+  const { server, request, operation } = await fixture(t, true, undefined, true);
+  const viewer = await server.connect();
+  await request(viewer, { type: 'configureSession', providerId: 'codex', model: 'inventory-model', effort: 'low' });
+  viewer.send({ type: 'send', text: 'Prepare inventory' });
+  const parent = (await viewer.wait(frame => frame.type === 'sessionId')).id;
+  await viewer.wait(frame => frame.type === 'done');
+  const child = operation.sessionId.slice('codex:'.length);
+  const ordinaryChild = 'ordinary-child';
+  fs.writeFileSync(marker(server, 'native-child'), JSON.stringify({
+    parent: parent.slice('codex:'.length), child, ordinaryChild, command: inventoryCommand,
+    cwd: path.join(server.dir, 'private-history-cwd'),
+  }));
+  for (const childId of [child, ordinaryChild, 'unrelated-child']) {
+    viewer.send({ type: 'getSubagentThread', id: parent, childId });
+    const reply = await viewer.wait(frame => frame.type === 'subagentThread' && frame.childId === childId);
+    if (childId === 'unrelated-child') {
+      assert.match(reply.error, /not part of this conversation/);
+      continue;
+    }
+    assert.ok(reply.messages.some(message => message.blocks?.some(block => block.call?.name === 'commandExecution')));
+    assert.equal(JSON.stringify(reply).includes(inventoryCommand), childId === ordinaryChild);
+    assert.equal(JSON.stringify(reply).includes('private-history-cwd'), childId === ordinaryChild);
+  }
+});
+
+async function until(predicate) {
+  const end = Date.now() + 5000;
+  while (!predicate()) {
+    assert.ok(Date.now() < end, 'fixture reached the expected boundary');
+    await sleep(10);
+  }
+}
+function marker(server, name) {
+  return path.join(server.dir, 'detached-' + name);
+}
+function writes(server) {
+  const file = marker(server, 'writes');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').length : 0;
+}
+
+for (const [window, expected, count] of [
+  ['prepared', 'not-dispatched', 0],
+  ['intent', 'dispatch-unknown', 0],
+  ['lost-proof', 'dispatch-unknown', 1],
+  ['accepted', 'outcome-unknown', 1],
+  ['completed', 'terminal', 1],
+]) {
+  test('restart and authorized retry after ' + window, async t => {
+    const { server, parent, request, operation, owner } = await fixture(t);
+    const send = { ...operation, type: 'sendDetached', text: window === 'completed' ? 'Prepare inventory' : 'Hold inventory' };
+    if (window === 'prepared' || window === 'intent') {
+      fs.writeFileSync(marker(server, window === 'prepared' ? 'pause' : 'crash-before-write'), '');
+      parent.send({ ...send, requestId: randomUUID() });
+      await until(() => fs.existsSync(marker(server, window === 'prepared' ? 'ready' : 'intent')));
+    } else {
+      if (window === 'lost-proof') fs.writeFileSync(marker(server, 'drop-proof'), '');
+      const reply = await request(parent, send);
+      assert.ok(reply.ok, JSON.stringify(reply));
+      if (window === 'completed') await until(() => fs.existsSync(marker(server, 'terminal')));
+    }
+    assert.equal(writes(server), count);
+    await server.restart();
+    const restored = await server.connect(server.dir, owner);
+    restored.send({ type: 'resumeSession', id: owner });
+    await restored.wait(f => f.type === 'sessionLoaded');
+    restored.send({ type: 'send', text: 'Prepare inventory' });
+    await restored.wait(f => f.type === 'done');
+    await until(() => server.spawns.some(f => f.type === 'identity' && f.id === owner));
+    const newToken = server.spawns.find(f => f.type === 'identity' && f.id === owner).agentToken;
+    const lookup = { ...operation, type: 'getDetachedReceipt' };
+    assert.equal((await request(restored, lookup)).ok, false);
+    const recovered = await request(restored, { ...lookup, agentToken: newToken });
+    assert.equal(recovered.receipt?.status, expected, JSON.stringify(recovered));
+    if (window === 'completed') assert.equal(recovered.receipt.outcome, 'success');
+    assert.deepEqual((await request(restored, { ...send, agentToken: newToken })).receipt, recovered.receipt);
+    assert.equal(writes(server), count);
+  });
+}
+
+test('revocation during preparation denies native write and lookup', async t => {
+  const { server, parent, request, operation, owner } = await fixture(t);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const pending = request(parent, { ...operation, type: 'sendDetached', text: 'Hold inventory' });
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  assert.ok((await request(parent, { type: 'unlinkAgents', parent: owner, child: operation.sessionId, kind: 'delegates' })).ok);
+  fs.unlinkSync(marker(server, 'pause'));
+  assert.equal((await pending).ok, false);
+  assert.equal(writes(server), 0);
+  assert.equal((await request(parent, { ...operation, type: 'getDetachedReceipt' })).ok, false);
+});
+
+test('a pending provider approval remains reachable after detach', async t => {
+  const { parent, client, request, operation, server } = await fixture(t);
+  const send = { ...operation, type: 'sendDetached', text: 'Test detached approval' };
+  assert.equal((await request(parent, { ...send, autoApprove: true })).ok, false);
+  const response = await request(parent, send);
+  assert.ok(response.ok, JSON.stringify(response));
+  const interaction = (await client.wait(f => f.type === 'interaction' && f.request)).request;
+  assert.equal(interaction.kind, 'approval');
+  assert.equal((await request(parent, { ...operation, type: 'getDetachedReceipt' })).receipt.status, 'needs-input');
+  assert.equal((await request(parent, { ...send, operationId: randomUUID() })).ok, false);
+  const control = await request(client, { type: 'getSessionControl' });
+  assert.equal(control.pendingInteraction.id, interaction.id);
+  assert.equal(writes(server), 1);
+});
+
+test('only a matching native terminal event can settle the receipt', async t => {
+  const { parent, client, request, operation, server } = await fixture(t);
+  const send = { ...operation, type: 'sendDetached', text: 'Test detached unrelated completion' };
+  const proof = (await request(parent, send)).receipt;
+  assert.equal(proof.status, 'admitted');
+  const control = await request(client, { type: 'getSessionControl' });
+  assert.equal(control.activeTurnId, proof.turnId);
+  assert.equal((await request(parent, { ...operation, type: 'getDetachedReceipt' })).receipt.status, 'admitted');
+  client.send({ type: 'stop' });
+  await client.wait(f => f.type === 'done' && f.interrupted);
+  const failed = { ...send, operationId: randomUUID(), text: 'Test detached failure' };
+  assert.ok((await request(parent, failed)).ok);
+  const receipt = (await request(parent, { ...operation, operationId: failed.operationId, type: 'getDetachedReceipt' })).receipt;
+  assert.equal(receipt.status, 'terminal');
+  assert.equal(receipt.outcome, 'error');
+  assert.notEqual(receipt.turnId, proof.turnId);
+  assert.equal(writes(server), 2);
+});
+
+test('another controller reserving the worker during validation prevents start and steer', async t => {
+  const { server, parent, client, request, operation } = await fixture(t);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const send = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+  const pending = request(parent, send);
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  const reserved = await request(client, { type: 'reserveAgentTurn', company: operation.company,
+    goal: operation.goal, key: operation.key, agentToken: operation.agentToken });
+  assert.equal(reserved.ok, true);
+  fs.unlinkSync(marker(server, 'pause'));
+  await pending;
+  const lookup = await request(parent, { ...operation, type: 'getDetachedReceipt' });
+  assert.equal(lookup.receipt.status, 'refused');
+  assert.equal(writes(server), 0);
+  assert.equal(fs.existsSync(marker(server, 'steers')), false);
+});
+
+test('concurrent retries consume one caller operation and one native write', async t => {
+  const { server, parent, request, operation } = await fixture(t);
+  const send = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+  const results = await Promise.all(Array.from({length: 8}, () => request(parent, send)));
+  assert.ok(results.every(r => r.ok && r.receipt.operationId === operation.operationId));
+  assert.ok(results.some(r => r.receipt.status === 'admitted'));
+  assert.equal(writes(server), 1);
+  assert.equal(fs.existsSync(marker(server, 'steers')), false);
+  const lookup = { ...operation, type: 'getDetachedReceipt' };
+  assert.equal((await request(parent, { ...lookup, company:'other' })).ok, false);
+  assert.equal((await request(parent, { ...lookup, key:'other' })).ok, false);
+});
+
+test('a native completion arriving before the RPC reply is joined to its matching turn ID', async t => {
+  const { parent, request, operation, server } = await fixture(t);
+  const result = await request(parent, { ...operation, type: 'sendDetached', text: 'Test detached early completion' });
+  assert.equal(result.receipt.status, 'terminal');
+  assert.equal(result.receipt.outcome, 'success');
+  assert.ok(result.receipt.turnId);
+  assert.equal(writes(server), 1);
+});
+
+test('an ambiguous send suppresses automatic retry even for a configured retriable error', async t => {
+  const { server, parent, client, request, operation } = await fixture(t);
+  const settings = JSON.parse(fs.readFileSync(server.config, 'utf8'));
+  fs.writeFileSync(server.config, JSON.stringify({
+    ...settings, watchdogEnabled: true, errorRetryEnabled: true, errorRetryMaxRetries: 1,
+    errorRetryDelay: 1, errorRetryPatterns: 'Lost synthetic RPC acknowledgment',
+  }));
+  fs.writeFileSync(marker(server, 'count-attempts'), '');
+  fs.writeFileSync(marker(server, 'drop-proof'), '');
+  const send = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+  const result = await request(parent, send);
+  assert.equal(result.receipt?.status, 'dispatch-unknown');
+  assert.equal(result.receipt.turnId, null);
+  await sleep(1500);
+  assert.equal(client.frames.some(f => f.type === 'retry_status' && f.errorRetry), false);
+  assert.equal(fs.readFileSync(marker(server, 'attempts'), 'utf8'), 'start\n');
+  assert.deepEqual((await request(parent, send)).receipt, result.receipt);
+});
+
+for (const [text, expected] of [
+  ['Test retained completion', 'terminal'],
+  ['Test evicted completion', 'outcome-unknown'],
+]) {
+  test('bounded early completion history reports ' + expected, async t => {
+    const { parent, request, operation, server } = await fixture(t);
+    const send = { ...operation, type: 'sendDetached', text };
+    const receipt = (await request(parent, send)).receipt;
+    assert.equal(receipt.status, expected);
+    assert.ok(receipt.turnId);
+    assert.equal(receipt.outcome, expected === 'terminal' ? 'success' : null);
+    assert.deepEqual((await request(parent, send)).receipt, receipt);
+    assert.equal(writes(server), 1);
+  });
+}
+
+test('two live ordinary backends sharing a graph both refuse detached commands', async t => {
+  const { server, parent, operation, request } = await fixture(t, false);
+  const second = await privateQuestionServer({ graphFile: path.join(server.dir, 'graph.sqlite') });
+  t.after(() => second.close());
+  const other = await second.connect();
+  for (const socket of [parent, other]) {
+    socket.send({ type: 'getServerInfo' });
+    assert.equal((await socket.wait(f => f.type === 'serverInfo')).capabilities.agentGraph.detachedSend, undefined);
+    for (const type of ['sendDetached', 'getDetachedReceipt']) {
+      const reply = await request(socket, { ...operation, type, ...(type === 'sendDetached' && { text: 'Hold inventory' }) });
+      assert.equal(reply.error.code, 'detached_owner_unavailable');
+    }
+  }
+  assert.equal(writes(server), 0);
+});
+
+test('an assignment changed after selection is rejected before claim', async t => {
+  const { server, parent, operation, request } = await fixture(t);
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  const scope = snapshot.scopes.find(s => s.company === operation.company && s.goal === operation.goal);
+  scope.data.workers.worker.mode = 'full-access';
+  const update = await request(parent, { type: 'updateAgentScope', company: operation.company, goal: operation.goal,
+    expectedRevision: scope.revision, data: scope.data });
+  assert.ok(update.ok, JSON.stringify(update));
+  const result = await request(parent, { ...operation, type: 'sendDetached', text: 'Hold inventory' });
+  assert.equal(result.error?.code, 'detached_binding_changed');
+  assert.equal(writes(server), 0);
+  const { DatabaseSync } = require('node:sqlite');
+  const ledger = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'), { readOnly: true });
+  try { assert.equal(ledger.prepare('SELECT count(*) AS count FROM detached_send_v1').get().count, 0); }
+  finally { ledger.close(); }
+});
+
+test('same timestamp revoke and regrant cannot revive a prepared dispatch', async t => {
+  const { server, parent, operation, request, owner } = await fixture(t);
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  const original = snapshot.edges.find(e => e.to === operation.sessionId);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const pending = request(parent, { ...operation, type: 'sendDetached', text: 'Hold inventory' });
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  const relationship = { parent: owner, child: operation.sessionId, kind: original.kind };
+  try {
+    fs.writeFileSync(marker(server, 'grant-clock'), String(original.createdAt));
+    assert.ok((await request(parent, { ...relationship, type: 'unlinkAgents' })).ok);
+    const regrant = await request(parent, { ...relationship, type: 'linkAgents' });
+    assert.equal(regrant.edge.createdAt, original.createdAt);
+    assert.notEqual(regrant.edge.grantId, original.grantId);
+  } finally { fs.unlinkSync(marker(server, 'pause')); }
+  await pending;
+  assert.equal(writes(server), 0);
+});
+
+test('a fresh supervisor answers only the proven turn approval', async t => {
+  const { server, parent, operation, request, client } = await fixture(t);
+  const sent = await request(parent, { ...operation, type: 'sendDetached', text: 'Inspect approvals' });
+  assert.ok(sent.receipt?.turnId);
+  const fresh = await server.connect(server.dir, operation.sessionId);
+  const reservation = await request(fresh, { type: 'reserveAgentTurn', company: operation.company,
+    goal: operation.goal, key: operation.key, agentToken: operation.agentToken });
+  assert.ok(reservation.ok, JSON.stringify(reservation));
+  const control = await request(fresh, { type: 'getSessionControl', agentToken: operation.agentToken });
+  assert.equal(control.pendingInteraction?.operation?.command, 'current request');
+  assert.equal(client.frames.some(f => f.request?.operation?.command === 'obsolete request'), false);
+  const answer = { type: 'providerResponse', agentToken: operation.agentToken, id: control.pendingInteraction.id, response: { decision: 'accept' } };
+  const accepted = await request(fresh, answer);
+  assert.equal(accepted.type, 'providerResponseAccepted');
+  await until(() => fs.existsSync(marker(server, 'terminal')));
+  assert.equal((await request(parent, { ...operation, type: 'getDetachedReceipt' })).receipt.outcome, 'success');
+  assert.notEqual((await request(fresh, answer)).type, 'providerResponseAccepted');
+  const answers = server.spawns.filter(f => f.type === 'nativeAnswer');
+  assert.deepEqual(answers.map(f => [f.id, f.rejected, f.decision]), [[901, true, undefined], [902, false, 'accept']]);
+  assert.equal(writes(server), 1);
+});
+
+test('real receipt writer contention delays durable terminal publication without killing provider', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { server, parent, operation, client, request } = await fixture(t);
+  const send = { ...operation, type: 'sendDetached', text: 'Complete stocktake' };
+  const sent = (await request(parent, send)).receipt;
+  assert.equal(sent.status, 'admitted');
+  const lookup = { ...operation, type: 'getDetachedReceipt' };
+  const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'));
+  client.frames.length = 0;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    await sleep(2300);
+    const status = (await request(parent, lookup)).receipt;
+    assert.equal(status.status, 'terminal-persistence-pending');
+    assert.equal(client.frames.some(f => ['done', 'error'].includes(f.type)), false);
+  } finally { db.close(); }
+  await until(() => fs.existsSync(marker(server, 'terminal')));
+  const terminal = (await request(parent, lookup)).receipt;
+  assert.equal(terminal.outcome, 'success');
+  assert.equal(terminal.turnId, sent.turnId);
+  await client.wait(f => f.type === 'done');
+  assert.equal(client.frames.some(f => f.type === 'error'), false);
+  assert.equal(writes(server), 1);
+  const pid = server.spawns.filter(f => f.type === 'nativeStart').at(-1).pid;
+  client.frames.length = 0;
+  client.send({ type: 'send', text: 'Prepare inventory' });
+  await client.wait(f => f.type === 'done');
+  assert.equal(server.spawns.filter(f => f.type === 'nativeStart').at(-1).pid, pid);
+});
+
+for (const terminal of ['success', 'error', 'error without detail']) for (const interrupt of ['reject', 'silent']) {
+  test(`A6 Stop waits for locked ${terminal} receipt with ${interrupt} interrupt`, async t => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { server, parent, operation, client, request } = await fixture(t);
+    const outcome = terminal === 'success' ? 'success' : 'error';
+    const errorDetail = terminal === 'error without detail' ? null : 'Inventory terminal failure';
+    fs.writeFileSync(server.config, JSON.stringify({ watchdogEnabled: true, errorRetryDelay: 1,
+      errorRetryPatterns: 'Inventory terminal failure|Inventory interrupt refused|Provider turn failed' }));
+    const send = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+    const sent = (await request(parent, send)).receipt;
+    assert.equal(sent.status, 'admitted');
+    const lookup = { ...operation, type: 'getDetachedReceipt' };
+    const watch = { type: 'watchSession', sessionId: operation.sessionId };
+    const initialJournal = await request(parent, watch);
+    assert.equal(initialJournal.ok, true);
+    const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'));
+    fs.writeFileSync(marker(server, 'stop-race'), JSON.stringify({ outcome, errorDetail, interrupt }));
+    client.frames.length = 0;
+    const nativeStarts = () => server.spawns.filter(frame => frame.type === 'nativeStart').length;
+    await until(() => nativeStarts() >= 2);
+    const startsBeforeStop = nativeStarts();
+    let stopped, premature;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const requestId = randomUUID();
+      client.send({ type: 'stop', requestId });
+      stopped = () => client.wait(frame => frame.type === 'sessionStopAccepted' && frame.requestId === requestId, 2000);
+      await until(() => fs.existsSync(marker(server, 'stop-race-interrupts')));
+      // The silent fixture reports its terminal partway into Stop's budget. Hold
+      // the lock across the fallback while leaving time for bounded storage retry.
+      await sleep(interrupt === 'silent' ? 5200 : 1350);
+      premature = client.frames.filter(frame => ['done', 'error', 'retry_status', 'sessionStopAccepted'].includes(frame.type))
+        .map(frame => ({ type: frame.type, interrupted: frame.interrupted }));
+      assert.equal(db.prepare('SELECT status FROM detached_send_v1 WHERE operation = ?').get(operation.operationId).status, 'admitted');
+    } finally { db.close(); }
+    await until(() => fs.existsSync(marker(server, 'terminal')));
+    const result = (await request(parent, lookup)).receipt;
+    assert.equal(result.status, 'terminal');
+    assert.equal(result.turnId, sent.turnId);
+    assert.equal(result.outcome, outcome);
+    assert.deepEqual(premature, [], `terminal publication and Stop acceptance must wait for durable ${outcome}`);
+    await client.wait(frame => frame.type === 'done', 4000);
+    await stopped();
+    const journal = await request(parent, { ...watch, since: initialJournal.next });
+    assert.equal(journal.ok, true);
+    assert.deepEqual(journal.events.filter(event => event.kind === 'end').map(event => event.data.outcome), [result.outcome]);
+    const errorText = errorDetail ?? 'Provider turn failed';
+    const journalTerminal = journal.events.filter(event => ['error', 'end'].includes(event.kind));
+    assert.deepEqual(journalTerminal.map(event => event.kind), outcome === 'error' ? ['error', 'end'] : ['end']);
+    if (outcome === 'error') assert.equal(journalTerminal[0].data.text, errorText);
+    assert.deepEqual(client.frames.filter(frame => frame.type === 'done').map(frame => frame.interrupted), [false]);
+    assert.deepEqual(client.frames.filter(frame => frame.type === 'error').map(frame => frame.text), outcome === 'error' ? [errorText] : []);
+    assert.deepEqual((await request(parent, send)).receipt, result);
+    await sleep(1100);
+    assert.equal(client.frames.some(frame => frame.type === 'retry_status'), false);
+    assert.equal(writes(server), 1);
+    assert.equal(nativeStarts(), startsBeforeStop);
+    assert.equal(fs.readFileSync(marker(server, 'stop-race-interrupts'), 'utf8'), 'interrupt\n');
+  });
+}
+
+test('a paused exclusive writer rejects a second backend with a different runtime home', async t => {
+  const { server, parent, operation, request } = await fixture(t);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const send = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+  const pending = request(parent, send);
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  const graphFile = path.join(server.dir, 'graph.sqlite');
+  try {
+    await assert.rejects(privateQuestionServer({ graphFile, detachedOwner: true }).then(peer => peer.close()), /detached_owner_identity_changed/);
+    await assert.rejects(privateQuestionServer({ graphFile }).then(peer => peer.close()), /graph_runtime_protected/);
+    const current = await request(parent, { ...operation, type: 'getDetachedReceipt' });
+    assert.equal(current.receipt.status, 'prepared');
+    assert.equal((await request(parent, send)).receipt.status, 'prepared');
+  } finally { fs.unlinkSync(marker(server, 'pause')); }
+  assert.equal((await pending).receipt.status, 'admitted');
+  assert.equal(writes(server), 1);
+});
+
+test('caller must bind the observed store, mode and grant even at the current scope revision', async t => {
+  const { server, parent, operation, request } = await fixture(t);
+  const send = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+  const changes = [{ expectedStoreId: randomUUID() }, { expectedMode: 'plan' }, { observedGrants: [randomUUID()] }];
+  for (const change of changes) {
+    assert.equal((await request(parent, { ...send, ...change })).error?.code, 'detached_binding_changed');
+  }
+  assert.equal(writes(server), 0);
+  const admitted = (await request(parent, send)).receipt;
+  assert.ok(admitted.turnId);
+  for (const change of [...changes, { expectedRevision: operation.expectedRevision - 1 }]) {
+    assert.equal((await request(parent, { ...send, ...change })).ok, false);
+  }
+  assert.deepEqual((await request(parent, send)).receipt, admitted);
+  assert.equal(writes(server), 1);
+});
+
+test('terminal storage retry exhaustion remains visible without a false success or provider error', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { server, parent, operation, client, request } = await fixture(t);
+  const send = { ...operation, type: 'sendDetached', text: 'Complete stocktake' };
+  const sent = (await request(parent, send)).receipt;
+  client.frames.length = 0;
+  const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'));
+  let receipt;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const deadline = Date.now() + 9000;
+    do {
+      await sleep(120);
+      receipt = (await request(parent, { ...operation, type: 'getDetachedReceipt' })).receipt;
+    } while (receipt.status !== 'terminal-persistence-failed' && Date.now() < deadline);
+  } finally { db.close(); }
+  assert.equal(receipt.status, 'terminal-persistence-failed');
+  assert.equal(receipt.turnId, sent.turnId);
+  assert.equal(client.frames.some(f => f.type === 'error' || f.type === 'done'), false);
+  assert.equal(writes(server), 1);
+});
+
+test('an existing streaming graph is ineligible for automatic ownership conversion', async t => {
+  const { server } = await fixture(t, false);
+  const file = path.join(server.dir, 'graph.sqlite');
+  // A different runtime home can acquire its own legacy lease while the first backend lives.
+  const second = await privateQuestionServer({ graphFile: file, detachedOwner: true,
+    providerPreload: path.join(__dirname, 'fixtures/delivery-spawn.cjs') });
+  t.after(() => second.close());
+  const socket = await second.connect();
+  socket.send({ type: 'getServerInfo' });
+  assert.equal((await socket.wait(f => f.type === 'serverInfo')).capabilities.agentGraph.detachedSend, undefined);
+  socket.send({ type: 'send', text: 'Prepare inventory' });
+  await socket.wait(f => f.type === 'done');
+  assert.equal(fs.existsSync(file + '.owner-anchor'), false);
+});
+
+test('losing the physical lease anchor withdraws capability and fences an already prepared send', async t => {
+  const { server, parent, operation, request } = await fixture(t);
+  const anchor = path.join(server.dir, 'graph.sqlite.owner-anchor');
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const pending = request(parent, { ...operation, type: 'sendDetached', text: 'Hold inventory' });
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  fs.unlinkSync(anchor);
+  fs.writeFileSync(anchor, 'replacement');
+  fs.unlinkSync(marker(server, 'pause'));
+  assert.equal((await pending).ok, false);
+  const observer = await server.connect();
+  observer.send({ type: 'getServerInfo' });
+  assert.equal((await observer.wait(f => f.type === 'serverInfo')).capabilities.agentGraph.detachedSend, undefined);
+  assert.equal((await request(parent, { ...operation, type: 'getDetachedReceipt' })).error.code, 'detached_owner_unavailable');
+  assert.equal(writes(server), 0);
+});
+
+test('correlated terminal evidence outlives the native provider during a storage retry', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { server, parent, operation, client, request } = await fixture(t);
+  const sent = (await request(parent, { ...operation, type: 'sendDetached', text: 'Complete then disconnect' })).receipt;
+  const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'));
+  client.frames.length = 0;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    await sleep(900);
+    assert.equal(client.frames.some(f => f.type === 'done' || f.type === 'error'), false);
+  } finally { db.close(); }
+  await until(() => fs.existsSync(marker(server, 'terminal')));
+  const receipt = (await request(parent, { ...operation, type: 'getDetachedReceipt' })).receipt;
+  assert.equal(receipt.turnId, sent.turnId);
+  assert.equal(receipt.outcome, 'success');
+  assert.equal(writes(server), 1);
+});
+
+async function capability(socket) {
+  socket.send({ type: 'getServerInfo' });
+  return (await socket.wait(f => f.type === 'serverInfo')).capabilities.agentGraph.detachedSend;
+}
+
+for (const protectedBefore of [false, true]) {
+  test('v1 activation preserves the original protection and streaming binding (' + protectedBefore + ')', async t => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { server, operation, request } = await fixture(t, false);
+    const file = path.join(server.dir, 'graph.sqlite');
+    const markerRow = () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        return db.prepare("SELECT 1 FROM sqlite_schema WHERE name='graph_runtime_mode'").get() !== undefined;
+      } finally { db.close(); }
+    };
+    if (protectedBefore) await server.restart({ exclusive: true });
+    const before = fs.readFileSync(file);
+    assert.equal(markerRow(), protectedBefore);
+
+    await server.restart({ detachedOwner: true, exclusive: true });
+    assert.equal(await capability(await server.connect()), undefined);
+    assert.equal(markerRow(), protectedBefore);
+    assert.equal(fs.existsSync(file + '.owner-anchor'), false);
+    assert.equal(fs.existsSync(file + '.detached.sqlite'), false);
+    assert.deepEqual(fs.readFileSync(file), before);
+
+    if (protectedBefore) {
+      await assert.rejects(server.restart({ detachedOwner: false, exclusive: false }), /graph_runtime_protected/);
+    }
+    await server.restart({ detachedOwner: false, exclusive: protectedBefore });
+    const worker = await server.connect(server.dir, operation.sessionId);
+    const { snapshot } = await request(worker, { type: 'getAgentGraph' });
+    assert.equal(snapshot.storeId, operation.expectedStoreId);
+    assert.equal(snapshot.scopes.find(s => s.goal === operation.goal).data.workers.worker.sessionId, operation.sessionId);
+    assert.ok(snapshot.edges.some(e => e.to === operation.sessionId && e.kind === 'delegates'));
+    worker.send({ type: 'resumeSession', id: operation.sessionId });
+    await worker.wait(f => f.type === 'sessionLoaded');
+    worker.send({ type: 'send', text: 'Prepare inventory' });
+    await worker.wait(f => f.type === 'done');
+    assert.equal((await request(worker, { type: 'getSessionControl' })).sessionId, operation.sessionId);
+  });
+}
+
+async function restoreSupervisor(server, owner) {
+  const socket = await server.connect(server.dir, owner);
+  socket.send({ type: 'resumeSession', id: owner });
+  await socket.wait(f => f.type === 'sessionLoaded');
+  socket.send({ type: 'send', text: 'Prepare inventory' });
+  await socket.wait(f => f.type === 'done');
+  await until(() => server.spawns.some(f => f.type === 'identity' && f.id === owner));
+  return { socket, agentToken: server.spawns.find(f => f.type === 'identity' && f.id === owner).agentToken };
+}
+
+for (const loss of ['deleted', 'replaced']) {
+  test('detached receipt ledger ' + loss + ' after stop cannot replay a past operation', async t => {
+    const { server, parent, operation, request, owner } = await fixture(t);
+    const send = { ...operation, type: 'sendDetached', text: 'Prepare inventory' };
+    await request(parent, send);
+    await until(() => fs.existsSync(marker(server, 'terminal')));
+    assert.equal(writes(server), 1);
+    await server.stop();
+    const ledger = path.join(server.dir, 'graph.sqlite.detached.sqlite');
+    if (loss === 'replaced') {
+      fs.renameSync(ledger, ledger + '.old');
+      // Preserve the valid schema and identity metadata, while replacing history.
+      fs.copyFileSync(ledger + '.old', ledger);
+      const { DatabaseSync } = require('node:sqlite');
+      const stale = new DatabaseSync(ledger);
+      try { stale.exec('DELETE FROM detached_send_v1'); } finally { stale.close(); }
+    } else fs.unlinkSync(ledger);
+
+    await server.restart();
+    const { socket, agentToken } = await restoreSupervisor(server, owner);
+    const replay = await request(socket, { ...send, agentToken });
+    assert.equal(writes(server), 1, 'no extra native start for the same operation');
+    assert.equal(replay.error?.code, 'detached_owner_unavailable');
+    assert.equal(await capability(socket), undefined);
+    assert.equal((await request(socket, { ...operation, agentToken, type: 'getDetachedReceipt' })).error?.code, 'detached_owner_unavailable');
+    if (loss === 'deleted') assert.equal(fs.existsSync(ledger), false);
+  });
+}
+
+test('a fresh v2 owner provisions the empty ledger before capability and keeps it across restart', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { server, operation, request, owner } = await fixture(t);
+  const ledger = path.join(server.dir, 'graph.sqlite.detached.sqlite');
+  function contents() {
+    const db = new DatabaseSync(ledger, { readOnly: true });
+    try {
+      return { id: db.prepare('SELECT id FROM detached_ledger').get().id,
+        count: db.prepare('SELECT count(*) AS count FROM detached_send_v1').get().count };
+    } finally { db.close(); }
+  }
+  const before = contents();
+  assert.ok(before.id);
+  assert.equal(before.count, 0);
+  await server.restart();
+  assert.deepEqual(contents(), before);
+  const { socket, agentToken } = await restoreSupervisor(server, owner);
+  assert.equal(await capability(socket), 2);
+  const send = { ...operation, agentToken, type: 'sendDetached', text: 'Prepare inventory' };
+  const admitted = await request(socket, send);
+  assert.ok(admitted.receipt?.turnId);
+  await until(() => fs.existsSync(marker(server, 'terminal')));
+  const replay = await request(socket, send);
+  assert.equal(replay.receipt.turnId, admitted.receipt.turnId);
+  assert.equal(replay.receipt.outcome, 'success');
+  assert.deepEqual(contents(), { id: before.id, count: 1 });
+  assert.equal(writes(server), 1);
+});
+
+test('a ledger removed while a request is prepared fences native dispatch and capability', async t => {
+  const { server, parent, operation, request } = await fixture(t);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const pending = request(parent, { ...operation, type: 'sendDetached', text: 'Hold inventory' });
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  const ledger = path.join(server.dir, 'graph.sqlite.detached.sqlite');
+  fs.unlinkSync(ledger);
+  fs.unlinkSync(marker(server, 'pause'));
+  assert.equal((await pending).ok, false);
+  assert.equal(await capability(parent), undefined);
+  assert.equal(fs.existsSync(ledger), false);
+  assert.equal(writes(server), 0);
+});
+
+test('startup recovers a hot receipt journal left by a killed SQLite writer', { timeout: 15000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { DatabaseSync } = require('node:sqlite');
+  const { server, parent, operation, request, owner } = await fixture(t);
+  const send = { ...operation, type: 'sendDetached', text: 'Prepare inventory' };
+  assert.ok((await request(parent, send)).receipt?.turnId);
+  await until(() => fs.existsSync(marker(server, 'terminal')));
+  const lookup = { ...operation, type: 'getDetachedReceipt' };
+  const original = (await request(parent, lookup)).receipt;
+  assert.equal(original.outcome, 'success');
+  const ledger = path.join(server.dir, 'graph.sqlite.detached.sqlite');
+  const readLedgerId = () => {
+    const db = new DatabaseSync(ledger, { readOnly: true });
+    try { return db.prepare('SELECT id FROM detached_ledger').get().id; }
+    finally { db.close(); }
+  };
+  const ledgerId = readLedgerId();
+  const before = fs.statSync(ledger, { bigint: true });
+  await server.stop();
+
+  // Spill dirty pages before the crash so SQLite must undo an uncommitted change.
+  const writer = spawn(process.execPath, ['-e', `
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('PRAGMA cache_size=1; PRAGMA cache_spill=ON; BEGIN IMMEDIATE');
+    db.exec("UPDATE detached_ledger SET id='uncommitted'; DELETE FROM detached_send_v1");
+    db.exec('CREATE TABLE spill (value BLOB)');
+    db.exec('WITH RECURSIVE pages(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM pages WHERE n<32) INSERT INTO spill SELECT randomblob(4096) FROM pages');
+    process.send('spilled');
+    setInterval(() => {}, 1000);
+  `, ledger], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
+  const exited = once(writer, 'exit');
+  try {
+    const [status] = await Promise.race([
+      once(writer, 'message', { signal: AbortSignal.timeout(3000) }),
+      exited.then(() => { throw Error('SQLite writer exited before the crash boundary'); }),
+    ]);
+    assert.equal(status, 'spilled');
+    assert.equal(writer.kill('SIGKILL'), true);
+  } finally {
+    if (writer.exitCode === null && writer.signalCode === null) writer.kill('SIGKILL');
+    await exited;
+  }
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
+
+  const journal = ledger + '-journal';
+  assert.equal(fs.readFileSync(journal).subarray(0, 8).toString('hex'), 'd9d505f920a163d7');
+  assert.throws(readLedgerId, error => error.errcode === 776);
+  assert.equal(writes(server), 1);
+
+  await server.restart();
+  const { socket, agentToken } = await restoreSupervisor(server, owner);
+  assert.equal(await capability(socket), 2);
+  assert.equal(fs.existsSync(journal), false);
+  assert.equal(readLedgerId(), ledgerId);
+  const after = fs.statSync(ledger, { bigint: true });
+  assert.deepEqual([after.dev, after.ino], [before.dev, before.ino]);
+  assert.deepEqual((await request(socket, { ...lookup, agentToken })).receipt, original);
+  assert.deepEqual((await request(socket, { ...send, agentToken })).receipt, original);
+  assert.equal(writes(server), 1);
+});
+
+test('startup with a locked receipt ledger keeps detach off until a clean restart', { timeout: 15000 }, async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { server } = await fixture(t);
+  const ledger = path.join(server.dir, 'graph.sqlite.detached.sqlite');
+  await server.stop();
+  const writer = new DatabaseSync(ledger);
+  try {
+    writer.exec('BEGIN EXCLUSIVE');
+    // The fixture's bounded startup still succeeds with a live SQLite writer.
+    await server.restart();
+    assert.equal(await capability(await server.connect()), undefined);
+  } finally { writer.close(); }
+  assert.equal(await capability(await server.connect()), undefined);
+  await server.restart();
+  assert.equal(await capability(await server.connect()), 2);
+});
+
+test('A3 queues behind a busy streaming turn and dispatches FIFO with exact replay', async t => {
+  const { server, parent, client, operation, request } = await fixture(t);
+  client.send({ type: 'send', text: 'Complete stocktake' });
+  const after = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  await until(() => client.frames.filter(f => f.type === 'thinking_start').length >= 2);
+  await sleep(100);
+  const first = await request(parent, after);
+  assert.equal(first.receipt?.status, 'queued', JSON.stringify(first));
+  assert.deepEqual((await request(parent, after)).receipt, first.receipt);
+  const second = { ...after, operationId: randomUUID() };
+  assert.equal((await request(parent, second)).receipt.status, 'queued');
+  assert.equal(writes(server), 0);
+  await until(() => writes(server) === 2);
+  const lookup = input => request(parent, { ...input, text: undefined, type: 'getDetachedReceipt' });
+  await until(() => client.frames.filter(f => f.type === 'done').length >= 4);
+  assert.equal((await lookup(after)).receipt.outcome, 'success');
+  assert.equal((await lookup(second)).receipt.outcome, 'success');
+  assert.equal(fs.existsSync(marker(server, 'steers')), false);
+});
+
+function queueState(server, operation) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'), { readOnly: true });
+  try { return db.prepare('SELECT state, text IS NULL AS erased, evidence, seq FROM detached_idle WHERE operation=?').get(operation); }
+  finally { db.close(); }
+}
+
+async function beginStreaming(client, text) {
+  client.frames.length = 0;
+  client.send({ type: 'send', text });
+  await client.wait(f => f.type === 'text_chunk' || f.type === 'interaction' && f.request);
+  await sleep(30);
+}
+
+for (const reason of ['stop', 'failure', 'grant', 'mode']) {
+  test('A3 clears queued payload on ' + reason, async t => {
+    const { server, parent, client, operation, request, owner } = await fixture(t);
+    await beginStreaming(client, reason === 'failure' ? 'Fail stocktake' : 'Hold inventory');
+    const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+    assert.equal((await request(parent, send)).receipt.status, 'queued');
+    if (reason === 'stop') {
+      assert.equal((await request(client, { type: 'stop' })).type, 'sessionStopAccepted');
+    } else if (reason === 'grant') {
+      const relationship = { parent: owner, child: operation.sessionId, kind: 'delegates' };
+      assert.ok((await request(parent, { ...relationship, type: 'unlinkAgents' })).ok);
+      assert.ok((await request(parent, { ...relationship, type: 'linkAgents' })).ok);
+    } else if (reason === 'mode') {
+      const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+      const scope = snapshot.scopes.find(s => s.goal === operation.goal);
+      scope.data.workers.worker.mode = 'full-access';
+      assert.ok((await request(parent, { type: 'updateAgentScope', company: operation.company, goal: operation.goal,
+        expectedRevision: scope.revision, data: scope.data })).ok);
+    }
+    await until(() => queueState(server, operation.operationId)?.state === 'cancelled');
+    assert.equal(queueState(server, operation.operationId).erased, 1);
+    assert.equal(writes(server), 0);
+  });
+}
+
+test('A3 waits for the existing approval and exact successful completion', async t => {
+  const { server, parent, client, operation, request } = await fixture(t);
+  await beginStreaming(client, 'Test detached approval');
+  const prompt = await client.wait(f => f.type === 'interaction' && f.request);
+  const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  assert.equal((await request(parent, send)).receipt.status, 'queued');
+  await sleep(150);
+  assert.equal(writes(server), 0);
+  const answer = await request(client, { type: 'providerResponse', id: prompt.request.id, response: { decision: 'accept' } });
+  assert.equal(answer.type, 'providerResponseAccepted');
+  await until(() => writes(server) === 1);
+  assert.equal(queueState(server, operation.operationId).erased, 1);
+});
+
+test('A3 quota allows exact replay and rejects overflow before creating a receipt', async t => {
+  const { server, parent, client, operation, request } = await fixture(t, true, { TARGET_COUNT: 1, TARGET_BYTES: 40 });
+  await beginStreaming(client, 'Hold inventory');
+  const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  assert.equal((await request(parent, { ...send, text: 'Inspect the staged inventory manifest before recording the result' })).error.code, 'idle_queue_full');
+  const first = (await request(parent, send)).receipt;
+  assert.equal(first.status, 'queued');
+  assert.deepEqual((await request(parent, send)).receipt, first);
+  assert.equal((await request(parent, { ...send, text: 'Review inventory' })).error.code, 'receipt_payload_conflict');
+  assert.equal((await request(parent, { ...send, type: 'sendDetached' })).error.code, 'receipt_payload_conflict');
+  const other = randomUUID();
+  assert.equal((await request(parent, { ...send, operationId: other })).error.code, 'idle_queue_full');
+  assert.equal((await request(parent, { ...operation, operationId: other, type: 'getDetachedReceipt' })).error.code, 'receipt_unavailable');
+  assert.equal(queueState(server, other), undefined);
+});
+
+test('A3 restart waits for exact authenticated re-arm and durable success', async t => {
+  const { server, parent, client, operation, request, owner } = await fixture(t);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  await beginStreaming(client, 'Complete stocktake');
+  const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  assert.equal((await request(parent, send)).receipt.status, 'queued');
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  assert.equal(queueState(server, operation.operationId).evidence, 'success');
+  await server.restart();
+  fs.unlinkSync(marker(server, 'pause'));
+  const { socket, agentToken } = await restoreSupervisor(server, owner);
+  await sleep(150);
+  assert.equal(writes(server), 0);
+  assert.equal((await request(socket, send)).ok, false);
+  assert.equal((await request(socket, { ...operation, agentToken, type: 'getDetachedReceipt' })).receipt.status, 'queued');
+  assert.equal((await request(socket, { ...send, agentToken })).receipt.status, 'queued');
+  await until(() => writes(server) === 1);
+  assert.equal(queueState(server, operation.operationId).erased, 1);
+});
+
+test('A3 holds an unproved predecessor across restart until expiry', async t => {
+  const { server, parent, client, operation, request, owner } = await fixture(t, true, { TTL_SECONDS: 3 });
+  await beginStreaming(client, 'Hold inventory');
+  const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  assert.equal((await request(parent, send)).receipt.status, 'queued');
+  await server.restart();
+  const { socket, agentToken } = await restoreSupervisor(server, owner);
+  assert.equal((await request(socket, { ...send, agentToken })).receipt.status, 'queued');
+  await until(() => queueState(server, operation.operationId).state === 'expired');
+  assert.equal(queueState(server, operation.operationId).erased, 1);
+  assert.equal(writes(server), 0);
+});
+
+test('A3 loses a pre-native race to a normal manual send', async t => {
+  const { server, parent, client, operation, request } = await fixture(t);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  assert.equal((await request(parent, send)).receipt.status, 'queued');
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  const before = server.spawns.filter(f => f.type === 'nativeStart').length;
+  client.send({ type: 'send', text: 'Hold inventory' });
+  await sleep(100);
+  fs.unlinkSync(marker(server, 'pause'));
+  await until(() => server.spawns.filter(f => f.type === 'nativeStart').length === before + 1);
+  assert.equal(writes(server), 0);
+  assert.equal(fs.existsSync(marker(server, 'steers')), false);
+  assert.equal(queueState(server, operation.operationId).state, 'cancelled');
+  assert.equal(queueState(server, operation.operationId).erased, 1);
+});
+
+test('A3 ledger loss pauses a prepared queue head', async t => {
+  const { server, parent, operation, request } = await fixture(t);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  assert.equal((await request(parent, send)).receipt.status, 'queued');
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  const ledger = path.join(server.dir, 'graph.sqlite.detached.sqlite');
+  fs.renameSync(ledger, ledger + '.held');
+  fs.unlinkSync(marker(server, 'pause'));
+  await sleep(1200);
+  assert.equal(writes(server), 0);
+  parent.send({ type: 'getServerInfo' });
+  assert.equal((await parent.wait(f => f.type === 'serverInfo')).capabilities.agentGraph.sendWhenIdle, undefined);
+  assert.equal((await request(parent, send)).error.code, 'detached_owner_unavailable');
+  assert.equal(fs.existsSync(ledger), false);
+});
+
+test('A3 dispatch uncertainty never retries a queued operation', async t => {
+  const { server, parent, operation, request, owner } = await fixture(t);
+  fs.writeFileSync(marker(server, 'drop-proof'), '');
+  const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  assert.equal((await request(parent, send)).receipt.status, 'queued');
+  await until(() => writes(server) === 1);
+  await server.restart();
+  const { socket, agentToken } = await restoreSupervisor(server, owner);
+  assert.equal((await request(socket, { ...send, agentToken })).receipt.status, 'dispatch-unknown');
+  assert.equal(queueState(server, operation.operationId).erased, 1);
+  assert.equal(writes(server), 1);
+});
+
+test('A3 conservatively holds a completed predecessor with a persistent async question', async t => {
+  const { server, parent, client, operation, request, owner } = await fixture(t);
+  await beginStreaming(client, 'Question before closing stocktake');
+  const send = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' };
+  assert.equal((await request(parent, send)).receipt.status, 'queued');
+  await client.wait(f => f.type === 'interaction' && f.request?.async);
+  await client.wait(f => f.type === 'done');
+  assert.equal(queueState(server, operation.operationId).evidence, null);
+  assert.equal(writes(server), 0);
+  await server.restart();
+  const { socket, agentToken } = await restoreSupervisor(server, owner);
+  assert.equal((await request(socket, { ...send, agentToken })).receipt.status, 'queued');
+  await sleep(1250);
+  assert.equal(writes(server), 0);
+});
+
+test('A3 stop remains durable while its ledger is unavailable', async t => {
+  const { server, parent, client, operation, request } = await fixture(t);
+  fs.writeFileSync(marker(server, 'pause'), '');
+  assert.equal((await request(parent, { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory' })).receipt.status, 'queued');
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  const ledger = path.join(server.dir, 'graph.sqlite.detached.sqlite');
+  fs.renameSync(ledger, ledger + '.held');
+  fs.unlinkSync(marker(server, 'pause'));
+  assert.equal((await request(client, { type: 'stop' })).type, 'sessionStopAccepted');
+  // Ordinary manual input clears userStopped before the scheduler can read its old row.
+  client.frames.length = 0;
+  client.send({ type: 'send', text: 'Prepare inventory' });
+  await client.wait(f => f.type === 'done');
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  const worker = snapshot.nodes.find(node => node.id === operation.sessionId);
+  assert.equal(worker.userStopped, false);
+  assert.equal(worker.stopGeneration, 1);
+  fs.renameSync(ledger + '.held', ledger);
+  await until(() => queueState(server, operation.operationId).state === 'cancelled');
+  assert.equal(queueState(server, operation.operationId).erased, 1);
+  assert.equal(writes(server), 0);
+});
+
+for (const barrier of ['anchor', 'receipt lock']) {
+  test('A3 review durable cancellation under ' + barrier, async t => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { server, parent, client, operation, request, owner } = await fixture(t);
+    const send = { ...operation, type: 'sendWhenIdle', text: 'Inspect pending inventory' };
+    fs.writeFileSync(marker(server, 'pause'), '');
+    assert.equal((await request(parent, send)).receipt.status, 'queued');
+    await until(() => fs.existsSync(marker(server, 'ready')));
+    const anchor = path.join(server.dir, 'graph.sqlite.owner-anchor');
+    const db = barrier === 'receipt lock' ? new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite')) : null;
+    try {
+      if (db) db.exec('BEGIN IMMEDIATE');
+      else {
+        fs.renameSync(anchor, anchor + '.held');
+        const stop = request(client, { type: 'stop' });
+        fs.unlinkSync(marker(server, 'pause'));
+        assert.equal((await stop).type, 'sessionStopAccepted');
+      }
+      client.frames.length = 0;
+      const startsBeforeManual = server.spawns.filter(frame => frame.type === 'nativeStart').length;
+      client.send({ type: 'send', text: 'Prepare inventory' });
+      if (db) {
+        await sleep(150);
+        fs.unlinkSync(marker(server, 'pause'));
+      }
+      await client.wait(f => f.type === 'done');
+      await until(() => server.spawns.filter(frame => frame.type === 'nativeStart').length === startsBeforeManual + 1);
+      await server.stop();
+    } finally {
+      if (db) db.close();
+      else fs.renameSync(anchor + '.held', anchor);
+    }
+    await server.restart();
+    const { socket, agentToken } = await restoreSupervisor(server, owner);
+    await request(socket, { ...send, agentToken });
+    await sleep(1300);
+    assert.equal(writes(server), 0);
+    assert.equal(fs.existsSync(marker(server, 'steers')), false);
+    assert.equal(queueState(server, operation.operationId).state, 'cancelled');
+    assert.equal(queueState(server, operation.operationId).erased, 1);
+    const { snapshot } = await request(socket, { type: 'getAgentGraph' });
+    assert.equal(snapshot.nodes.find(node => node.id === operation.sessionId).stopGeneration, 1);
+  });
+}
+
+test('A3 review cancelled preparation does not publish text as the empty catalog title', async t => {
+  const { server, parent, client, operation, request } = await fixture(t);
+  const file = path.join(server.dir, 'argus-provider-sessions.json');
+  const records = JSON.parse(fs.readFileSync(file, 'utf8'));
+  records.find(row => row.id === operation.sessionId).title = '';
+  fs.writeFileSync(file, JSON.stringify(records));
+  fs.writeFileSync(marker(server, 'pause'), '');
+  const text = 'Inspect distinctive inventory batch';
+  assert.equal((await request(parent, { ...operation, type: 'sendWhenIdle', text })).receipt.status, 'queued');
+  await until(() => fs.existsSync(marker(server, 'ready')));
+  const stop = request(client, { type: 'stop' });
+  fs.unlinkSync(marker(server, 'pause'));
+  assert.equal((await stop).type, 'sessionStopAccepted');
+  await until(() => queueState(server, operation.operationId).state === 'cancelled');
+  assert.equal(writes(server), 0);
+  assert.equal(fs.readFileSync(file, 'utf8').includes(text), false);
+});
+
+test('A3 review queue status reveals only the current direct supervisor metadata', async t => {
+  const { server, parent, client, operation, request } = await fixture(t);
+  await beginStreaming(client, 'Hold inventory');
+  const text = 'Inspect exclusive inventory list';
+  assert.equal((await request(parent, { ...operation, type: 'sendWhenIdle', text })).receipt.status, 'queued');
+  const status = { type: 'getIdleQueue', company: operation.company, goal: operation.goal, agentToken: operation.agentToken };
+  const visible = await request(parent, status);
+  assert.equal(visible.entries.length, 1);
+  assert.equal(visible.entries[0].operationId, operation.operationId);
+  assert.equal(visible.entries[0].status, 'queued');
+  assert.equal(JSON.stringify(visible).includes(text), false);
+  assert.equal((await request(parent, { ...status, agentToken: undefined })).ok, false);
+  assert.deepEqual((await request(parent, { ...status, company: 'other-company' })).entries, []);
+  const other = await server.connect(path.join(server.dir, 'other-owner'));
+  other.send({ type: 'send', text: 'Prepare inventory' });
+  const id = (await other.wait(f => f.type === 'sessionId')).id;
+  await other.wait(f => f.type === 'done');
+  const token = server.spawns.find(f => f.type === 'identity' && f.id === id).agentToken;
+  assert.deepEqual((await request(other, { ...status, agentToken: token })).entries, []);
+  assert.deepEqual((await request(parent, { ...status, goal: 'other-goal' })).entries, []);
+  const owner = server.spawns.find(f => f.type === 'identity' && f.agentToken === operation.agentToken).id;
+  assert.ok((await request(parent, { type: 'unlinkAgents', parent: owner, child: operation.sessionId, kind: 'delegates' })).ok);
+  assert.deepEqual((await request(parent, status)).entries, []);
+});
+
+async function fiveQueueTargets(t) {
+  const { server, parent, operation, request, owner } = await fixture(t);
+  const assignments = [operation];
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  const template = snapshot.scopes.find(scope => scope.goal === operation.goal).data;
+  for (let index = 1; index <= 4; index++) {
+    const scope = { company: operation.company, goal: 'inventory-lot-' + index };
+    const workspace = path.join(server.dir, scope.goal);
+    const client = await server.connect(workspace);
+    const worker = { ...template.workers.worker, workspace, sessionId: null };
+    const data = { ...template, workers: {} };
+    assert.ok((await request(client, { type: 'updateAgentScope', ...scope, expectedRevision: 0, data })).ok);
+    assert.ok((await request(client, { type: 'reserveAgentTurn', ...scope, key: 'worker', fresh: true, worker })).ok);
+    await request(client, { type: 'configureSession', providerId: 'codex', model: worker.model, effort: worker.effort });
+    assert.equal((await request(client, { type: 'linkAgents', ...scope, key: 'worker', child: null,
+      parent: owner, parentProviderId: 'claude', expectedRevision: 1, worker })).pending, true);
+    client.send({ type: 'send', text: 'Prepare inventory' });
+    const id = (await client.wait(f => f.type === 'agentRegistration' && f.ok)).sessionId;
+    await client.wait(f => f.type === 'done');
+    const updated = (await request(parent, { type: 'getAgentGraph' })).snapshot;
+    assignments.push({ ...operation, ...scope, sessionId: id, operationId: randomUUID(),
+      expectedRevision: updated.scopes.find(s => s.goal === scope.goal).revision,
+      observedGrants: updated.edges.filter(e => e.to === id).map(e => e.grantId) });
+  }
+  return { server, parent, request, assignments };
+}
+
+test('A3 review four blocked heads leave a slot for the fifth target', async t => {
+  const { server, parent, request, assignments } = await fiveQueueTargets(t);
+  fs.writeFileSync(marker(server, 'blocked-targets'), JSON.stringify(assignments.slice(0, 4).map(row => row.sessionId)));
+  for (const assignment of assignments) {
+    const response = await request(parent, { ...assignment, type: 'sendWhenIdle', text: 'Review inventory' });
+    assert.equal(response.receipt?.status, 'queued', JSON.stringify(response));
+  }
+  await until(() => queueState(server, assignments[4].operationId)?.state === 'dispatched');
+  assert.equal(writes(server), 1);
+  for (const assignment of assignments.slice(0, 4)) {
+    assert.equal(queueState(server, assignment.operationId).state, 'queued');
+  }
+});
+
+test('A3 review four unresolved dispatch receipts leave a slot for the fifth target', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { server, parent, request, assignments } = await fiveQueueTargets(t);
+  const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'));
+  try {
+    const older = assignments.slice(0, 4);
+    const healthy = assignments[4];
+    const seed = db.prepare(`INSERT INTO detached_send_v1 (operation,session,binding,digest,revision,boot,status)
+      VALUES (?,?,?,?,?,?,'dispatch-unknown')`);
+    for (const assignment of older) seed.run(randomUUID(), assignment.sessionId, 'fixture', 'fixture', 1, 'prior-boot');
+
+    for (const assignment of assignments) {
+      const response = await request(parent, { ...assignment, type: 'sendWhenIdle', text: 'Review inventory' });
+      assert.equal(response.receipt?.status, 'queued', JSON.stringify(response));
+    }
+    const queued = db.prepare('SELECT state, expires FROM detached_idle WHERE operation=?');
+    const unresolved = db.prepare("SELECT status FROM detached_send_v1 WHERE session=? AND boot='prior-boot' AND status='dispatch-unknown'");
+    await until(() => queued.get(healthy.operationId).state === 'dispatched' && writes(server) === 1);
+    for (const assignment of older) {
+      const head = queued.get(assignment.operationId);
+      assert.equal(head.state, 'queued');
+      assert.ok(head.expires > Date.now());
+      assert.equal(unresolved.get(assignment.sessionId)?.status, 'dispatch-unknown');
+    }
+    assert.equal(fs.existsSync(marker(server, 'steers')), false);
+  } finally { db.close(); }
+});
+
+test('A3 review terminal receipt alone cannot release a successor after restart', async t => {
+  const { server, parent, client, operation, request, owner } = await fixture(t);
+  await beginStreaming(client, 'Complete stocktake');
+  const first = { ...operation, type: 'sendWhenIdle', text: 'Complete stocktake' };
+  const next = { ...operation, operationId: randomUUID(), type: 'sendWhenIdle', text: 'Review inventory' };
+  assert.equal((await request(parent, first)).receipt.status, 'queued');
+  assert.equal((await request(parent, next)).receipt.status, 'queued');
+  await until(() => writes(server) === 1);
+  fs.writeFileSync(marker(server, 'drop-idle-evidence'), '');
+  await until(() => fs.existsSync(marker(server, 'terminal')));
+  const firstReceipt = await request(parent, { ...operation, type: 'getDetachedReceipt' });
+  assert.equal(firstReceipt.receipt.outcome, 'success');
+  assert.equal(queueState(server, next.operationId).evidence, null);
+
+  await server.restart();
+  fs.unlinkSync(marker(server, 'drop-idle-evidence'));
+  const { socket, agentToken } = await restoreSupervisor(server, owner);
+  assert.equal((await request(socket, { ...next, agentToken })).receipt.status, 'queued');
+  await sleep(1250);
+  assert.equal(writes(server), 1);
+  assert.equal(queueState(server, next.operationId).evidence, null);
+});
