@@ -5,6 +5,7 @@ function notificationFacts(value: NotificationFacts): NotificationFacts {
     unknownAgentChildren: value.unknownAgentChildren, notificationBlocked: value.notificationBlocked };
 }
 import { UIMessage, StreamingState, ToolCallData, ContentBlock, LogLevel, LogEntry, LoginState, RetryStatus, TaskNotice, ImageAttachment } from './types';
+import { isMcpTool } from './utils/mcpTool';
 
 export type ContextUsage = { percent: number; inputTokens: number; outputTokens: number; contextWindow?: number };
 
@@ -91,7 +92,7 @@ function generateId(): string { return `msg-${++nextMsgId}-${Date.now()}`; }
 
 function finalizeBlocks(blocks: ContentBlock[]): ContentBlock[] {
   return blocks.map(b =>
-    b.type === 'tool' && !b.call.result && !b.call.error
+    b.type === 'tool' && (isMcpTool(b.call) ? b.call.result === undefined : !b.call.result) && !b.call.error
       ? { type: 'tool' as const, call: { ...b.call, error: true } }
       : b
   );

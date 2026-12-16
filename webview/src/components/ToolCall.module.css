@@ -129,6 +129,17 @@
   flex-shrink: 0;
 }
 .toolOutLink:hover { opacity: 0.85; }
+button.toolOutLink { background: transparent; }
+
+.toolResponse { margin: 2px 0 0 4px; }
+.responseText {
+  margin: 0;
+  padding: 8px 12px;
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 
 .toolOutLinkRunning {
   color: var(--vscode-testing-iconPassed, #73c991);

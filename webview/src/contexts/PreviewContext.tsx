@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { postMessage } from '../vscode';
 import { FileViewerModal } from '../components/FileViewerModal';
 import { DiffViewerModal } from '../components/DiffViewerModal';
+import { ToolResponseModal } from '../components/ToolResponseModal';
 import { PreviewEntry } from '../types';
 import { matchesRequestedPath } from '../utils/path';
 import { formatBytes, mediaKindFor, mediaSrc, type MediaKind } from '../utils/media';
@@ -28,7 +29,9 @@ export type PreviewRequest =
   /** The image a tool call returned, fetched from the transcript by tool_use_id. The
    *  bytes are not in the message (they are stripped before it crosses the wire), and
    *  the transcript copy outlives the file, which may have moved since. */
-  | { kind: 'toolImage'; key?: string; path: string; toolUseId: string };
+  | { kind: 'toolImage'; key?: string; path: string; toolUseId: string }
+  /** A tool's response shown as literal text: never read as a file, image or markup. */
+  | { kind: 'text'; key?: string; path: string; content: string };
 
 /** A request that can actually be rendered (content already resolved). */
 type OpenEntry = Exclude<PreviewRequest, { kind: 'path' | 'toolImage' }>;
@@ -225,6 +228,7 @@ export function PreviewProvider({ children }: { children: React.ReactNode }) {
             />
           );
         }
+        if (req.kind === 'text') return <ToolResponseModal key={i} title={req.path} content={req.content} onClose={() => closeFrom(i)} />;
         const dir = req.kind === 'dir' ? req : undefined;
         const file = req.kind === 'file' ? req : undefined;
         const media = req.kind === 'media' ? req : undefined;

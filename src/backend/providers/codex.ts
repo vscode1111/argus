@@ -111,9 +111,18 @@ function toolResult(value: unknown): string {
   });
 }
 
+// A running MCP call has no response yet (item/started carries `result: null`). A tool's own
+// error result arrives as status `failed` with the text in `result`; a transport failure as
+// `error.message` with no result.
+function mcpResult(item: JsonObject): string | undefined {
+  if (item.status !== 'completed' && item.status !== 'failed') return undefined;
+  const parts = [string(object(item.error).message), item.result == null ? '' : toolResult(item.result)].filter(Boolean);
+  return parts.length ? parts.join('\n\n') : item.status === 'failed' ? 'The MCP call failed without a response.' : '';
+}
+
 function tool(item: JsonObject) {
   const type = string(item.type);
-  const kind = type === 'commandExecution' ? 'command' : type === 'fileChange' ? 'fileChange' : type === 'subAgentActivity' ? 'subAgentActivity' : 'generic';
+  const kind = type === 'commandExecution' ? 'command' : type === 'fileChange' ? 'fileChange' : type === 'subAgentActivity' ? 'subAgentActivity' : type === 'mcpToolCall' ? 'mcp' : 'generic';
   const input: JsonObject = type === 'commandExecution' ? { command: item.command, cwd: item.cwd }
     : type === 'fileChange' ? { changes: item.changes }
     : type === 'subAgentActivity' ? { agentThreadId: item.agentThreadId, agentPath: item.agentPath, activity: item.kind }
@@ -122,7 +131,7 @@ function tool(item: JsonObject) {
   const outcome = item.status === 'declined' ? 'cancelled' : item.status === 'failed' || exitCode !== null && exitCode !== 0 ? 'failure'
     : item.status === 'completed' ? 'success' : 'unknown';
   return { id: string(item.id), name: string(item.tool) || type, kind, input, exitCode, outcome,
-    result: typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput
+    result: kind === 'mcp' ? mcpResult(item) : typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput
       : item.result !== undefined ? toolResult(item.result) : type === 'fileChange' ? JSON.stringify(item.changes, null, 2) : type === 'subAgentActivity' ? string(item.kind) : string(item.status),
     error: item.status === 'failed' || item.status === 'declined' };
 }

@@ -10,6 +10,7 @@ import { ShellIcon } from './ShellIcon';
 import styles from './ToolCall.module.css';
 import { QuestionForm } from './QuestionForm';
 import { TranscriptTarget } from '../contexts/TranscriptTarget';
+import { isMcpTool } from '../utils/mcpTool';
 
 // The CLI can deliver AskUserQuestion's `questions` as a JSON string rather than the
 // declared array, so every reader has to parse it - a throw here unmounts the whole React
@@ -69,7 +70,7 @@ interface Props {
 const detailedTools = new Set(['Read', 'Write', 'Edit', 'Bash', 'Agent', 'AskUserQuestion', 'TodoWrite']);
 
 export function isNameOnlyTool(call: ToolCallData, showOutput: boolean): boolean {
-  if (call.error || (call.kind && call.kind !== 'generic') || detailedTools.has(call.name)) return false;
+  if (call.error || (call.kind && call.kind !== 'generic') || detailedTools.has(call.name) || isMcpTool(call)) return false;
   if (call.result && (showOutput || call.name === 'Glob' || call.name === 'Grep')) return false;
   const summary = toolSummary(call.name, call.input);
   return !summary || summary === call.name;
@@ -122,7 +123,8 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
   // is over the tool never will come back, so it must not keep pulsing: `done` rewrites
   // such blocks via finalizeBlocks(), but only inside `state.streaming` - a transcript
   // replayed from disk never passed through it and would otherwise pulse forever.
-  const pending = !result && !error && !sessionDone;
+  const mcp = isMcpTool(call);
+  const pending = (mcp ? result === undefined : !result) && !error && !sessionDone;
   const hasDiff = name === 'Edit' && !!(input.old_string || input.new_string);
   const oldLines = hasDiff ? String(input.old_string || '').split('\n') : [];
   const newLines = hasDiff ? String(input.new_string || '').split('\n') : [];
@@ -362,6 +364,18 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
                   Diff
                 </a>
               </>
+            )}
+          </div>
+        )}
+        {/* Literal text: MCP arguments may look like paths, but never reach fileRequest(). */}
+        {mcp && !pending && (
+          <div className={styles.toolResponse}>
+            {result ? (
+              <button type="button" className={styles.toolOutLink} onClick={() => previewer.open({ kind: 'text', path: `${name} ${error ? 'error' : 'response'}`, content: result })}>{error ? 'Error' : 'Response'}</button>
+            ) : result === '' ? (
+              <span className={error ? styles.toolResultEmpty : styles.toolResultInline}>{error ? 'Error' : 'Empty response'}</span>
+            ) : (
+              <span className={styles.toolResultEmpty}>Response unavailable</span>
             )}
           </div>
         )}
