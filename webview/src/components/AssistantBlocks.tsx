@@ -4,6 +4,7 @@ import { useSettings } from '../contexts/SettingsContext';
 import { Markdown } from '../utils/markdown';
 import { BackgroundNoticeBlock } from './BackgroundNoticeBlock';
 import { isNameOnlyTool, ToolCall } from './ToolCall';
+import { builtinName } from '../utils/mcpTool';
 import { UserInjectBlock } from './UserInjectBlock';
 import msg from './shared/message.module.css';
 
@@ -15,7 +16,7 @@ interface Props {
 export function AssistantBlocks({ blocks, sessionDone }: Props) {
   const { showOutput, verboseTools } = useSettings();
   const firstPendingAsk = blocks.findIndex(
-    block => block.type === 'tool' && block.call.name === 'AskUserQuestion' && !block.call.result
+    block => block.type === 'tool' && builtinName(block.call) === 'AskUserQuestion' && !block.call.result
   );
   const rendered: React.ReactNode[] = [];
   for (let index = 0; index < blocks.length; index++) {

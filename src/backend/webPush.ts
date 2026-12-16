@@ -202,8 +202,8 @@ export function pushMessageFor(state: PushState, event: Record<string, unknown>)
       : event.notificationBody === null ? 'Task complete'
       : (typeof event.notificationBody === 'string' ? event.notificationBody : state.lastMessage?.text)?.trim().slice(0, 120) || 'Task complete';
   } else if (event.type === 'tool_start') {
-    const call = event.call as { name?: string } | undefined;
-    if (call?.name !== 'AskUserQuestion' || event.notificationOrigin === 'graph') return null;
+    const call = event.call as { name?: string; kind?: string } | undefined;
+    if (call?.name !== 'AskUserQuestion' || call.kind === 'mcp' || event.notificationOrigin === 'graph') return null;
     body = 'Waiting for your answer';
   } else {
     return null;

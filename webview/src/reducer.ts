@@ -5,7 +5,7 @@ function notificationFacts(value: NotificationFacts): NotificationFacts {
     unknownAgentChildren: value.unknownAgentChildren, notificationBlocked: value.notificationBlocked };
 }
 import { UIMessage, StreamingState, ToolCallData, ContentBlock, LogLevel, LogEntry, LoginState, RetryStatus, TaskNotice, ImageAttachment } from './types';
-import { isMcpTool } from './utils/mcpTool';
+import { builtinName, isMcpTool, mcpAwaiting } from './utils/mcpTool';
 
 export type ContextUsage = { percent: number; inputTokens: number; outputTokens: number; contextWindow?: number };
 
@@ -92,7 +92,7 @@ function generateId(): string { return `msg-${++nextMsgId}-${Date.now()}`; }
 
 function finalizeBlocks(blocks: ContentBlock[]): ContentBlock[] {
   return blocks.map(b =>
-    b.type === 'tool' && (isMcpTool(b.call) ? b.call.result === undefined : !b.call.result) && !b.call.error
+    b.type === 'tool' && (isMcpTool(b.call) ? mcpAwaiting(b.call) : !b.call.result) && !b.call.error
       ? { type: 'tool' as const, call: { ...b.call, error: true } }
       : b
   );
@@ -177,7 +177,7 @@ export function reducer(state: AppState, action: AppAction): AppState {
           blocks: [...state.streaming.blocks, { type: 'tool', call: action.call }],
           lastEventTime: Date.now(),
           retryStatus: null,
-          askPausedAt: action.call.name === 'AskUserQuestion' ? Date.now() : state.streaming.askPausedAt,
+          askPausedAt: builtinName(action.call) === 'AskUserQuestion' ? Date.now() : state.streaming.askPausedAt,
         },
       };
 
@@ -186,11 +186,11 @@ export function reducer(state: AppState, action: AppAction): AppState {
       if (state.streaming && inStreaming) {
         const updatedBlocks = state.streaming.blocks.map(b =>
           b.type === 'tool' && b.call.id === action.call.id
-            ? { type: 'tool' as const, call: { ...b.call, ...(action.call.kind === 'fileChange' ? { input: action.call.input } : {}), result: action.call.result, error: action.call.error } }
+            ? { type: 'tool' as const, call: { ...b.call, ...(action.call.kind === 'fileChange' ? { input: action.call.input } : {}), result: action.call.result, error: action.call.error, outcome: action.call.outcome ?? b.call.outcome } }
             : b
         );
         const stillHasPendingAsk = updatedBlocks.some(
-          b => b.type === 'tool' && b.call.name === 'AskUserQuestion' && !b.call.result && !b.call.error
+          b => b.type === 'tool' && builtinName(b.call) === 'AskUserQuestion' && !b.call.result && !b.call.error
         );
         return {
           ...state,
@@ -210,7 +210,7 @@ export function reducer(state: AppState, action: AppAction): AppState {
           ...msg,
           blocks: msg.blocks.map(b =>
             b.type === 'tool' && b.call.id === action.call.id
-              ? { type: 'tool' as const, call: { ...b.call, ...(action.call.kind === 'fileChange' ? { input: action.call.input } : {}), result: action.call.result, error: action.call.error } }
+              ? { type: 'tool' as const, call: { ...b.call, ...(action.call.kind === 'fileChange' ? { input: action.call.input } : {}), result: action.call.result, error: action.call.error, outcome: action.call.outcome ?? b.call.outcome } }
               : b
           ),
         };

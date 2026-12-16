@@ -19,6 +19,7 @@ export type ToolCallData = {
   input: Record<string, unknown>;
   result?: string;
   error?: boolean;
+  outcome?: string;
 };
 
 export type ErrorKind = 'auth' | 'not_found' | 'session' | 'generic' | 'codex-long-build-timeout' | 'codex-stop-failed';

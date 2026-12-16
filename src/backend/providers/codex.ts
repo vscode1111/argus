@@ -117,10 +117,10 @@ function toolResult(value: unknown): string {
 function mcpResult(item: JsonObject): string | undefined {
   if (item.status !== 'completed' && item.status !== 'failed') return undefined;
   const parts = [string(object(item.error).message), item.result == null ? '' : toolResult(item.result)].filter(Boolean);
-  return parts.length ? parts.join('\n\n') : item.status === 'failed' ? 'The MCP call failed without a response.' : '';
+  return parts.length ? parts.join('\n\n') : item.status === 'failed' ? '' : undefined;
 }
 
-function tool(item: JsonObject) {
+function tool(item: JsonObject, terminal = false) {
   const type = string(item.type);
   const kind = type === 'commandExecution' ? 'command' : type === 'fileChange' ? 'fileChange' : type === 'subAgentActivity' ? 'subAgentActivity' : type === 'mcpToolCall' ? 'mcp' : 'generic';
   const input: JsonObject = type === 'commandExecution' ? { command: item.command, cwd: item.cwd }
@@ -133,7 +133,7 @@ function tool(item: JsonObject) {
   return { id: string(item.id), name: string(item.tool) || type, kind, input, exitCode, outcome,
     result: kind === 'mcp' ? mcpResult(item) : typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput
       : item.result !== undefined ? toolResult(item.result) : type === 'fileChange' ? JSON.stringify(item.changes, null, 2) : type === 'subAgentActivity' ? string(item.kind) : string(item.status),
-    error: item.status === 'failed' || item.status === 'declined' };
+    error: item.status === 'failed' || item.status === 'declined' || terminal && kind === 'mcp' && outcome === 'unknown' };
 }
 
 // Async questions are agent messages, not server requests with an RPC id. The
@@ -152,6 +152,9 @@ export function replayThread(thread: JsonObject): ReplayMessage[] {
     const turn = object(rawTurn);
     let assistant: ReplayMessage | undefined;
     const replies: ReplayMessage[] = [];
+    // An MCP call a finished turn never completed is settled on the call itself: a reply over
+    // 128 KiB is split into segments and only the last one keeps the turn's outcome.
+    const terminal = turn.status === 'completed' || turn.status === 'failed' || turn.status === 'interrupted';
     for (const rawItem of array(turn.items)) {
       const item = object(rawItem);
       if (item.type === 'userMessage') {
@@ -179,13 +182,13 @@ export function replayThread(thread: JsonObject): ReplayMessage[] {
           assistant.interaction = asyncQuestion(item) ?? assistant.interaction;
         } else if (item.type === 'reasoning') {
           assistant.thinking = array(item.summary).map(v => typeof v === 'string' ? v : string(object(v).text)).join('\n');
-        } else if (item.type !== 'contextCompaction') assistant.blocks!.push({ type: 'tool', call: tool(item) });
+        } else if (item.type !== 'contextCompaction') assistant.blocks!.push({ type: 'tool', call: tool(item, terminal) });
       }
     }
     // Every reply of a finished turn carries an outcome: tools with no result of their
     // own (webSearch) otherwise replay as pending and pulse after the turn is over. A
     // reply cut short by a mid-turn message is settled; only the last one is stopped.
-    if (turn.status === 'completed' || turn.status === 'failed' || turn.status === 'interrupted') {
+    if (terminal) {
       for (const reply of replies) reply.outcome = 'success';
       if (assistant) assistant.outcome = turn.status === 'completed' ? 'success' : turn.status === 'failed' ? 'error' : 'stopped';
     }

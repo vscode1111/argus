@@ -228,7 +228,7 @@ export function PreviewProvider({ children }: { children: React.ReactNode }) {
             />
           );
         }
-        if (req.kind === 'text') return <ToolResponseModal key={i} title={req.path} content={req.content} onClose={() => closeFrom(i)} />;
+        if (req.kind === 'text') return <ToolResponseModal key={i} title={req.path} content={req.content} previewKey={req.key} onClose={() => closeFrom(i)} />;
         const dir = req.kind === 'dir' ? req : undefined;
         const file = req.kind === 'file' ? req : undefined;
         const media = req.kind === 'media' ? req : undefined;

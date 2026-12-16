@@ -10,7 +10,7 @@ import { ShellIcon } from './ShellIcon';
 import styles from './ToolCall.module.css';
 import { QuestionForm } from './QuestionForm';
 import { TranscriptTarget } from '../contexts/TranscriptTarget';
-import { isMcpTool } from '../utils/mcpTool';
+import { builtinName, isMcpTool, mcpAwaiting } from '../utils/mcpTool';
 
 // The CLI can deliver AskUserQuestion's `questions` as a JSON string rather than the
 // declared array, so every reader has to parse it - a throw here unmounts the whole React
@@ -67,6 +67,8 @@ interface Props {
   count?: number;
 }
 
+const BARE_ERROR = 'The tool reported an error without details.';
+
 const detailedTools = new Set(['Read', 'Write', 'Edit', 'Bash', 'Agent', 'AskUserQuestion', 'TodoWrite']);
 
 export function isNameOnlyTool(call: ToolCallData, showOutput: boolean): boolean {
@@ -90,6 +92,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
   const { verboseTools, showOutput } = useSettings();
   const { input, result, error } = call;
   const name = call.kind === 'command' ? 'Bash' : call.name;
+  const builtin = builtinName(call);
   const fileChanges = useMemo(() => call.kind === 'fileChange' && Array.isArray(input.changes)
     ? input.changes.filter((change): change is { path: string; diff: string; kind?: unknown } =>
       !!change && typeof change === 'object' && typeof change.path === 'string' && typeof change.diff === 'string')
@@ -102,19 +105,19 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
   const fileChangeTotals = fileChanges.reduce((total, change) => ({
     added: total.added + change.added, removed: total.removed + change.removed,
   }), { added: 0, removed: 0 });
-  const isFile = ['Read', 'Write', 'Edit'].includes(name);
-  const bashCommand = name === 'Bash' ? (input.command as string) || '' : '';
-  const shell = name === 'Bash' ? shellCommand(bashCommand) : null;
-  const rawSummary = toolSummary(name, input);
+  const isFile = ['Read', 'Write', 'Edit'].includes(builtin);
+  const bashCommand = builtin === 'Bash' ? (input.command as string) || '' : '';
+  const shell = builtin === 'Bash' ? shellCommand(bashCommand) : null;
+  const rawSummary = toolSummary(builtin, input);
   const summary = shell && rawSummary === bashCommand ? shell.display : rawSummary;
-  const showSummary = !!summary && (isFile || name === 'Bash' || summary !== name);
-  const limit = name === 'Bash' ? 600 : 200;
+  const showSummary = !!summary && (isFile || builtin === 'Bash' || summary !== name);
+  const limit = builtin === 'Bash' ? 600 : 200;
   const preview = result ? result.slice(0, limit) + (result.length > limit ? '...' : '') : undefined;
   const previewer = usePreview();
   const [activeTab, setActiveTab] = useState(0);
   // True when the row shows two summaries: Bash's own description, then the command it ran.
-  const bashDesc = name === 'Bash' && !!bashCommand && rawSummary !== bashCommand;
-  const agentType = name === 'Agent' ? (input.subagent_type as string) || '' : '';
+  const bashDesc = builtin === 'Bash' && !!bashCommand && rawSummary !== bashCommand;
+  const agentType = builtin === 'Agent' ? (input.subagent_type as string) || '' : '';
   const resultLineCount = useMemo(
     () => result ? result.trim().split('\n').filter(Boolean).length : 0,
     [result]
@@ -124,8 +127,9 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
   // such blocks via finalizeBlocks(), but only inside `state.streaming` - a transcript
   // replayed from disk never passed through it and would otherwise pulse forever.
   const mcp = isMcpTool(call);
-  const pending = (mcp ? result === undefined : !result) && !error && !sessionDone;
-  const hasDiff = name === 'Edit' && !!(input.old_string || input.new_string);
+  const pending = (mcp ? mcpAwaiting(call) : !result) && !error && !sessionDone;
+  const responseKey = `${call.id}:response`;
+  const hasDiff = builtin === 'Edit' && !!(input.old_string || input.new_string);
   const oldLines = hasDiff ? String(input.old_string || '').split('\n') : [];
   const newLines = hasDiff ? String(input.new_string || '').split('\n') : [];
 
@@ -134,9 +138,9 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
   const isImageFile = IMAGE_EXTS.test(filePath);
 
   const fileViewerContent =
-    name === 'Read' ? result :
-    name === 'Write' ? (input.content as string) || undefined :
-    name === 'Edit' ? (input.new_string as string) || undefined :
+    builtin === 'Read' ? result :
+    builtin === 'Write' ? (input.content as string) || undefined :
+    builtin === 'Edit' ? (input.new_string as string) || undefined :
     undefined;
 
   // What this tool's file/output preview shows. An image has no content here - the
@@ -149,12 +153,12 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
     return {
       kind: 'file',
       key: `${call.id}:file`,
-      path: name === 'Bash'
+      path: builtin === 'Bash'
         ? (bashDesc && summary ? `${summary}: ${shell?.display}` : shell?.display || summary)
         : ((input.file_path as string) || summary),
       content,
-      line: name === 'Read' && input.offset != null ? (input.offset as number) : undefined,
-      copyText: name === 'Bash' ? bashCommand || undefined : undefined,
+      line: builtin === 'Read' && input.offset != null ? (input.offset as number) : undefined,
+      copyText: builtin === 'Bash' ? bashCommand || undefined : undefined,
     };
   }
 
@@ -198,7 +202,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
     }
   }
 
-  if (name === 'AskUserQuestion') {
+  if (builtin === 'AskUserQuestion') {
     type AskQuestion = {
       question: string;
       header: string;
@@ -229,7 +233,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
     </div>;
   }
 
-  if (name === 'TodoWrite') {
+  if (builtin === 'TodoWrite') {
     const todos = (input.todos as Array<{ id: string; content: string; status: string }>) || [];
     return (
       <div className={styles.todoList}>
@@ -271,7 +275,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
             ) : isFile && fileViewerContent ? (
               <a className={[styles.toolName, styles.toolFileLink, pending && styles.toolNamePending].filter(Boolean).join(' ')} href="#" onClick={handleFileClick}>{name}</a>
             ) : (
-              <span className={[styles.toolName, name === 'js' && styles.toolNameJs, pending && styles.toolNamePending].filter(Boolean).join(' ')}>{name}</span>
+              <span className={[styles.toolName, builtin === 'js' && styles.toolNameJs, pending && styles.toolNamePending].filter(Boolean).join(' ')}>{name}</span>
             )}
             {fileChangeTotals.added > 0 && <> <span className={styles.statsAdded}>+{fileChangeTotals.added}</span></>}
             {fileChangeTotals.removed > 0 && <> <span className={styles.statsRemoved}>-{fileChangeTotals.removed}</span></>}
@@ -286,7 +290,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
             ) : shell ? (
                 <ShellIcon shell={shell.shell} command={bashCommand} className={pending ? styles.toolNamePending : undefined} />
             ) : (
-              <span className={[styles.toolName, name === 'js' && styles.toolNameJs, pending && styles.toolNamePending].filter(Boolean).join(' ')}>{name}</span>
+              <span className={[styles.toolName, builtin === 'js' && styles.toolNameJs, pending && styles.toolNamePending].filter(Boolean).join(' ')}>{name}</span>
             )}
             {count > 1 && <span className={styles.toolRepeatCount}>×{count}</span>}
             {fileChanges.length > 0 && (
@@ -308,7 +312,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
             {fileChanges.length === 1 && firstFileDiff && (
               <a className={styles.toolOutLink} href="#" onClick={e => { e.preventDefault(); openFileChange(fileChanges[0].path, fileChanges[0].diff); }}>Diff</a>
             )}
-            {name === 'Agent' && agentType && (
+            {builtin === 'Agent' && agentType && (
               <span className={styles.toolAgentType}>{agentType}</span>
             )}
             {showSummary && (
@@ -322,13 +326,13 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
                   {summary}
                 </a>
               ) : (
-                <span className={[styles.toolSummary, name === 'Bash' && !bashDesc && styles.toolSummaryBash, bashDesc && styles.toolSummaryDesc].filter(Boolean).join(' ')} title={name === 'Bash' ? bashCommand : summary}>{summary}</span>
+                <span className={[styles.toolSummary, builtin === 'Bash' && !bashDesc && styles.toolSummaryBash, bashDesc && styles.toolSummaryDesc].filter(Boolean).join(' ')} title={builtin === 'Bash' ? bashCommand : summary}>{summary}</span>
               )
             )}
             {bashDesc && (
               <span className={[styles.toolSummary, styles.toolSummaryBash].join(' ')} title={bashCommand}>{shell?.display}</span>
             )}
-            {name === 'Bash' && result && (
+            {builtin === 'Bash' && result && (
               <a
                 className={[styles.toolOutLink, !sessionDone && result.startsWith('Command running in background') && styles.toolOutLinkRunning].filter(Boolean).join(' ')}
                 href="#"
@@ -337,7 +341,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
                 Out
               </a>
             )}
-            {(name === 'Glob' || name === 'Grep') && result && (
+            {(builtin === 'Glob' || builtin === 'Grep') && result && (
               /^No (?:files|matches) found/i.test(result.trim()) ? (
                 <span className={styles.toolResultEmpty}>{result!.trim()}</span>
               ) : resultLineCount <= 1 ? (
@@ -348,7 +352,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
                   href="#"
                   onClick={e => { e.preventDefault(); openFilePreview(); }}
                 >
-                  {plural(resultLineCount, name === 'Glob' ? 'file' : 'line of output', name === 'Glob' ? 'files' : 'lines of output')}
+                  {plural(resultLineCount, builtin === 'Glob' ? 'file' : 'line of output', builtin === 'Glob' ? 'files' : 'lines of output')}
                 </a>
               )
             )}
@@ -367,13 +371,14 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
             )}
           </div>
         )}
-        {/* Literal text: MCP arguments may look like paths, but never reach fileRequest(). */}
+        {/* Literal text: an MCP card opens no file, whatever its arguments look like. */}
         {mcp && !pending && (
           <div className={styles.toolResponse}>
-            {result ? (
-              <button type="button" className={styles.toolOutLink} onClick={() => previewer.open({ kind: 'text', path: `${name} ${error ? 'error' : 'response'}`, content: result })}>{error ? 'Error' : 'Response'}</button>
+            {result || error && result === '' ? (
+              <button type="button" className={styles.toolOutLink} data-preview-key={responseKey}
+                onClick={() => previewer.open({ kind: 'text', key: responseKey, path: `${name} ${error ? 'error' : 'response'}`, content: result || BARE_ERROR })}>{error ? 'Error' : 'Response'}</button>
             ) : result === '' ? (
-              <span className={error ? styles.toolResultEmpty : styles.toolResultInline}>{error ? 'Error' : 'Empty response'}</span>
+              <span className={styles.toolResultInline}>Empty response</span>
             ) : (
               <span className={styles.toolResultEmpty}>Response unavailable</span>
             )}
