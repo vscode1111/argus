@@ -854,7 +854,7 @@ test('history fetches newest items and carries turn status across reverse pages'
 });
 
 // A10: MCP calls. Shared fixtures follow the probed native shapes (fixtures/mcp-items.cjs).
-const { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, failures } = require('./fixtures/mcp-items.cjs');
+const { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, failures, replaySizes, loadClaudeTranscript, claudeCutTranscript } = require('./fixtures/mcp-items.cjs');
 const replayCalls = (items, status = 'completed') => replayThread({ turns: [{ id: 'inventory-turn', status, items: [
   { type: 'userMessage', id: 'inventory-user', content: [{ type: 'text', text: 'check stock' }] }, ...items] }] })[1].blocks.map(block => block.call);
 
@@ -893,14 +893,35 @@ test('replayed MCP calls left unfinished by a finished turn are settled, a runni
     assert.deepEqual([cut.result, cut.error], [undefined, true], `${status} turn`);
   }
   assert.deepEqual(replayCalls([runningItem('live')], 'inProgress').map(call => [call.result, call.error]), [[undefined, false]], 'an active turn stays pending');
-  for (const size of [300, 135000]) {
+  for (const { size, segmented } of replaySizes) {
     const messages = replayThread({ turns: [{ id: 'inventory-turn', status: 'interrupted', items: [
       { type: 'userMessage', id: 'inventory-user', content: [{ type: 'text', text: 'check stock' }] },
       runningItem('cut'), mcpItem('big', { result: mcpContent(`${'y'.repeat(size)} TAIL-big`) })] }] });
     const page = latestPage(messages).messages;
     const cut = page.flatMap(message => message.blocks || []).find(block => block.call?.id === 'cut');
     assert.equal(cut.call.error, true, `${size}: the unfinished call is settled in its segment`);
-    assert.equal(page.filter(message => message.role === 'assistant').length, size > 1000 ? 2 : 1, `${size}: segmented only when large`);
+    assert.equal(page.filter(message => message.role === 'assistant').length, segmented ? 2 : 1, `${size}: segmented only when large`);
+  }
+});
+
+// Review round 2, finding 2.2: the Claude reader puts the outcome on the reply, which a reply over 128 KiB
+// keeps only on its last segment. A later message proves the turn over, so the call itself is settled.
+test('Claude MCP calls left unfinished by an ended turn are settled in every segment, the last reply is not', () => {
+  const { latestPage } = require('../out/backend/sessionPages');
+  const callIn = messages => id => messages.flatMap(message => message.blocks || []).find(block => block.call?.id === id)?.call;
+  for (const { size, segmented } of replaySizes) {
+    const records = claudeCutTranscript(size);
+    records[1].message.content.push({ type: 'tool_use', id: 'toolu_inventory_read', name: 'Read', input: { file_path: 'C:/inventory/stock.txt' } });
+    const page = latestPage(loadClaudeTranscript(dir, records)).messages, call = callIn(page);
+    assert.equal(call('toolu_inventory_cut').error, true, `${size}: the unfinished call is settled`);
+    assert.equal(call('toolu_inventory_read').error, undefined, `${size}: a built-in tool keeps its own handling`);
+    assert.equal(call('toolu_inventory_cut').result, undefined, `${size}: no response is invented`);
+    assert.match(call('toolu_inventory_big').result, /TAIL-big$/);
+    assert.equal(page.filter(message => message.role === 'assistant').length, segmented ? records[1].message.content.length : 1, `${size}: segmented only when large`);
+    assert.equal(page.filter(message => message.outcome !== undefined).length, 1, `${size}: one reply footer`);
+    // Control: with no later message the reply may be the running turn, so nothing is settled.
+    const open = callIn(loadClaudeTranscript(dir, claudeCutTranscript(size, false)))('toolu_inventory_cut');
+    assert.equal(open.error, undefined, `${size}: the last reply is left alone`);
   }
 });
 
@@ -981,21 +1002,11 @@ test('Claude MCP results stay on their own call live and on reopen (control)', (
   assert.deepEqual(ends.map(call => [call.id, call.name, !!call.error]), [['toolu_inventory_3', CLAUDE_MCP_NAME, true], ['toolu_inventory_1', CLAUDE_MCP_NAME, false], ['toolu_inventory_2', CLAUDE_MCP_NAME, false]]);
   assert.match(ends[2].result, /part one[\s\S]*TAIL-c2/);
 
-  const { loadSession } = require('../out/backend/sessions');
-  const home = fs.mkdtempSync(path.join(dir, 'claude-home-')), workspace = path.join(home, 'workspace');
-  const projects = path.join(home, '.claude', 'projects', path.resolve(workspace).replace(/[^a-zA-Z0-9]/g, '-'));
-  fs.mkdirSync(workspace, { recursive: true }); fs.mkdirSync(projects, { recursive: true });
-  const id = '11111111-2222-4333-8444-a10a10a10a10';
-  fs.writeFileSync(path.join(projects, `${id}.jsonl`), [
+  const messages = loadClaudeTranscript(dir, [
     { type: 'user', message: { role: 'user', content: 'check stock' } },
     { type: 'assistant', message: { id: 'm1', model: 'inventory-model', content: uses } },
     { type: 'user', message: { role: 'user', content: results } },
-  ].map(line => JSON.stringify(line)).join('\n'));
-  const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
-  process.env.USERPROFILE = home; process.env.HOME = home;
-  let messages;
-  try { messages = loadSession(id, workspace); }
-  finally { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
+  ]);
   const calls = messages.flatMap(message => message.blocks || []).filter(block => block.type === 'tool').map(block => block.call);
   assert.deepEqual(calls.map(call => [call.id, !!call.error, /TAIL-(c\d)/.exec(call.result)[1]]), [['toolu_inventory_1', false, 'c1'], ['toolu_inventory_2', false, 'c2'], ['toolu_inventory_3', true, 'c3']]);
   assert.equal(messages.filter(message => message.role === 'user').length, 1, 'results do not become user bubbles');

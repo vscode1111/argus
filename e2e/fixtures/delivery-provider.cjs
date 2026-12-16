@@ -171,6 +171,19 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         turn: { id: turn, status: 'failed', error: { message: 'Inventory capacity unavailable' } } } });
     } else if (text === 'Verify inventory batch') {
       inventoryApproval();
+    } else if (text === 'Check managed stock') {
+      // A10: a command next to two MCP calls, one of them named like the command item type. The turn stays
+      // open so a late observer receives the active snapshot.
+      const content = text => ({ content: [{ type: 'text', text }], structuredContent: null, _meta: null });
+      const mcp = (id, tool, text) => ({ type: 'mcpToolCall', id, server: 'inventory', tool, arguments: { sku: id }, status: 'completed', result: content(text), error: null });
+      for (const item of [
+        { type: 'commandExecution', id: 'stock-command', command: 'node --test private-stock.test.cjs', cwd: threadCwd, status: 'completed', aggregatedOutput: 'private stock output', exitCode: 0 },
+        mcp('stock-level', 'stock_level', 'units=1 TAIL-level'), mcp('stock-named', 'commandExecution', 'units=2 TAIL-named'),
+      ]) {
+        emit({ method: 'item/started', params: { threadId: session, turnId: turn, item: { ...item, status: 'inProgress', result: null, aggregatedOutput: null } } });
+        emit({ method: 'item/completed', params: { threadId: session, turnId: turn, item } });
+      }
+      held = true;
     } else if (text === 'Verify inventory helper' && process.env.ARGUS_TEST_APPROVAL_COMMAND) {
       emit({ id: 943, method: 'item/commandExecution/requestApproval', params: {
         threadId: session, turnId: turn, command: process.env.ARGUS_TEST_APPROVAL_COMMAND, cwd: threadCwd,

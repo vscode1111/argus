@@ -954,6 +954,50 @@ test('A9 projects native child history by the child identity after native parent
   }
 });
 
+// A10 review round 2, finding 2.3: a non-host observer of a managed worker gets a summary of every command,
+// a real one and a legacy record without a kind, but the full response of an MCP call, even one whose tool
+// is named like the command item type. Live broadcast, active snapshot and saved history.
+test('A10 a managed observer keeps MCP responses named like commands and still gets command summaries', async t => {
+  const { server, client, operation } = await fixture(t, true, undefined, true);
+  const managed = operation.sessionId;
+  const privateCommand = 'node --test private-stock.test.cjs';
+  const shapes = frames => {
+    const calls = new Map();
+    for (const frame of frames) {
+      if (frame.type === 'tool_end') calls.set(frame.call.id, frame.call);
+      for (const message of frame.messages ?? []) for (const block of message.blocks ?? []) if (block.call) calls.set(block.call.id, block.call);
+    }
+    return calls;
+  };
+  const assertProjected = (label, frames, ids) => {
+    const calls = shapes(frames);
+    for (const id of ids.commands) assert.deepEqual([calls.get(id)?.input, calls.get(id)?.result], [{}, undefined], `${label}: ${id} is summarized`);
+    for (const [id, tail] of ids.mcp) assert.match(calls.get(id)?.result ?? '', new RegExp(tail), `${label}: ${id} keeps its response`);
+    for (const secret of [privateCommand, 'private stock output', 'private legacy output']) assert.equal(JSON.stringify(frames).includes(secret), false, `${label}: no ${secret}`);
+  };
+  const named = { id: 'saved-named', kind: 'mcp', name: 'commandExecution', input: { sku: 'saved-named' }, result: 'units=3 TAIL-saved-named', outcome: 'success' };
+  fs.writeFileSync(marker(server, 'approval-history'), JSON.stringify({ [managed]: { initial: [{ id: 'saved-reply', role: 'assistant', content: '', blocks: [
+    { type: 'tool', call: { id: 'saved-command', kind: 'command', name: 'commandExecution', input: { command: privateCommand }, result: 'private stock output' } },
+    { type: 'tool', call: { id: 'saved-legacy', name: 'commandExecution', input: { command: privateCommand }, result: 'private legacy output' } },
+    { type: 'tool', call: named },
+  ] }] } }));
+  const viewer = await server.connect();
+  viewer.send({ type: 'resumeSession', id: managed, selectionRequestId: 'saved-stock' });
+  const saved = await viewer.wait(frame => frame.type === 'sessionLoaded' && frame.selectionRequestId === 'saved-stock');
+  assertProjected('saved history', [saved], { commands: ['saved-command', 'saved-legacy'], mcp: [['saved-named', 'TAIL-saved-named']] });
+  fs.unlinkSync(marker(server, 'approval-history'));
+
+  const live = { commands: ['stock-command'], mcp: [['stock-level', 'TAIL-level'], ['stock-named', 'TAIL-named']] };
+  const observer = await server.connect(server.dir, managed);
+  client.send({ type: 'send', text: 'Check managed stock' });
+  await observer.wait(frame => frame.type === 'tool_end' && frame.call?.id === 'stock-named');
+  assertProjected('live broadcast', observer.frames, live);
+  const late = await server.connect(server.dir, managed);
+  late.send({ type: 'webviewReady' });
+  await late.wait(frame => frame.type === 'tool_end' && frame.call?.id === 'stock-named');
+  assertProjected('active snapshot', late.frames, live);
+});
+
 async function until(predicate) {
   const end = Date.now() + 5000;
   while (!predicate()) {

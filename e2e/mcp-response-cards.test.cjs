@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
-const { mcpContent, mcpItem, runningItem, claudeCall, failures } = require('./fixtures/mcp-items.cjs');
+const { CLAUDE_MCP_NAME, mcpContent, mcpItem, runningItem, claudeCall, failures, replaySizes, loadClaudeTranscript, claudeCutTranscript } = require('./fixtures/mcp-items.cjs');
 const repo = path.resolve(__dirname, '..'), req = createRequire(path.join(repo, 'package.json'));
 
 // A10: every MCP call card offers its own full response, for a Claude-named call and a Codex
@@ -63,11 +63,12 @@ async function open(t) {
     { type: 'sessionLoaded', id: 'mcp-session', before: 0, messages: [] });
   const button = name => page.getByRole('button', { name, exact: true });
   const label = text => page.getByText(text, { exact: true });
+  const unavailable = label('Response unavailable');
   const dialog = page.getByRole('dialog');
   const settle = () => page.waitForTimeout(150);
   const cards = page.locator('[class*="_toolCall_"]');
   const outgoing = () => page.evaluate(() => window.__outgoing.map(message => message.type));
-  return { page, emit, button, label, dialog, settle, cards, outgoing };
+  return { page, emit, button, label, unavailable, dialog, settle, cards, outgoing };
 }
 const codex = (id, extra = {}) => ({ id, kind: 'mcp', name: 'stock_level', input: { sku: `sku-${id}`, detail: 'mcpToolCall' }, ...extra });
 const codexResult = text => JSON.stringify(mcpContent(text));
@@ -118,17 +119,17 @@ test('MCP errors show their text; pending, empty and interrupted calls stay dist
   await view.emit({ type: 'tool_end', call: codex('e-1', offline) }, { type: 'tool_end', call: claudeCall('e-2', { result: '' }) });
   await view.button('Error').waitFor({ timeout: 2500 });
   assert.equal(await view.label('Empty response').count(), 1, 'an empty success says so');
-  assert.equal(await view.label('Response unavailable').count(), 0, 'a running call is not unavailable yet');
+  assert.equal(await view.unavailable.count(), 0, 'a running call is not unavailable yet');
   await openShows(view, 0, 'Error', 'TAIL-e1');
   await view.emit({ type: 'done' });
-  await view.label('Response unavailable').waitFor({ timeout: 2500 });
+  await view.unavailable.waitFor({ timeout: 2500 });
   assert.equal(await view.label('Empty response').count(), 1, 'done does not turn an empty success into an error');
   assert.equal(await view.button('Error').count(), 1);
   assert.equal(await view.cards.and(view.page.locator('[class*="_error_"]')).count(), 2, 'the error and the interrupted call are marked, the empty success is not');
 
   await view.emit(history([{ id: 'reply', role: 'assistant', content: '', outcome: 'success', blocks: [
     { type: 'tool', call: codex('e-1', offline) }, { type: 'tool', call: claudeCall('e-2', { result: '' }) }, { type: 'tool', call: codex('e-3') }] }]));
-  await view.label('Response unavailable').waitFor({ timeout: 2500 });
+  await view.unavailable.waitFor({ timeout: 2500 });
   assert.equal(await view.label('Empty response').count(), 1);
   await openShows(view, 0, 'Error', 'TAIL-e1');
 });
@@ -267,8 +268,8 @@ test('MCP terminal states: absent, empty content, empty string and a bodyless er
   const absent = mcpItem('t-absent'), emptyContent = mcpItem('t-empty', { result: mcpContent() });
   const claudeEmpty = claudeCall('t-blank'), claudeBare = claudeCall('t-bare');
   const assertStates = async label => {
-    await view.label('Response unavailable').waitFor({ timeout: 2500 });
-    assert.equal(await view.label('Response unavailable').count(), 1, `${label}: the absent result`);
+    await view.unavailable.waitFor({ timeout: 2500 });
+    assert.equal(await view.unavailable.count(), 1, `${label}: the absent result`);
     assert.equal(await view.label('Empty response').count(), 1, `${label}: only the empty string`);
     assert.equal(await view.button('Response').count(), 1, `${label}: the empty content list`);
     assert.equal(await view.button('Error').count(), 1, `${label}: the bodyless error opens an explanation`);
@@ -291,21 +292,27 @@ test('MCP terminal states: absent, empty content, empty string and a bodyless er
 });
 
 // Review round 1, finding 2: a reply split above 128 KiB keeps its outcome only on its last segment.
-test('an MCP call cut off by an interrupted turn stays settled in small and segmented replays', { timeout: 60000 }, async t => {
+test('an MCP call cut off by an ended turn stays settled in small and segmented replays of both providers', { timeout: 90000 }, async t => {
   const view = await open(t);
   const pending = () => view.page.locator('[class*="_toolNamePending_"]');
-  for (const size of [300, 135000]) {
-    const messages = latestPage(replay([runningItem('cut'), mcpItem('big', { result: mcpContent(`${'y'.repeat(size)} TAIL-big`) })], 'interrupted')).messages;
-    await view.emit(history(messages));
+  // Codex from an interrupted turn; Claude from its transcript reader, where a later prompt ends the turn.
+  const cases = replaySizes.flatMap(({ size }) => [
+    [`Codex ${size}`, latestPage(replay([runningItem('cut'), mcpItem('big', { result: mcpContent(`${'y'.repeat(size)} TAIL-big`) })], 'interrupted')).messages],
+    [`Claude ${size}`, latestPage(loadClaudeTranscript(dir, claudeCutTranscript(size))).messages],
+  ]);
+  for (const [name, messages] of cases) for (const verboseTools of [false, true]) {
+    const where = `${name}, ${verboseTools ? 'verbose' : 'compact'}`;
+    await view.emit({ type: 'settings', settings: { verboseTools, showOutput: false } }, history(messages));
     await view.button('Response').waitFor({ timeout: 2500 });
     await view.settle();
-    assert.equal(await view.label('Response unavailable').count(), 1, `${size}: the cut call is unavailable`);
-    assert.equal(await pending().count(), 0, `${size}: nothing pulses`);
+    assert.equal(await view.unavailable.count(), 1, `${where}: the cut call is unavailable`);
+    assert.equal(await pending().count(), 0, `${where}: nothing pulses`);
+    await openShows(view, 0, 'Response', 'TAIL-big');
   }
   // Control: a call of a running turn still pulses and has no state yet.
   await view.emit(history([]), { type: 'thinking_start' }, { type: 'tool_start', call: mapped(runningItem('live')) });
   await pending().first().waitFor({ timeout: 2500 });
-  assert.equal(await view.label('Response unavailable').count(), 0);
+  assert.equal(await view.unavailable.count(), 0);
 });
 
 // Review round 1, finding 4: the dialog takes focus, keeps it and gives it back.
@@ -313,7 +320,7 @@ test('the response dialog holds keyboard focus and returns it, also after the ro
   const view = await open(t);
   const body = Array.from({ length: 600 }, (_, i) => `row-${i} units=${i}`).join('\n') + '\nTAIL-focus';
   const call = claudeCall('focus-1');
-  const focusInDialog = () => view.page.evaluate(() => !!document.activeElement?.closest('[role="dialog"]'));
+  const focusInDialog = () => view.page.evaluate(title => document.activeElement?.closest('[role="dialog"]')?.getAttribute('aria-label') === title, `${CLAUDE_MCP_NAME} response`);
   const focusOnOpener = () => view.page.evaluate(() => document.activeElement?.textContent === 'Response' && document.activeElement.tagName === 'BUTTON');
   await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call }, { type: 'tool_end', call: { ...call, result: body } });
   await view.button('Response').focus();
@@ -340,4 +347,47 @@ test('the response dialog holds keyboard focus and returns it, also after the ro
   await view.page.keyboard.press('Escape');
   await view.dialog.waitFor({ state: 'detached', timeout: 2500 });
   assert.equal(await focusOnOpener(), true, 'focus returns to the remounted opener');
+});
+
+// Review round 2, finding 2.1: an async question that arrives behind an open response mounts with its own
+// autofocus. The response must keep focus and keys, and the question must answer normally once it closes.
+test('a question arriving behind an open response cannot take its focus or send an answer', { timeout: 90000 }, async t => {
+  const title = `${CLAUDE_MCP_NAME} response`;
+  const question = replay([{ type: 'agentMessage', id: 'inventory-question', text: 'Which shelf?', delivery: 'async',
+    questions: [{ title: 'Which shelf?', options: ['North', 'South'] }] }])[1].interaction;
+  const body = Array.from({ length: 600 }, (_, i) => `row-${i} units=${i}`).join('\n') + '\nTAIL-question';
+  for (const verboseTools of [false, true]) {
+    const view = await open(t), where = verboseTools ? 'verbose' : 'compact';
+    const response = view.page.getByRole('dialog', { name: title });
+    const focusInResponse = () => view.page.evaluate(title => document.activeElement?.closest('[role="dialog"]')?.getAttribute('aria-label') === title, title);
+    const sends = () => view.page.evaluate(() => window.__outgoing.filter(message => message.type === 'send'));
+    const call = claudeCall('question-1');
+    await view.emit({ type: 'settings', settings: { verboseTools, showOutput: false } }, { type: 'sessionId', id: 'codex:inventory' },
+      { type: 'workspaceInfo', path: 'C:/inventory' }, { type: 'thinking_start' }, { type: 'tool_start', call }, { type: 'tool_end', call: { ...call, result: body } });
+    await view.button('Response').focus();
+    await view.page.keyboard.press('Enter');
+    await response.waitFor({ timeout: 2500 });
+    await view.emit({ type: 'text_chunk', text: 'Which shelf?' }, { type: 'interaction', request: question });
+    await view.page.getByText('Your input is needed', { exact: true }).waitFor({ timeout: 2500 });
+    await view.settle();
+    assert.equal(await focusInResponse(), true, `${where}: the response keeps focus when the question mounts`);
+    // What the review typed (Space, Tab, Enter), with Tab cycling through Close but never activating it.
+    for (const key of ['Space', 'ArrowDown', 'Tab', 'Tab', 'Enter', 'Space', 'Shift+Tab', 'Shift+Tab', 'Enter']) {
+      await view.page.keyboard.press(key);
+      assert.equal(await focusInResponse(), true, `${where}: ${key} stays in the response`);
+    }
+    await view.settle();
+    assert.equal(await view.page.locator('input[type="radio"]:checked').count(), 0, `${where}: no answer was chosen`);
+    assert.deepEqual(await sends(), [], `${where}: nothing was sent`);
+    assert.equal(await response.count(), 1, `${where}: the response is still open`);
+    await view.page.keyboard.press('Escape');
+    await response.waitFor({ state: 'detached', timeout: 2500 });
+    await view.page.getByRole('radio', { name: 'North' }).check();
+    await view.page.getByRole('button', { name: 'Submit answers' }).click();
+    await view.page.waitForFunction(() => window.__outgoing.some(message => message.type === 'send'), null, { timeout: 2500 });
+    const sent = await sends();
+    assert.equal(sent.length, 1, `${where}: the question answers once after the response closes`);
+    assert.equal(sent[0].expectedInteractionId, question.id);
+    assert.match(sent[0].text, /Which shelf\?\nNorth/);
+  }
 });
