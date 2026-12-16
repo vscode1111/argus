@@ -168,11 +168,15 @@ async function parentPage(t, records) {
   const browser = await chromium.launch({ executablePath: process.env.ARGUS_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
   after('browser close', () => browser.close());
   const page = await browser.newPage(), base = `http://127.0.0.1:${server.info.port}`;
-  const view = { page, server, research, workerId, loaded: [], sent: [], received: [], held: [], hold: null, graph: null, frozen: false, inject: null };
+  const view = { page, server, research, workerId, loaded: [], sent: [], received: [], held: [], hold: null, graph: null, frozen: false, inject: null, deferSend: null, deferred: [] };
   await page.routeWebSocket(/\/agent\?/, socket => {
     const dir = new URL(socket.url()).searchParams.get('dir'), upstream = socket.connectToServer();
     view.inject = frame => socket.send(JSON.stringify(frame));
-    socket.onMessage(message => { view.sent.push({ ...JSON.parse(String(message)), dir }); upstream.send(message); });
+    // deferSend keeps a page frame from the server until the test forwards it (view.deferred).
+    socket.onMessage(message => {
+      const frame = JSON.parse(String(message)); view.sent.push({ ...frame, dir });
+      if (view.deferSend?.(frame)) view.deferred.push(() => upstream.send(message)); else upstream.send(message);
+    });
     upstream.onMessage(message => {
       const frame = JSON.parse(String(message));
       // After an injected delta the page keeps it: later server deltas would not apply to it.
@@ -376,6 +380,48 @@ test("an error's New session, a provider switch and the host's New session drop 
     await host('clear');
     view.release();
     await view.stayed(`VS Code host New session, reply ${between ? 'between its newSession and clear' : 'after both'}: the parent is not resumed`);
+  }
+});
+
+// Review round 4: a second client on the same worker sends /clear. The page gets the server's clear with no
+// local action before it, then the reply to its own earlier lookup. Its lookup reaches the server only after
+// the clear, so the reply is a real hit for the old relationship. Immediate: clear and reply delivered back to
+// back; settled: clear alone, rendered (the parent chips gone), then the reply.
+test('a clear from another client drops a pending parent lookup', { timeout: 120000 }, async t => {
+  const view = await parentPage(t, (_server, research) => [parentRecord(research)]), { page, server, workerId } = view;
+  for (const immediate of [true, false]) {
+    await view.openWorker();
+    const peer = await server.connect(server.dir, workerId);
+    peer.send({ type: 'getSessionControl', requestId: 'peer-control' });
+    assert.equal((await peer.wait(frame => frame.requestId === 'peer-control')).sessionId, workerId, 'the second client is on the same worker');
+    await page.evaluate(() => {
+      window.clearReceipts = [];
+      window.addEventListener('message', ({ data }) => {
+        const group = !!document.querySelector('[role="group"][aria-label="Parent sessions"]');
+        if (data?.type === 'clear') window.clearReceipts.push({ type: 'clear', group });
+        if (data?.type === 'sessionFound') window.clearReceipts.push({ type: 'sessionFound', found: data.session?.id ?? null, group });
+      });
+    });
+    view.deferSend = frame => frame.type === 'findSession';
+    await view.chip().click();
+    await view.until(() => view.deferred.length === 1, 'the parent lookup is kept from the server');
+    view.deferSend = null;
+    view.hold = frame => view.held.length > 0 || frame.type === 'clear';
+    peer.send({ type: 'send', text: '/clear' });
+    await view.until(() => view.heldFrame('clear'), "the server's clear is held");
+    view.deferred.splice(0).forEach(send => send());
+    await view.until(() => view.heldFrame('sessionFound'), 'the lookup reply is held behind the clear');
+    if (!immediate) {
+      view.held.shift().deliver();
+      await view.until(async () => await view.chip().count() === 0, 'the cleared page shows no parent chip');
+    }
+    view.release();
+    const label = `clear from another client, ${immediate ? 'reply right behind it' : 'reply after it rendered'}`;
+    await view.stayed(`${label}: the parent is not resumed`);
+    const receipts = await page.evaluate(() => window.clearReceipts);
+    assert.deepEqual(receipts.map(({ type, found }) => found === undefined ? type : `${type}:${found}`), ['clear', `sessionFound:${parentId}`], `${label}: the page received the clear before the reply`);
+    if (immediate) assert.equal(receipts[1].group, true, 'the old parent group was still rendered when the reply arrived');
+    peer.ws.close();
   }
 });
 
