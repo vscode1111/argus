@@ -261,6 +261,50 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
     );
   }
 
+  // An MCP call is one row in both layouts: its name, the arguments (compact) and its control (A10.1).
+  // Verbose only boxes the row and adds the JSON below it. The row keeps its place in the tree, so a
+  // focused Response or Error button keeps focus when the layout setting changes.
+  if (mcp) {
+    return (
+      <div className={[styles.toolCall, error && styles.error].filter(Boolean).join(' ')}>
+        <div className={verboseTools ? styles.toolInput : undefined}>
+          <div className={styles.toolHeader}>
+            <span className={[styles.toolName, styles.mcpName, pending && styles.toolNamePending].filter(Boolean).join(' ')} title={name}>
+              {name}
+            </span>
+            {!verboseTools && showSummary && (
+              <span className={[styles.toolSummary, styles.mcpSummary].join(' ')} title={summary}>{summary}</span>
+            )}
+            {/* Literal text: an MCP card opens no file, whatever its arguments look like. */}
+            {!pending && (result || error && result === '' ? (
+              <button
+                type="button"
+                className={[styles.toolOutLink, error && styles.mcpError].filter(Boolean).join(' ')}
+                data-preview-key={responseKey}
+                onClick={() => previewer.open({
+                  kind: 'text',
+                  key: responseKey,
+                  path: `${name} ${error ? 'error' : 'response'}`,
+                  content: result || BARE_ERROR,
+                })}
+              >
+                {error ? 'Error' : 'Response'}
+              </button>
+            ) : result === '' ? (
+              <span className={styles.toolResultInline}>Empty response</span>
+            ) : (
+              <span className={styles.toolResultEmpty}>Response unavailable</span>
+            ))}
+          </div>
+          {verboseTools && JSON.stringify(input, null, 2)}
+        </div>
+        {showOutput && preview !== undefined && (
+          <div className={styles.toolResult}>{preview}</div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <>
       <div className={[styles.toolCall, shell && !verboseTools && styles.compactCommand, error && styles.error].filter(Boolean).join(' ')}>
@@ -368,19 +412,6 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
                   Diff
                 </a>
               </>
-            )}
-          </div>
-        )}
-        {/* Literal text: an MCP card opens no file, whatever its arguments look like. */}
-        {mcp && !pending && (
-          <div className={styles.toolResponse}>
-            {result || error && result === '' ? (
-              <button type="button" className={styles.toolOutLink} data-preview-key={responseKey}
-                onClick={() => previewer.open({ kind: 'text', key: responseKey, path: `${name} ${error ? 'error' : 'response'}`, content: result || BARE_ERROR })}>{error ? 'Error' : 'Response'}</button>
-            ) : result === '' ? (
-              <span className={styles.toolResultInline}>Empty response</span>
-            ) : (
-              <span className={styles.toolResultEmpty}>Response unavailable</span>
             )}
           </div>
         )}

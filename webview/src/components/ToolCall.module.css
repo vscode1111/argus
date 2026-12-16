@@ -131,7 +131,23 @@
 .toolOutLink:hover { opacity: 0.85; }
 button.toolOutLink { background: transparent; }
 
-.toolResponse { margin: 2px 0 0 4px; }
+/* An MCP row ends with its Response / Error control (A10.1). The arguments take only the room the name
+   and the control leave, and never more than their text; the name truncates only once they are gone, so
+   the control neither wraps nor leaves the row. Verbose mode boxes the same row above the JSON. */
+.toolInput > .toolHeader > .toolName { padding: 0; background: none; }
+.mcpError {
+  color: var(--error-fg);
+  border-color: var(--error-fg);
+}
+.mcpName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mcpSummary {
+  flex: 1 1 0;
+  max-width: max-content;
+}
 .responseText {
   margin: 0;
   padding: 8px 12px;
