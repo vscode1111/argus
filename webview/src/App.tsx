@@ -429,6 +429,7 @@ function AppInner() {
       } else if (t === 'newSession') {
         nextSelection(); // the VS Code host's New session (ChatPanel.newSession), forwarded to the server by chat.html
       } else if (t === 'clear') {
+        nextSelection(); // also a clear sent by another client: drop lookups made for the old session
         if (newSessionPending.current) {
           newSessionPending.current = false;
           pendingSessionId.current = null;
