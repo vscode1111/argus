@@ -502,7 +502,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         const now = Date.now();
         const parentProviderId = r.caller?.selection.providerId ?? String(msg.parentProviderId);
         // A tokenless controller names a Codex parent by id only; Codex opens it only in its recorded cwd.
-        const recorded = !r.caller && parentProviderId === 'codex' ? sessionRecord(parentId)?.cwd : undefined;
+        const recorded = !previous && !r.caller && parentProviderId === 'codex' ? sessionRecord(parentId)?.cwd : undefined;
         const parent: GraphNode = previous ?? { id: parentId, providerId: parentProviderId, role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? recorded ?? state.workspaceDir, createdAt: now, updatedAt: now };
         const child: GraphNode = { id: state.sessionId, providerId: binding.providerId, role: binding.role, title: binding.title, company, goal, workspace: binding.workspace, createdAt: now, updatedAt: now };
         const bound = task

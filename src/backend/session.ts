@@ -837,7 +837,8 @@ export function attachClientHandlers(
         }
         if (session) session.taskKey = readSessionTaskKeys()[session.id] ?? null;
       }
-      ws.send(JSON.stringify({ type: 'sessionFound', query, session }));
+      // Parent navigation tells its successive lookups for one id apart by an echoed request id.
+      ws.send(JSON.stringify({ type: 'sessionFound', query, session, ...(typeof msg.requestId === 'string' && { requestId: msg.requestId }) }));
     } else if (msg.type === 'getActiveSessions') {
       // Initial sync for a client that just connected; later changes arrive as
       // `activeSessions` pushes from notifyActiveSessions().
