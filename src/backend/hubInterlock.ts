@@ -7,7 +7,7 @@ import { canonicalSessionId } from '../shared/sessionId';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
 import {
-  HubInterlockStore, type ApprovedSelection, type IdentityRecord, type JournalOwner, type JournalRecord, type TransitionKind,
+  HubInterlockStore, type ApprovedSelection, type IdentityRecord, type JournalOwner, type JournalRecord, type ManagedNode, type NodeBinding, type TransitionKind,
 } from './hubInterlockStore';
 
 // Argus-local half of the Hub-centric design (Revision 4, rows 2-13 and 24, decision 2).
@@ -27,6 +27,7 @@ export type HubAdmissionReply =
   | { result: 'refused'; code: string };
 export interface HubDecision {
   transitionId: string; decision: 'commit' | 'abort'; bindingGeneration?: number; selection?: ApprovedSelection; mode?: string;
+  node?: NodeBinding;
 }
 export interface HubFact {
   operationKey: string; state: 'abandoned' | 'admitted' | 'terminal'; version: number; nativeTurn?: string; outcome?: string;
@@ -210,7 +211,12 @@ export class HubInterlock {
     this.store = options.store;
     this.hub = options.hub ?? unavailableHub;
     this.grants = options.grants ?? noGrants;
-    this.evidenceOf = options.evidenceOf ?? graphEvidence;
+    // A session the store holds as a managed node is placed by its own record; the graph is asked only for the rest.
+    const graph = options.evidenceOf ?? graphEvidence;
+    this.evidenceOf = sessionId => {
+      const node = this.store.managedNode(sessionId);
+      return node ? { kind: 'company', company: node.company } : graph(sessionId);
+    };
     this.admitTimeoutMs = options.admitTimeoutMs ?? ADMIT_TIMEOUT_MS;
     this.now = options.now ?? (() => performance.now());
     // Only a reservation whose process is gone becomes unknown (row 13); a live peer keeps its own.
@@ -275,6 +281,10 @@ export class HubInterlock {
       return this.store.reclassify(sessionId, record.version, 'plain');
     }
     return record;
+  }
+  /** The caller's own managed node, or undefined: what a delegated action needs to prove, read from the identity record. */
+  callerNode(sessionId: string): ManagedNode | undefined {
+    try { return this.store.managedNode(sessionId); } catch { return undefined; }
   }
   /** Classification without writing: for Stop, which must not depend on recording anything. */
   private peek(sessionId: string): IdentityRecord | 'legacy' | undefined {
@@ -611,7 +621,7 @@ export class HubInterlock {
   private applyDecision(identityKey: string, transitionId: string, decision: HubDecision): IdentityRecord {
     if (decision.transitionId !== transitionId || !['commit', 'abort'].includes(decision.decision)) throw Error('hub_transition_mismatch');
     const binding = decision.decision === 'commit' && decision.bindingGeneration !== undefined
-      ? { bindingGeneration: decision.bindingGeneration, selection: decision.selection, mode: decision.mode } : undefined;
+      ? { bindingGeneration: decision.bindingGeneration, selection: decision.selection, mode: decision.mode, node: decision.node } : undefined;
     return this.store.resolveTransition(identityKey, transitionId, decision.decision, binding);
   }
 }

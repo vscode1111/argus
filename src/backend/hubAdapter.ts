@@ -1,0 +1,281 @@
+import { createHash } from 'crypto';
+import {
+  HubUnavailable, type ControlClient, type ControlDecision, type HubAdmissionReply, type HubAdmissionRequest, type HubFact,
+} from './hubInterlock';
+import type { HubInterlockStore, JournalOwner, JournalRecord, ManagedNode } from './hubInterlockStore';
+import type { HubDisposition, HubLookup } from './hubService';
+
+// M2b adapter for a migrated company, S3a scope (design "Controller and proxy compatibility"). It maps the controller's
+// messages onto identity records and the Hub's admission, and refuses what only S3b may do. It is a module with
+// injected dependencies: nothing in the live message path calls it, and with the interlock switch off it is not built.
+// Setup and read messages never write native input; only an admitted `sendDetached` reaches `dispatch`.
+
+export const ADAPTER_VERSION = 1;
+export const S3B_MESSAGE =
+  'S3a pilot is reversible; this action is not. It needs the S3b forward decision.';
+
+/** Messages refused in S3a with a reason naming S3b (queue reads answer empty). */
+export const S3B_ONLY_MESSAGES = ['reserveAgentTurn', 'updateAgentScope', 'linkAgents', 'recordCorrection', 'enableReviewSlots',
+  'sendWhenIdle', 'requestRelay', 'cancelRelay'] as const;
+
+export class AdapterError extends Error { constructor(readonly code: string, message = code) { super(message); } }
+/** The dispatcher proves nothing was written; the intent is revoked and the operation abandoned. */
+export class NotWritten extends Error { constructor(readonly code: string) { super(code); } }
+
+export type ReceiptStatus = 'prepared' | 'dispatch-unknown' | 'admitted' | 'terminal' | 'refused';
+export interface Receipt { operationId: string; status: ReceiptStatus; turnId?: string; outcome?: string }
+
+export interface PilotTarget { company: string; node: ManagedNode }
+export interface DispatchRequest { operationId: string; text: string; mode: string; target: ManagedNode; sessionId: string }
+export interface AdapterDeps {
+  company: string;
+  store: HubInterlockStore;
+  hub: {
+    admit(request: HubAdmissionRequest): Promise<HubAdmissionReply>;
+    report(fact: HubFact): Promise<void>;
+  } & HubLookup;
+  /** The caller's session from `agentToken`, or undefined when the token names no live session. */
+  resolveCaller: (agentToken: unknown) => string | undefined;
+  /** The named pilot supervisor of the company, recorded at cutover (design S3a). */
+  pilotSupervisor: () => string | undefined;
+  /** The native write, called only after authorization and the local intent. Live delivery is not wired in this stage. */
+  dispatch: (request: DispatchRequest) => Promise<{ nativeTurn?: string }>;
+  stopDecision: (sessionId: string, client: ControlClient) => ControlDecision;
+  interrupt: (sessionId: string) => void;
+  owner: JournalOwner;
+  admitTimeoutMs?: number;
+}
+
+const OPERATION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const MODES = ['edit', 'plan', 'full-access'];
+const DETACHED_FIELDS = ['type', 'requestId', 'agentToken', 'company', 'goal', 'key', 'operationId', 'sessionId'];
+const SEND_FIELDS = ['text', 'expectedStoreId', 'expectedRevision', 'expectedMode', 'observedGrants'];
+
+/** Journal row to the receipt vocabulary the controller already reads. */
+export function receiptOf(operationId: string, record: JournalRecord): Receipt {
+  const base = { operationId, ...(record.nativeTurn && { turnId: record.nativeTurn }) };
+  switch (record.state) {
+    case 'reserved': return { ...base, status: 'prepared' };
+    // An intent exists: the write may have happened, so the outcome stays unknown until a native fact arrives.
+    case 'unknown': case 'intent': return { ...base, status: 'dispatch-unknown' };
+    case 'admitted': return { ...base, status: 'admitted' };
+    case 'terminal': return { ...base, status: 'terminal', ...(record.outcome && { outcome: record.outcome }) };
+    case 'abandoned': return { ...base, status: 'refused', outcome: record.outcome ?? 'abandoned' };
+    case 'acknowledged': return record.outcome?.startsWith('refused:') ? { ...base, status: 'refused', outcome: record.outcome.slice(8) }
+      : { ...base, status: 'terminal', ...(record.outcome && { outcome: record.outcome }) };
+  }
+}
+const operationKeyOf = (operationId: string): string => 'op:' + createHash('sha256').update(`detached:${operationId}`).digest('hex').slice(0, 48);
+const hash = (...parts: unknown[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+
+export class HubAdapter {
+  constructor(private readonly deps: AdapterDeps) {}
+
+  /** Authority ID of the projection: bound to this store and the company's authority generation. */
+  authorityId(): string {
+    const { generation, mode } = this.deps.store.companyMode(this.deps.company);
+    return `hub:${this.deps.store.storeId}:${this.deps.company}:${mode}:${generation}`;
+  }
+
+  /** `agentGraph` capability: the existing flags, plus the adapter; `detachedSend: 2` is kept. */
+  serverInfo(base: Record<string, unknown>): Record<string, unknown> {
+    return { ...base, teamAdapter: ADAPTER_VERSION, detachedSend: 2 };
+  }
+
+  /**
+   * Projection from identity records, in the snapshot's own terms: team alias as goal, node key, role, provider,
+   * model, effort, mode, focus, thinking, session and workspace. A binding without a stored approved mode, selection
+   * or generation is listed under `omitted` and never defaulted to full access.
+   */
+  agentGraph(): { storeId: string; company: string; supers: { key: string; sessionId: string }[];
+    scopes: { goal: string; workers: Record<string, Record<string, unknown>> }[]; omitted: { key: string; reason: string }[] } {
+    const nodes = this.deps.store.companyNodes(this.deps.company);
+    const scopes = new Map<string, Record<string, Record<string, unknown>>>();
+    const supers: { key: string; sessionId: string }[] = [];
+    const omitted: { key: string; reason: string }[] = [];
+    for (const { identity, node } of nodes) {
+      const selection = identity.selection;
+      const reason = !identity.mode ? 'hub_mode_missing' : !selection ? 'hub_selection_missing' : identity.bindingGeneration === undefined ? 'hub_generation_missing' : undefined;
+      if (reason) { omitted.push({ key: node.nodeKey, reason }); continue; }
+      if (node.role === 'super') { supers.push({ key: node.nodeKey, sessionId: identity.key }); continue; }
+      const workers = scopes.get(node.team!) ?? {};
+      workers[node.nodeKey] = { role: node.role, providerId: selection!.providerId, model: selection!.model, effort: selection!.effort,
+        mode: identity.mode, thinking: selection!.thinking, workspace: node.workspace, sessionId: identity.key,
+        revision: identity.bindingGeneration, ...(node.focus && { focus: node.focus }), ...(node.parent && { parent: node.parent }) };
+      scopes.set(node.team!, workers);
+    }
+    return { storeId: this.authorityId(), company: this.deps.company, supers,
+      scopes: [...scopes].map(([goal, workers]) => ({ goal, workers })), omitted };
+  }
+
+  // --- detached sends -----------------------------------------------------------------
+  private checkFields(msg: Record<string, unknown>, lookup: boolean): { operationId: string; sessionId: string } {
+    const allowed = lookup ? DETACHED_FIELDS : [...DETACHED_FIELDS, ...SEND_FIELDS];
+    const { operationId, sessionId } = msg;
+    if (Object.keys(msg).some(k => msg[k] !== undefined && !allowed.includes(k)) || typeof operationId !== 'string' || !OPERATION_ID.test(operationId)
+      || typeof sessionId !== 'string' || !/^codex:[A-Za-z0-9_-]{1,128}$/.test(sessionId)) throw new AdapterError('invalid_detached_request');
+    if (msg.company !== this.deps.company) throw new AdapterError('invalid_detached_request');
+    return { operationId, sessionId };
+  }
+  /** The caller must be the named pilot supervisor, managed and current, and the direct parent of the target. */
+  private authorize(msg: Record<string, unknown>, sessionId: string): { caller: ManagedNode; target: ManagedNode } {
+    const callerKey = this.deps.resolveCaller(msg.agentToken);
+    const supervisor = this.deps.pilotSupervisor();
+    const caller = callerKey ? this.deps.store.managedNode(callerKey) : undefined;
+    if (!caller || !callerKey || callerKey === sessionId) throw new AdapterError('agent_forbidden');
+    if (supervisor !== callerKey) throw new AdapterError('s3a_pilot_supervisor_only', 'In S3a only the named pilot supervisor may send');
+    const team = typeof msg.goal === 'string' ? msg.goal : undefined;
+    const target = typeof msg.key === 'string' && team ? this.deps.store.findNode(this.deps.company, team, msg.key) : undefined;
+    if (!target || target.identity.key !== sessionId || !['work', 'review'].includes(target.node.role)
+      || target.identity.selection?.providerId !== 'codex' || target.node.parent !== caller.node.nodeKey) throw new AdapterError('agent_forbidden');
+    return { caller, target };
+  }
+
+  async sendDetached(msg: Record<string, unknown>): Promise<Receipt> {
+    const { operationId, sessionId } = this.checkFields(msg, false);
+    const { target } = this.authorize(msg, sessionId);
+    const { identity } = target;
+    // The approved mode is stored with the binding or the send is refused: no default exists (design M2b `getAgentGraph`).
+    if (!identity.mode) throw new AdapterError('hub_mode_missing', 'This binding has no stored approved mode');
+    const text = msg.text;
+    if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 65536) throw new AdapterError('invalid_detached_text');
+    if (!MODES.includes(String(msg.expectedMode)) || !Array.isArray(msg.observedGrants) || !Number.isSafeInteger(msg.expectedRevision)) {
+      throw new AdapterError('detached_binding_changed');
+    }
+    const digest = hash('send', text, identity.mode, identity.key, identity.bindingGeneration);
+    const opKey = operationKeyOf(operationId);
+    const existing = this.deps.store.journal(opKey);
+    // A repeated operation ID returns its own disposition, whatever the binding is now. Only a request that never
+    // reached a Hub (a definite non-delivery) may ask again under the same ID.
+    if (existing && !(existing.state === 'acknowledged' && existing.outcome === 'refused:hub_unavailable')) return this.repeat(operationId, existing, digest);
+    if (msg.expectedStoreId !== this.authorityId() || msg.expectedRevision !== identity.bindingGeneration || msg.expectedMode !== identity.mode) {
+      throw new AdapterError('detached_binding_changed');
+    }
+    return this.run(operationId, opKey, digest, text, target);
+  }
+  private repeat(operationId: string, record: JournalRecord, digest: string): Receipt {
+    if (record.digest !== digest) throw new AdapterError('hub_idempotency_conflict', 'This operation ID was used for different input');
+    return receiptOf(operationId, record);
+  }
+  private async run(operationId: string, opKey: string, digest: string, text: string, target: ManagedNode): Promise<Receipt> {
+    const { store, hub } = this.deps;
+    const { identity } = target;
+    // Captured before the first Hub call (design "Cancellation generation"): a Stop during admission must fence this start.
+    const generation = store.cancellation(identity.key);
+    try { store.reserve(opKey, identity.key, digest, this.deps.owner); }
+    catch (error) {
+      const code = (error as Error).message;
+      throw new AdapterError(code === 'hub_journal_pressure' ? code : 'hub_identity_unavailable');
+    }
+    let reply: HubAdmissionReply | undefined;
+    try {
+      reply = await this.withTimeout(hub.admit({ operationKey: opKey, digest, identityKey: identity.key, company: this.deps.company,
+        bindingGeneration: identity.bindingGeneration, principal: 'agent', kind: 'start' }));
+    } catch (error) {
+      // Never reached the Hub: a definite non-delivery. Anything else may have committed there: unknown, nothing is written.
+      if (error instanceof HubUnavailable) store.markRefused(opKey, 'hub_unavailable'); else store.markUnknown(opKey);
+      return receiptOf(operationId, store.journal(opKey)!);
+    }
+    if (reply.result === 'refused') { store.markRefused(opKey, reply.code); return receiptOf(operationId, store.journal(opKey)!); }
+    if (reply.operationKey !== opKey || reply.bindingGeneration !== identity.bindingGeneration) {
+      store.markAbandoned(opKey, 'hub_binding_changed'); this.fact({ operationKey: opKey, state: 'abandoned' });
+      return receiptOf(operationId, store.journal(opKey)!);
+    }
+    const claim = store.claimIntent(opKey, (current, cancellation) =>
+      current?.state !== 'managed' || current.bindingGeneration !== identity.bindingGeneration ? 'hub_identity_changed'
+        : current.mode !== identity.mode ? 'hub_mode_changed' : cancellation !== generation ? 'hub_cancelled' : undefined);
+    if (!claim.won) {
+      if (claim.disposition) return receiptOf(operationId, claim.disposition);
+      store.markAbandoned(opKey, claim.code); this.fact({ operationKey: opKey, state: 'abandoned' });
+      return receiptOf(operationId, store.journal(opKey)!);
+    }
+    try {
+      const written = await this.deps.dispatch({ operationId, text, mode: identity.mode!, target, sessionId: identity.key });
+      store.markAdmitted(opKey, written.nativeTurn);
+      this.fact({ operationKey: opKey, state: 'admitted', nativeTurn: written.nativeTurn });
+    } catch (error) {
+      // Only a proven non-write abandons; any other failure keeps the intent and the outcome unknown.
+      if (error instanceof NotWritten) { store.revokeUnwrittenIntent(opKey, error.code); this.fact({ operationKey: opKey, state: 'abandoned' }); }
+    }
+    return receiptOf(operationId, store.journal(opKey)!);
+  }
+  private fact(fact: Omit<HubFact, 'version'>): void {
+    const version = this.deps.store.journal(fact.operationKey)?.version ?? 0;
+    // Fire and forget: a lost fact is reconciled by lookup when the Hub is reached again.
+    void this.deps.hub.report({ ...fact, version }).catch(() => { /* reconciled later */ });
+  }
+  private withTimeout<T>(promise: Promise<T>): Promise<T> {
+    const ms = this.deps.admitTimeoutMs ?? 1500;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('hub_admission_timeout')), ms);
+      promise.then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  }
+
+  /**
+   * Receipt lookup, also after a lost reply. A local `unknown` row is resolved against the Hub: the Hub never
+   * committed or authorized a key that has no local intent, so the key is abandoned, once. A Hub that cannot be
+   * reached leaves the row unknown.
+   */
+  async getDetachedReceipt(msg: Record<string, unknown>): Promise<Receipt> {
+    const { operationId, sessionId } = this.checkFields(msg, true);
+    this.authorize(msg, sessionId);
+    const opKey = operationKeyOf(operationId);
+    const record = this.deps.store.journal(opKey);
+    if (!record) throw new AdapterError('unknown_operation');
+    if (record.state !== 'unknown') return receiptOf(operationId, record);
+    let disposition: HubDisposition;
+    try { disposition = await this.withTimeout(this.deps.hub.lookup(opKey)); } catch { return receiptOf(operationId, record); }
+    if (['unknown-key', 'refused', 'authorized', 'abandoned'].includes(disposition.state)) {
+      // No intent exists locally for an `unknown` row, so a write is impossible: this is proven non-dispatch.
+      const settled = this.deps.store.markAbandoned(opKey, `hub_${disposition.state}`);
+      this.fact({ operationKey: opKey, state: 'abandoned' });
+      return receiptOf(operationId, settled);
+    }
+    return receiptOf(operationId, record);
+  }
+
+  // --- stop and the rest ---------------------------------------------------------------
+  /** Local only: the owner's UI host always, or a holder with a valid grant. No reservation and no Hub call. */
+  stop(msg: Record<string, unknown>, client: ControlClient): { type: 'sessionStopAccepted'; requestId?: unknown; sessionId: string } {
+    const sessionId = msg.expectedSessionId;
+    if (typeof sessionId !== 'string') throw new AdapterError('invalid_stop_request');
+    const decision = this.deps.stopDecision(sessionId, client);
+    if (!decision.allowed) throw new AdapterError(decision.code);
+    this.deps.interrupt(sessionId);
+    return { type: 'sessionStopAccepted', requestId: msg.requestId, sessionId };
+  }
+
+  /**
+   * One entry for the live path to use later. `handled: false` means the message belongs to the local runtime and
+   * this adapter has no row for it. A `reserveAgentTurn` from respond (no `fresh` field) is a local check.
+   */
+  async handle(msg: Record<string, unknown>, client: ControlClient, baseInfo: Record<string, unknown> = {}):
+    Promise<{ handled: false } | { handled: true; reply: unknown } | { handled: true; error: { code: string; message: string } }> {
+    const type = String(msg.type);
+    try {
+      switch (type) {
+        case 'getServerInfo': return { handled: true, reply: { agentGraph: this.serverInfo(baseInfo) } };
+        case 'getAgentGraph': return { handled: true, reply: this.agentGraph() };
+        case 'sendDetached': return { handled: true, reply: await this.sendDetached(msg) };
+        case 'getDetachedReceipt': return { handled: true, reply: await this.getDetachedReceipt(msg) };
+        case 'stop': return { handled: true, reply: this.stop(msg, client) };
+        case 'reserveAgentTurn':
+          // Only the respond variant is a local check; run and send always carry `fresh`.
+          if (msg.fresh === undefined) return { handled: false };
+          return this.refuse(type);
+        case 'getIdleQueue': return { handled: true, reply: { queue: [] } };
+        case 'listArchivedAgentScopes': case 'filterLegacyAgentGoals':
+          return { handled: true, reply: { archived: [], goals: [], pointer: 'This company is managed by Hub teams.' } };
+        case 'registerAgentSuper':
+          return { handled: true, error: { code: 'hub_super_registered_before_cutover', message: 'The root is registered before the freeze; it cannot be registered after cutover' } };
+        default:
+          return (S3B_ONLY_MESSAGES as readonly string[]).includes(type) ? this.refuse(type) : { handled: false };
+      }
+    } catch (error) {
+      if (error instanceof AdapterError) return { handled: true, error: { code: error.code, message: error.message } };
+      throw error;
+    }
+  }
+  private refuse(type: string) { return { handled: true as const, error: { code: 'hub_s3b_only', message: `${S3B_MESSAGE} (${type})` } }; }
+}

@@ -11,6 +11,10 @@ const { randomUUID } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const WebSocket = require('ws');
 
+// A canary Hub: a real discovery file and a listening port. With the switch off nothing may read the file or connect.
+const net = require('node:net');
+const canary = { reads: [], connections: 0 };
+
 const out = path.resolve(process.env.ARGUS_TEST_OUT || path.join(__dirname, '../out'));
 const base = path.resolve(__dirname, '../tmp'); fs.mkdirSync(base, { recursive: true });
 const dir = fs.mkdtempSync(path.join(base, 'hub-switch-off-'));
@@ -39,6 +43,15 @@ const agentDelivery = require(path.join(out, 'backend/agentDelivery'));
 // Present only on builds that carry the interlock; the pre-interlock build has none of it.
 const interlockModule = fs.existsSync(path.join(out, 'backend/hubInterlock.js')) ? require(path.join(out, 'backend/hubInterlock')) : undefined;
 const interlockFiles = () => fs.readdirSync(dir).filter(name => /hub-interlock/i.test(name));
+
+const canaryData = path.join(dir, 'canary-hub-data'); fs.mkdirSync(canaryData);
+process.env.ARGUS_HUB_DATA = canaryData;
+const canaryServer = net.createServer(socket => { canary.connections++; socket.destroy(); }).listen(0, '127.0.0.1', () => {
+  fs.writeFileSync(path.join(canaryData, 'daemon.json'), JSON.stringify({ port: canaryServer.address().port, instance: 'canary', protocols: [1], pid: 1, startedAt: 'x' }));
+});
+const realReadFileSync = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) { if (String(file).startsWith(canaryData)) canary.reads.push(String(file)); return realReadFileSync.call(this, file, ...rest); };
+const HUB_CLIENT_MODULES = ['hubWire', 'hubPeerKeys', 'hubService', 'hubAdapter'];
 
 const UI_ORIGIN = 'http://localhost:5173';
 const sockets = [], runtimes = [], calls = [], live = [];
@@ -81,6 +94,7 @@ after(async () => {
   for (const ws of sockets) ws.terminate();
   for (const runtime of [...runtimes, ...live]) { try { runtime.dispose(); } catch { /* scripted transport */ } }
   server?.close();
+  fs.readFileSync = realReadFileSync; canaryServer.close();
   try { require(path.join(out, 'backend/sessionStats')).closeStatsDatabase(); } catch { /* older build */ }
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
@@ -471,5 +485,17 @@ test('switch off: a plain send reads no graph membership, and no interlock store
   assert.equal(session.starts().length, 1);
   assert.equal(reads, 0);
   if (interlockModule) assert.equal(interlockModule.hubInterlockEnabled(), false);
+  assert.deepEqual(interlockFiles(), []);
+});
+
+test('switch off: the Hub client, wire, key and adapter modules are never loaded; no discovery read, no connection, no key read', async () => {
+  const session = codexSession();
+  await session.runtime.send({ text: 'one more plain send', mode: 'edit' });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const loaded = Object.keys(require.cache).filter(file => HUB_CLIENT_MODULES.some(name => file.endsWith(path.join('backend', name + '.js'))));
+  assert.deepEqual(loaded, []);
+  assert.deepEqual(canary.reads, []);
+  assert.equal(canary.connections, 0);
+  assert.equal(process.env.ARGUS_HUB_PEERS_FILE, undefined);
   assert.deepEqual(interlockFiles(), []);
 });

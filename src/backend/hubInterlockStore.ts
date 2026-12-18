@@ -12,7 +12,13 @@ export type IdentityState = 'plain' | 'pending' | 'managed' | 'unknown';
 export type TransitionKind = 'adopt' | 'import' | 'release' | 'launch';
 export type CompanyMode = 'legacy' | 'frozen' | 'hub';
 export interface ApprovedSelection { providerId: string; model: string; effort: string; thinking: boolean }
-export interface ManagedBinding { bindingGeneration: number; selection?: ApprovedSelection; mode?: string }
+export type NodeRole = 'super' | 'orchestrator' | 'work' | 'review';
+/** Where a managed session sits in its company's tree (design "Entity model", Node and Binding). A super has no team. */
+export interface NodeBinding { team?: string; nodeKey: string; role: NodeRole; workspace: string; focus?: string; parent?: string }
+export interface ManagedBinding { bindingGeneration: number; selection?: ApprovedSelection; mode?: string; node?: NodeBinding }
+/** A managed identity joined with its node: the lookup record the adapter and the interlock read. */
+export interface ManagedNode { identity: IdentityRecord; company: string; node: NodeBinding }
+const ROLES: readonly string[] = ['super', 'orchestrator', 'work', 'review'];
 export interface IdentityRecord {
   key: string;
   state: IdentityState;
@@ -95,6 +101,25 @@ function selectCancellation(db: Database, identityKey: string): number {
   return row?.generation ?? 0;
 }
 
+type BindingRow = { identity_key: string; company: string; team: string; node_key: string; role: NodeRole; workspace: string; focus: string | null; parent: string | null };
+function nodeFromRow(row: BindingRow): NodeBinding {
+  return { nodeKey: row.node_key, role: row.role, workspace: row.workspace,
+    ...(row.team && { team: row.team }), ...(row.focus && { focus: row.focus }), ...(row.parent && { parent: row.parent }) };
+}
+function selectManaged(db: Database, row: BindingRow | undefined): ManagedNode | undefined {
+  const identity = row && selectIdentity(db, row.identity_key);
+  // A binding row without a managed identity is never an authority: the identity record decides.
+  return row && identity?.state === 'managed' && identity.company === row.company
+    ? { identity, company: row.company, node: nodeFromRow(row) } : undefined;
+}
+function checkedNode(node: NodeBinding): NodeBinding {
+  if (!ROLES.includes(node.role)) throw Error('hub_interlock_invalid_role');
+  if ((node.role === 'super') !== (node.team === undefined)) throw Error('hub_interlock_invalid_team');
+  key(node.nodeKey, 'node'); if (node.parent !== undefined) key(node.parent, 'node'); if (node.team !== undefined) key(node.team, 'team');
+  if (typeof node.workspace !== 'string' || !node.workspace) throw Error('hub_interlock_invalid_workspace');
+  return node;
+}
+
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS hub_meta (
     id INTEGER PRIMARY KEY CHECK(id = 1), store_id TEXT NOT NULL, lost_state INTEGER NOT NULL CHECK(lost_state IN (0,1))
@@ -110,6 +135,13 @@ const SCHEMA = `
     hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)),
     updated_at INTEGER NOT NULL,
     CHECK((state = 'pending') = (transition_id IS NOT NULL AND transition_kind IS NOT NULL))
+  );
+  CREATE TABLE IF NOT EXISTS hub_binding (
+    identity_key TEXT PRIMARY KEY REFERENCES hub_identity(key),
+    company TEXT NOT NULL, team TEXT NOT NULL, node_key TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('super','orchestrator','work','review')),
+    workspace TEXT NOT NULL, focus TEXT, parent TEXT,
+    UNIQUE(company, team, node_key)
   );
   CREATE TABLE IF NOT EXISTS hub_cancellation (key TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation >= 0));
   CREATE TABLE IF NOT EXISTS hub_company_authority (
@@ -314,10 +346,19 @@ export class HubInterlockStore {
     const state = toManaged ? 'managed' : decision === 'abort' && current.priorState === 'unknown' ? 'unknown' : 'plain';
     // A rollback keeps the record as hidden as it was; only a commit or an owner reveal shows it.
     const hidden = decision === 'abort' && current.hidden;
-    return this.writeIdentity(db, { key: current.key, state, hidden, ...launchId,
+    const written = this.writeIdentity(db, { key: current.key, state, hidden, ...launchId,
       ...(state !== 'plain' && { company: current.company }),
       ...(toManaged && { bindingGeneration: binding!.bindingGeneration, selection: binding!.selection, mode: binding!.mode }) },
     current);
+    // The node record commits with the identity or not at all. A release that commits retires it.
+    if (decision === 'commit' && toManaged && managed?.node && !current.key.startsWith('launch:')) this.writeBinding(db, current.key, current.company!, checkedNode(managed.node));
+    if (decision === 'commit' && !toManaged) db.prepare('DELETE FROM hub_binding WHERE identity_key=?').run(current.key);
+    return written;
+  }
+  private writeBinding(db: Database, identityKey: string, company: string, node: NodeBinding): void {
+    db.prepare(`INSERT INTO hub_binding VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(identity_key) DO UPDATE SET company=excluded.company,
+      team=excluded.team, node_key=excluded.node_key, role=excluded.role, workspace=excluded.workspace, focus=excluded.focus, parent=excluded.parent`)
+      .run(identityKey, key(company, 'company'), node.team ?? '', node.nodeKey, node.role, node.workspace, node.focus ?? null, node.parent ?? null);
   }
   /** The owner's explicit resolution of an aborted launch (row 9): the session becomes plain and visible. */
   ownerRevealLaunch(identityKey: string, expectedVersion: number): IdentityRecord {
@@ -339,6 +380,23 @@ export class HubInterlockStore {
       if (current.state !== 'unknown' || current.hidden || current.launchId) throw Error('hub_identity_not_recoverable');
       return this.writeIdentity(db, { key: identityKey, state: 'plain', hidden: false }, current);
     });
+  }
+
+  // --- node lookup --------------------------------------------------------------------
+  /** The managed node of one session, or undefined: the identity record is the authority, not the graph. */
+  managedNode(identityKey: string): ManagedNode | undefined {
+    return this.database(db => selectManaged(db, db.prepare('SELECT * FROM hub_binding WHERE identity_key=?')
+      .get(key(identityKey, 'identity')) as BindingRow | undefined));
+  }
+  /** Team alias and node key to the session that holds the node. A super is looked up with no team. */
+  findNode(company: string, team: string | undefined, nodeKey: string): ManagedNode | undefined {
+    return this.database(db => selectManaged(db, db.prepare('SELECT * FROM hub_binding WHERE company=? AND team=? AND node_key=?')
+      .get(key(company, 'company'), team === undefined ? '' : key(team, 'team'), key(nodeKey, 'node')) as BindingRow | undefined));
+  }
+  /** Every managed node of a company, in a stable order, for the graph projection. */
+  companyNodes(company: string): ManagedNode[] {
+    return this.database(db => (db.prepare('SELECT * FROM hub_binding WHERE company=? ORDER BY team, node_key')
+      .all(key(company, 'company')) as BindingRow[]).map(row => selectManaged(db, row)).filter((row): row is ManagedNode => !!row));
   }
 
   // --- company authority --------------------------------------------------------------
