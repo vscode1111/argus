@@ -13,6 +13,7 @@ import { readConfig, writeConfig } from '../config';
 import type { ProviderSelection } from '../../shared/provider';
 import { deleteSessionStats, readSessionTaskKeys } from '../sessionStats';
 import { checkManagedApprovalAnswer, projectApproval } from '../managedApproval';
+import { filterHubVisible, hubInterlockEnabled, isHubHidden } from '../hubInterlock';
 
 function saveDefaultSelection(selection: ProviderSelection): void {
   const config = readConfig();
@@ -153,14 +154,18 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
         }
       }
       const lists = await Promise.all(providers().map(p => p.list(state.workspaceDir)));
-      const sessions = lists.flat().sort((a, b) => b.updatedAt - a.updatedAt);
+      let sessions = lists.flat().sort((a, b) => b.updatedAt - a.updatedAt);
+      // A session the Hub has not bound and committed stays out of the list; unknown visibility lists nothing.
+      if (hubInterlockEnabled()) sessions = filterHubVisible(sessions) ?? [];
       if (renamed) {
         const title = sessions.find(session => session.id === id)?.title;
         notifyAgentGraph(undefined, { type: 'sessionRenamed', id, title });
         if (title) broadcastToWorkspace(state.workspaceDir, JSON.stringify({ type: 'sessionRenamed', id, title }));
       }
       const taskKeys = readSessionTaskKeys();
-      reply({ type: 'sessionList', sessions: sessions.map(session => ({ ...session, taskKey: taskKeys[session.id] ?? null })), currentId: channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId });
+      const currentId = channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId;
+      reply({ type: 'sessionList', sessions: sessions.map(session => ({ ...session, taskKey: taskKeys[session.id] ?? null })),
+        currentId: hubInterlockEnabled() && isHubHidden(currentId) ? null : currentId });
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Provider request failed';

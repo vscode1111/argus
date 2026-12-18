@@ -1,0 +1,808 @@
+import { createHash, randomUUID } from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
+import { performance } from 'perf_hooks';
+import { CONFIG_PATH } from './config';
+import { canonicalSessionId } from '../shared/sessionId';
+import type { SessionState } from './sessionState';
+import type { SendAdmission, TurnInput } from './providers/types';
+import {
+  HubInterlockStore, type ApprovedSelection, type IdentityRecord, type JournalOwner, type JournalRecord, type TransitionKind,
+} from './hubInterlockStore';
+
+// Argus-local half of the Hub-centric design (Revision 4, rows 2-13 and 24, decision 2).
+// Behind the raw config key `hubInterlock` (true to enable), read once per process and
+// deliberately not in DEFAULT_CONFIG, so `updateSettings` over the WebSocket cannot switch
+// it. Off, nothing in this module runs: every caller checks hubInterlockEnabled() first.
+
+export type HubPrincipal = 'owner-ui' | 'agent' | 'tokenless' | 'system' | 'owner-relay' | 'derived';
+export type HubWriteKind = 'start' | 'inject';
+
+export interface HubAdmissionRequest {
+  operationKey: string; digest: string; identityKey: string; launchId?: string; company?: string;
+  bindingGeneration?: number; principal: HubPrincipal; kind: 'start';
+}
+export type HubAdmissionReply =
+  | { result: 'authorized'; operationKey: string; windowMs: number; bindingGeneration?: number }
+  | { result: 'refused'; code: string };
+export interface HubDecision {
+  transitionId: string; decision: 'commit' | 'abort'; bindingGeneration?: number; selection?: ApprovedSelection; mode?: string;
+}
+export interface HubFact {
+  operationKey: string; state: 'abandoned' | 'admitted' | 'terminal'; version: number; nativeTurn?: string; outcome?: string;
+}
+/** The Hub's answers this stage needs. The production Hub client arrives with stage S1. */
+export interface HubClient {
+  /** Reservation and authorization in one call (send to an idle existing session, or a launch's first send). */
+  admit(request: HubAdmissionRequest): Promise<HubAdmissionReply>;
+  /** Exactly one durable decision per transition ID: commit fails after abort, abort returns an earlier commit. */
+  decide(transitionId: string, decision: 'commit' | 'abort', expectedGeneration?: number): Promise<HubDecision>;
+  report(fact: HubFact): Promise<void>;
+}
+/** Delegated control grants (design "Holder proof"). No grant exists before the Hub stages. */
+export interface HubGrantStore {
+  holderGrant(agentToken: unknown, targetKey: string, action: 'stop' | 'inject'): { grantId: string } | undefined;
+}
+/** What the agent graph says about a session's company. `ambiguous` covers several companies or archived membership. */
+export type GraphEvidence = { kind: 'none' } | { kind: 'company'; company: string } | { kind: 'ambiguous' };
+
+/** A definite non-delivery: the request never reached a Hub, so nothing can have committed. */
+export class HubUnavailable extends Error { constructor() { super('hub_unavailable'); } }
+export const unavailableHub: HubClient = {
+  admit: () => Promise.reject(new HubUnavailable()),
+  decide: () => Promise.reject(new HubUnavailable()),
+  report: () => Promise.reject(new HubUnavailable()),
+};
+export const noGrants: HubGrantStore = { holderGrant: () => undefined };
+
+/** Refused before any native effect; nothing was written. `disposition` is the stored record of a repeated operation. */
+export class HubStartRefused extends Error {
+  constructor(readonly code: string, message: string, readonly disposition?: JournalRecord) { super(message); }
+}
+/** Refused at the last pre-write check. `cancelled` means a Stop won the race. */
+export class HubWriteRefused extends Error {
+  constructor(readonly code: string, readonly cancelled: boolean) {
+    super(cancelled ? 'Stopped before the input was written' : `Input was not written: ${code}`);
+  }
+}
+
+/**
+ * One admitted write. The provider calls check() before its own side effects, commit()
+ * synchronously right before the native frame, the evidence hooks when the provider proves
+ * them, and close() on every exit.
+ */
+export interface HubWriteGate {
+  readonly kind: HubWriteKind;
+  /** Set for a journaled (managed) start. */
+  readonly operationKey?: string;
+  /** Every veto, with no durable effect. Throws HubWriteRefused. */
+  check(kind: HubWriteKind): void;
+  /**
+   * Every veto, then the one durable right for a managed start, then `consume` (the
+   * caller's own irreversible admission effects). Nothing irreversible precedes the
+   * vetoes. If `consume` throws, the right is revoked as proven non-dispatch. `prepared`
+   * is the selection and mode the native request carries.
+   */
+  commit(kind: HubWriteKind, consume?: () => void, prepared?: PreparedWrite): void;
+  /** Correlated evidence that the native turn exists (a reply naming it). */
+  admitted(nativeTurn?: string): void;
+  /** Correlated evidence that the native turn ended. UI completion is not evidence. */
+  ended(outcome: string, nativeTurn?: string): void;
+  /** Every exit. Before commit: one durable abandoned fact and one report. After commit: no change. */
+  close(): void;
+}
+/** The provider's write boundary. Without a gate it only runs the caller's own admission effects. */
+export function commitHubWrite(gate: HubWriteGate | undefined, kind: HubWriteKind, consume?: () => void, prepared?: PreparedWrite): void {
+  if (gate) gate.commit(kind, consume, prepared); else consume?.();
+}
+
+export interface HubAdmitOptions {
+  admission?: SendAdmission;
+  /** The provider has a running turn: the write is an injection into it. */
+  active: boolean;
+  /** Identity of the running native turn for an injection (Codex turn ID, Claude process). */
+  activeTurn?: () => unknown;
+}
+
+const ADMIT_TIMEOUT_MS = 1500;
+const WINDOW_MARGIN_MS = 1000;
+
+export interface HubInterlockOptions {
+  store: HubInterlockStore;
+  hub?: HubClient;
+  grants?: HubGrantStore;
+  evidenceOf?: (sessionId: string) => GraphEvidence;
+  admitTimeoutMs?: number;
+  now?: () => number;
+  alive?: (pid: number) => boolean;
+}
+
+function sameSelection(a: ApprovedSelection | undefined, b: ApprovedSelection): boolean {
+  return !!a && a.providerId === b.providerId && a.model === b.model && a.effort === b.effort && a.thinking === b.thinking;
+}
+function digestOf(identityKey: string, input: TurnInput): string {
+  const images = (input.images ?? []).map(image => createHash('sha256').update(image.mediaType).update(image.data).digest('hex'));
+  const body = JSON.stringify({ identityKey, text: input.text ?? '', images, mode: input.mode ?? null });
+  return createHash('sha256').update(body).digest('hex');
+}
+function refuse(code: string, message: string, disposition?: JournalRecord): never {
+  throw new HubStartRefused(code, message, disposition);
+}
+function processAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+// Company association from every local record (design "Identity states"): graph nodes,
+// live and archived scopes (orchestrator and workers), super registrations and provider
+// ownership. Archived or provider-owned membership with no current company is ambiguous.
+// A read failure throws, which callers treat as uncertain rather than as plain.
+// Required at call time: agentGraphRequests pulls in the providers that import this module.
+export function graphEvidence(sessionId: string): GraphEvidence {
+  const { agentGraphService } = require('./agentGraphRequests') as typeof import('./agentGraphRequests');
+  const membership = agentGraphService().store.sessionMembership(sessionId);
+  const [company, ...others] = membership.companies;
+  if (others.length) return { kind: 'ambiguous' };
+  if (company) return { kind: 'company', company };
+  return membership.archived || membership.providerOwned ? { kind: 'ambiguous' } : { kind: 'none' };
+}
+
+// One order for admissions and stops in this process. A Stop fences every admission that began
+// before it, including one still waiting on the Hub, and nothing that begins after it, so a
+// send still queued behind the Stop keeps its ordinary order. The fence lives outside any
+// instance, so an owner Stop wins in this process even when the durable store cannot be opened.
+let receiptCounter = 0;
+function nextHubReceipt(): number { return ++receiptCounter; }
+const stopFences = new WeakMap<SessionState, number>();
+function fenceBefore(state: SessionState, receipt: number): void {
+  if ((stopFences.get(state) ?? 0) < receipt) stopFences.set(state, receipt);
+}
+
+/** What admission saw; every commit compares the live state against it. */
+interface AdmittedTarget {
+  state: SessionState;
+  input: TurnInput;
+  kind: HubWriteKind;
+  principal: HubPrincipal;
+  token?: unknown;
+  sessionId?: string;
+  launchKey?: string;
+  runtime: unknown;
+  activeTurn?: () => unknown;
+  turnAtAdmission?: unknown;
+  /** Position of this admission in the process order; a later Stop fences it. */
+  receipt: number;
+  durableGenerations: Map<string, number>;
+  /** Selection and mode frozen at admission; the prepared native request must still match. */
+  selection: ApprovedSelection;
+  mode: string;
+}
+/** What the provider actually put in the native request, compared at the last veto. */
+export interface PreparedWrite { selection: ApprovedSelection; mode?: string }
+type Classified = IdentityRecord | 'legacy' | 'fresh';
+type Identity = { kind: 'local'; fresh: boolean } | { kind: 'managed'; record: IdentityRecord } | { kind: 'launch'; record: IdentityRecord };
+/**
+ * A plain, legacy or fresh conversation runs the provider's own path unchanged, with one
+ * synchronous identity veto at its native frame. Everything else waits for admission.
+ */
+/** `hostDenied`: the host worker authority is configured and does not admit this socket. */
+export interface ControlClient { ui: boolean; agentToken: unknown; hostDenied?: boolean }
+export type ControlDecision = { allowed: true } | { allowed: false; code: string };
+export type HubRoute = { local: true; veto: () => void } | { local: false; admit: () => Promise<HubWriteGate> };
+
+export class HubInterlock {
+  readonly store: HubInterlockStore;
+  private readonly hub: HubClient;
+  private readonly grants: HubGrantStore;
+  private readonly evidenceOf: (sessionId: string) => GraphEvidence;
+  private readonly admitTimeoutMs: number;
+  private readonly now: () => number;
+  private readonly owner: JournalOwner = { pid: process.pid, instance: randomUUID() };
+  private readonly launches = new WeakMap<SessionState, string>();
+  private readonly principals = new WeakMap<object, { principal: HubPrincipal; token?: unknown }>();
+  /** Conversations created locally with no session yet: their first ID is recorded plain. */
+  private readonly freshStates = new WeakSet<SessionState>();
+  /** Launch key to the native session it bound; absent while the bind has not succeeded. */
+  private readonly boundLaunches = new Map<string, string>();
+  /** Native sessions of a launch whose bind has not yet reached the store: hidden from memory. */
+  private readonly unboundSessions = new Map<string, string>();
+
+  constructor(options: HubInterlockOptions) {
+    this.store = options.store;
+    this.hub = options.hub ?? unavailableHub;
+    this.grants = options.grants ?? noGrants;
+    this.evidenceOf = options.evidenceOf ?? graphEvidence;
+    this.admitTimeoutMs = options.admitTimeoutMs ?? ADMIT_TIMEOUT_MS;
+    this.now = options.now ?? (() => performance.now());
+    // Only a reservation whose process is gone becomes unknown (row 13); a live peer keeps its own.
+    this.store.recoverDeadReservations(this.owner, options.alive ?? processAlive);
+  }
+
+  tagPrincipal(input: object, principal: HubPrincipal, token?: unknown): void { this.principals.set(input, { principal, token }); }
+  // A send nobody tagged and no scheduler names is `derived` (an error retry, a continuation):
+  // managed work refuses it rather than guessing which request it repeats.
+  private principalOf(input: TurnInput, admission?: SendAdmission): { principal: HubPrincipal; token?: unknown } {
+    const tagged = this.principals.get(input);
+    if (tagged) return tagged;
+    if (admission?.relaySessionId) return { principal: 'owner-relay' };
+    if (admission?.automatic || admission?.approvalNotice) return { principal: 'system' };
+    if (admission?.detached || admission?.inboxOnly) return { principal: 'agent' };
+    return { principal: 'derived' };
+  }
+
+  // --- cancellation -------------------------------------------------------------------
+  private cancellationKeys(state: SessionState): string[] {
+    const launch = this.launches.get(state);
+    return [state.sessionId, launch].filter((value): value is string => !!value);
+  }
+  /**
+   * Stop, `/clear` or the force-error kill, after its target checks: fence every admission
+   * that began before this call, then advance the durable generation (row 11).
+   */
+  cancel(state: SessionState): void {
+    fenceBefore(state, nextHubReceipt());
+    const keys = this.cancellationKeys(state);
+    if (keys.length) { try { this.store.advanceCancellation(...keys); } catch { /* the fence already holds in this process */ } }
+  }
+  private cancelled(target: AdmittedTarget): boolean {
+    if ((stopFences.get(target.state) ?? 0) > target.receipt) return true;
+    try {
+      for (const [key, generation] of target.durableGenerations) if (this.store.cancellation(key) !== generation) return true;
+      return false;
+    } catch { return true; }
+  }
+
+  // --- identity -----------------------------------------------------------------------
+  private companyIsLegacy(evidence: GraphEvidence): boolean {
+    return evidence.kind === 'company' && this.store.companyMode(evidence.company).mode === 'legacy';
+  }
+  /**
+   * Plain needs positive evidence: a readable graph with no membership anywhere. A legacy
+   * company keeps the graph rules and gets no record. Anything else is unknown. A cached
+   * plain record yields to later company evidence, and an unknown record that is now
+   * provably plain is reclassified, both generation-checked. After lost state an
+   * unrecorded session may have been managed, so it stays unknown until the owner recovers it.
+   */
+  classify(sessionId: string): IdentityRecord | 'legacy' {
+    const record = this.store.identity(sessionId);
+    if (record?.state === 'pending' || record?.state === 'managed') return record;
+    const evidence = this.evidenceOf(sessionId);
+    if (this.companyIsLegacy(evidence) && !record?.hidden) return 'legacy';
+    const company = evidence.kind === 'company' ? evidence.company : undefined;
+    const plainEvidence = evidence.kind === 'none' && !this.store.lostState;
+    if (!record) return this.store.recordFirst(sessionId, plainEvidence ? 'plain' : 'unknown', company);
+    if (record.state === 'plain' && evidence.kind !== 'none') return this.store.reclassify(sessionId, record.version, 'unknown', company);
+    if (record.state === 'unknown' && plainEvidence && !record.hidden && !record.launchId) {
+      return this.store.reclassify(sessionId, record.version, 'plain');
+    }
+    return record;
+  }
+  /** Classification without writing: for Stop, which must not depend on recording anything. */
+  private peek(sessionId: string): IdentityRecord | 'legacy' | undefined {
+    const record = this.store.identity(sessionId);
+    if (record) return record;
+    const evidence = this.evidenceOf(sessionId);
+    if (evidence.kind === 'none' && !this.store.lostState) return undefined;
+    if (this.companyIsLegacy(evidence)) return 'legacy';
+    return { key: sessionId, state: 'unknown', version: 0, hidden: false };
+  }
+  // A launch is addressed by its launch key until its native session is bound, then by the
+  // session. A native session whose bind has not reached the store is refused, never treated as plain.
+  private currentIdentity(state: SessionState): Classified {
+    const launch = this.launches.get(state);
+    if (!launch) return state.sessionId ? this.classify(state.sessionId) : 'fresh';
+    if (state.sessionId && this.boundLaunches.get(launch) !== state.sessionId) this.retryBind(launch, state.sessionId);
+    if (state.sessionId && this.boundLaunches.get(launch) !== state.sessionId) {
+      refuse('hub_launch_unbound', 'This launch is not yet bound to its conversation');
+    }
+    return this.store.identity(state.sessionId ?? launch) ?? refuse('hub_launch_unbound', 'This launch has no identity record');
+  }
+  private resolveIdentity(state: SessionState, principal: HubPrincipal): Identity {
+    const current = this.currentIdentity(state);
+    if (current === 'fresh' || current === 'legacy' || current.state === 'plain') return { kind: 'local', fresh: current === 'fresh' };
+    const launch = this.launches.get(state);
+    if (launch && current.key === launch) return { kind: 'launch', record: this.firstSendRight(current, principal) };
+    if (current.state === 'pending') {
+      refuse('hub_identity_pending', 'This conversation has a pending ownership transition; input is blocked until it resolves');
+    }
+    if (current.state === 'unknown') refuse('hub_identity_unknown', 'Managed identity uncertain');
+    if (principal === 'tokenless') refuse('hub_principal_refused', 'Only the owner or its supervisor can start managed work');
+    return { kind: 'managed', record: current };
+  }
+  // Row 7: the one send a pending launch may make, before any native session exists.
+  private firstSendRight(record: IdentityRecord, principal: HubPrincipal): IdentityRecord {
+    if (record.state !== 'pending' || record.transitionKind !== 'launch') refuse('hub_identity_unknown', 'This launch was not bound');
+    if (this.store.launchOperationCount(record.key) > 0) {
+      refuse('hub_identity_pending', 'This launch already sent its first input; it is blocked until the Hub binds it');
+    }
+    if (principal === 'tokenless') refuse('hub_principal_refused', 'Only the owner or its supervisor can start managed work');
+    return record;
+  }
+
+  stopDecision(state: SessionState, client: ControlClient): ControlDecision {
+    // Owner Stop through the UI host is local and unconditional (decision 2).
+    if (client.ui && client.agentToken === undefined && !client.hostDenied) return { allowed: true };
+    // An unbound launch session is addressed by its launch, never by an ID no record names.
+    const launch = this.launches.get(state);
+    const key = launch && (!state.sessionId || this.boundLaunches.get(launch) !== state.sessionId) ? launch : state.sessionId;
+    if (!key) return { allowed: true };
+    let record: IdentityRecord | 'legacy' | undefined;
+    try { record = key.startsWith('launch:') ? this.store.identity(key) : this.peek(key); }
+    catch { record = { key, state: 'unknown', version: 0, hidden: false }; }
+    if (!record || record === 'legacy' || record.state === 'plain') return { allowed: true };
+    // A host the worker authority does not admit gets no control of managed work, whatever the message.
+    if (client.hostDenied) return { allowed: false, code: 'agent_forbidden' };
+    if (client.agentToken === undefined) return client.ui ? { allowed: true } : { allowed: false, code: 'hub_stop_forbidden' };
+    // Delegated Stop needs a valid holder grant; none exists until the Hub grant stage.
+    return this.grants.holderGrant(client.agentToken, key, 'stop') ? { allowed: true } : { allowed: false, code: 'hub_grant_required' };
+  }
+
+  // --- admission ----------------------------------------------------------------------
+  /**
+   * Synchronous: a plain, legacy or fresh conversation keeps the provider's own path, with no
+   * await and no journal, and only re-reads its identity at the native frame. Managed work and
+   * a launch's first send go through admit(). A refusal throws before any provider effect.
+   */
+  route(state: SessionState, input: TurnInput, options: HubAdmitOptions): HubRoute {
+    let current: Classified;
+    try { current = this.currentIdentity(state); }
+    catch (error) {
+      if (error instanceof HubStartRefused) throw error;
+      refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store or graph is unavailable');
+    }
+    if (current === 'fresh' || current === 'legacy' || current.state === 'plain') {
+      if (current === 'fresh') this.freshStates.add(state);
+      return { local: true, veto: () => this.localVeto(state) };
+    }
+    return { local: false, admit: () => this.admit(state, input, options) };
+  }
+  /** The local path's one check at the frame: the conversation must still be plain, legacy or fresh. */
+  private localVeto(state: SessionState): void {
+    if (!state.sessionId) return;
+    let record: IdentityRecord | undefined;
+    try { record = this.store.identity(state.sessionId); } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
+    if (record && record.state !== 'plain') throw new HubWriteRefused('hub_identity_changed', false);
+  }
+  async admit(state: SessionState, input: TurnInput, options: HubAdmitOptions): Promise<HubWriteGate> {
+    const { principal, token } = this.principalOf(input, options.admission);
+    let target: AdmittedTarget;
+    let identity: Identity;
+    try {
+      target = this.describe(state, input, options, principal, token);
+      identity = this.resolveIdentity(state, principal);
+    } catch (error) {
+      if (error instanceof HubStartRefused) throw error;
+      refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store or graph is unavailable');
+    }
+    if (identity.kind === 'local') return new LocalGate(this, target);
+    // Managed work names the request it serves; a retry or continuation that cannot is refused.
+    if (principal === 'derived') refuse('hub_operation_unidentified', 'This input does not name the request it repeats');
+    if (target.kind === 'inject') {
+      if (identity.kind === 'launch') refuse('hub_identity_pending', 'A pending launch has no running turn to write into');
+      return new ManagedInjectGate(this, target, identity.record);
+    }
+    if (identity.kind === 'managed') this.checkApproved(target, identity.record);
+    const operationKey = this.reserveOperation(target, identity.record, options.admission?.operationKey);
+    const deadline = await this.authorize(operationKey, target, identity.record);
+    return new ManagedStartGate(this, target, identity.record, operationKey, deadline, identity.kind === 'launch');
+  }
+  private describe(state: SessionState, input: TurnInput, options: HubAdmitOptions,
+    principal: HubPrincipal, token: unknown): AdmittedTarget {
+    const durableGenerations = new Map<string, number>();
+    for (const key of this.cancellationKeys(state)) durableGenerations.set(key, this.store.cancellation(key));
+    return { state, input, principal, token, kind: options.active ? 'inject' : 'start',
+      sessionId: state.sessionId, launchKey: this.launches.get(state), runtime: state.runtime,
+      activeTurn: options.activeTurn, turnAtAdmission: options.activeTurn?.(),
+      receipt: nextHubReceipt(), durableGenerations, selection: { ...state.selection }, mode: input.mode ?? '' };
+  }
+  private checkApproved(target: AdmittedTarget, record: IdentityRecord): void {
+    if (!record.mode) refuse('hub_mode_missing', 'This managed binding has no approved mode');
+    if ((target.input.mode ?? '') !== record.mode) refuse('hub_mode_mismatch', 'The requested mode differs from the approved mode');
+    if (!sameSelection(record.selection, target.state.selection)) {
+      refuse('hub_selection_mismatch', 'The session selection differs from the approved selection');
+    }
+  }
+  // A caller's stable operation ID names the same right on every retry: a repeat never gets
+  // a second key, and returns the stored disposition instead of calling the Hub again.
+  private reserveOperation(target: AdmittedTarget, record: IdentityRecord, callerKey?: string): string {
+    const operationKey = callerKey ? 'op:' + createHash('sha256').update(callerKey).digest('hex').slice(0, 48) : randomUUID();
+    let reserved: ReturnType<HubInterlockStore['reserve']>;
+    try { reserved = this.store.reserve(operationKey, record.key, digestOf(record.key, target.input), this.owner); }
+    catch (error) {
+      const code = (error as Error).message;
+      if (code === 'hub_journal_pressure') refuse(code, 'Journal pressure: no room to record this operation');
+      if (code === 'hub_idempotency_conflict') refuse(code, 'This operation ID was already used for different input');
+      refuse('hub_identity_unavailable', 'Managed identity uncertain: the dispatch journal is unavailable');
+    }
+    if (!reserved.created) refuseRepeated(reserved.record);
+    return operationKey;
+  }
+  private async authorize(operationKey: string, target: AdmittedTarget, record: IdentityRecord): Promise<number> {
+    const sentAt = this.now();
+    let reply: HubAdmissionReply;
+    try { reply = await this.askHub(this.admissionRequest(operationKey, target, record)); }
+    catch (error) {
+      if (error instanceof HubUnavailable) {
+        this.store.markRefused(operationKey, 'hub_unavailable');
+        refuse('hub_unavailable', 'Hub unavailable: managed work cannot start');
+      }
+      // A timeout or a lost reply is unknown; nothing is written and nothing is retried (row 13).
+      this.store.markUnknown(operationKey);
+      refuse('hub_admission_unknown', 'Hub admission outcome unknown; nothing was written');
+    }
+    // A reply that lands after the timeout is as uncertain as no reply, whatever the timer did.
+    if (this.now() - sentAt > this.admitTimeoutMs) {
+      this.store.markUnknown(operationKey);
+      refuse('hub_admission_unknown', 'Hub admission reply arrived too late; nothing was written');
+    }
+    if (reply.result === 'refused') {
+      this.store.markRefused(operationKey, reply.code);
+      refuse(reply.code, `Hub refused the start: ${reply.code}`);
+    }
+    if (reply.operationKey !== operationKey || reply.bindingGeneration !== record.bindingGeneration) {
+      this.abandon(operationKey, 'hub_binding_changed');
+      refuse('hub_binding_changed', 'The Hub authorized a different binding');
+    }
+    return sentAt + reply.windowMs - WINDOW_MARGIN_MS;
+  }
+  private admissionRequest(operationKey: string, target: AdmittedTarget, record: IdentityRecord): HubAdmissionRequest {
+    return { operationKey, digest: digestOf(record.key, target.input), identityKey: record.key, company: record.company,
+      ...(record.key.startsWith('launch:') && { launchId: record.key }),
+      bindingGeneration: record.bindingGeneration, principal: target.principal, kind: 'start' };
+  }
+  private askHub(request: HubAdmissionRequest): Promise<HubAdmissionReply> {
+    return new Promise<HubAdmissionReply>((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('hub_admission_timeout')), this.admitTimeoutMs);
+      this.hub.admit(request).then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  }
+
+  // --- checks shared by the gates -----------------------------------------------------
+  /**
+   * Vetoes every gate shares: kind, cancellation, the same runtime and conversation. An
+   * inject also needs the same running turn; a start spawns its own process before the write.
+   */
+  checkTarget(target: AdmittedTarget, kind: HubWriteKind): string | undefined {
+    if (kind !== target.kind) return 'hub_write_kind_changed';
+    if (this.cancelled(target)) return 'hub_cancelled';
+    const { state } = target;
+    if (target.runtime !== undefined && state.runtime !== target.runtime) return 'hub_target_changed';
+    if (target.sessionId !== undefined && state.sessionId !== target.sessionId) return 'hub_target_changed';
+    if (target.sessionId === undefined && state.sessionId !== undefined && target.launchKey
+      && this.boundLaunches.get(target.launchKey) !== state.sessionId) return 'hub_launch_unbound';
+    if (kind === 'inject' && target.activeTurn && target.activeTurn() !== target.turnAtAdmission) return 'hub_target_changed';
+    return undefined;
+  }
+  /** A local write stays local only while the live target is still plain, legacy or a fresh conversation. */
+  stillLocal(target: AdmittedTarget): boolean {
+    try {
+      const current = this.currentIdentity(target.state);
+      return current === 'fresh' || current === 'legacy' || current.state === 'plain';
+    } catch { return false; }
+  }
+  stillManaged(target: AdmittedTarget, approved: IdentityRecord): string | undefined {
+    let current: IdentityRecord | undefined;
+    try { current = this.store.identity(approved.key); } catch { return 'hub_identity_unavailable'; }
+    if (current?.state !== 'managed' || current.bindingGeneration !== approved.bindingGeneration) return 'hub_binding_changed';
+    if (target.principal === 'owner-ui') return undefined;
+    return this.grants.holderGrant(target.token, approved.key, 'inject') ? undefined : 'hub_grant_required';
+  }
+  /**
+   * Runs inside the intent transaction (see HubInterlockStore.claimIntent). The selection and
+   * mode frozen at admission must equal the current authority, the live session and what the
+   * provider actually put in the native request; an A/B/A change in between fails one of them.
+   */
+  intentGuard(target: AdmittedTarget, approved: IdentityRecord, deadline: number, launch: boolean, prepared?: PreparedWrite) {
+    const frozen = target.selection;
+    const preparedMode = prepared ? prepared.mode ?? '' : target.mode;
+    return (identity: IdentityRecord | undefined, cancellation: number, otherDispatches: number): string | undefined => {
+      if (cancellation !== (target.durableGenerations.get(approved.key) ?? 0)) return 'hub_cancelled';
+      if (launch) {
+        if (identity?.state !== 'pending' || identity.transitionId !== approved.transitionId) return 'hub_identity_changed';
+        if (otherDispatches > 0) return 'hub_launch_first_send_used';
+      } else {
+        if (identity?.state !== 'managed' || identity.bindingGeneration !== approved.bindingGeneration) return 'hub_binding_changed';
+        if (identity.mode !== approved.mode || target.mode !== approved.mode) return 'hub_mode_changed';
+        if (!sameSelection(identity.selection, frozen)) return 'hub_selection_changed';
+      }
+      if (preparedMode !== target.mode) return 'hub_mode_changed';
+      if (!sameSelection(target.state.selection, frozen)) return 'hub_selection_changed';
+      if (prepared && !sameSelection(prepared.selection, frozen)) return 'hub_selection_changed';
+      return this.now() > deadline ? 'hub_window_passed' : undefined;
+    };
+  }
+  report(fact: HubFact): void { void this.hub.report(fact).catch(() => { /* the journal keeps the fact for later delivery */ }); }
+  abandon(operationKey: string, code: string): void {
+    try {
+      const entry = this.store.markAbandoned(operationKey, code);
+      this.report({ operationKey, state: 'abandoned', version: entry.version, outcome: code });
+    } catch { /* the reservation stays until recovery; it never authorizes a second write */ }
+  }
+
+  // --- launch and visibility ----------------------------------------------------------
+  /** Fresh launch: `pending(launch L)` before the reservation; the session stays hidden until bound and committed. */
+  beginLaunch(state: SessionState, company: string): string {
+    const launchKey = `launch:${randomUUID()}`;
+    this.store.beginTransition(launchKey, 'launch', launchKey.slice(7), company);
+    this.launches.set(state, launchKey);
+    return launchKey;
+  }
+  /**
+   * The native session identity, observed on the session broadcast. A conversation created here
+   * with no session is plain by construction, even after lost state. A launch's session is
+   * quarantined (hidden, unknown, linked to the launch) before the bind, so a failed bind can
+   * never leave an ID another process would read as plain.
+   */
+  observeSessionId(state: SessionState, sessionId: string): void {
+    const launch = this.launches.get(state);
+    if (!launch) {
+      const fresh = this.freshStates.has(state);
+      this.freshStates.delete(state);
+      try {
+        if (fresh && this.evidenceOf(sessionId).kind === 'none') this.store.recordFirst(sessionId, 'plain');
+        else this.classify(sessionId);
+      } catch { /* recorded on first use instead */ }
+      return;
+    }
+    this.unboundSessions.set(sessionId, launch);
+    try { this.store.quarantineLaunchSession(launch, sessionId); } catch { /* hidden in memory; the bind retries */ }
+    this.retryBind(launch, sessionId);
+  }
+  private retryBind(launch: string, sessionId: string): void {
+    try {
+      this.store.bindLaunchSession(launch, sessionId);
+      this.boundLaunches.set(launch, sessionId);
+      this.unboundSessions.delete(sessionId);
+    } catch { /* stays hidden and blocked until a later attempt binds it */ }
+  }
+  /** Hidden while it is a launch with no bound session yet, or its session is hidden. Fails closed. */
+  isStateHidden(state: SessionState): boolean {
+    const launch = this.launches.get(state);
+    if (launch && (!state.sessionId || this.boundLaunches.get(launch) !== state.sessionId)) {
+      if (state.sessionId) return true;
+      try { return this.store.identity(launch)?.hidden ?? true; } catch { return true; }
+    }
+    return !!state.sessionId && this.isHidden(state.sessionId);
+  }
+  /**
+   * The owner's explicit recovery after lost state: an unknown, visible session with no
+   * launch and no membership anywhere in the graph becomes plain.
+   */
+  recoverPlain(sessionId: string): IdentityRecord {
+    const record = this.store.identity(sessionId);
+    if (!record) throw Error('hub_identity_not_recorded');
+    if (this.evidenceOf(sessionId).kind !== 'none') throw Error('hub_identity_has_membership');
+    return this.store.ownerRecoverPlain(sessionId, record.version);
+  }
+  /** Fails closed: a store that cannot answer hides the session. */
+  isHidden(sessionId: string): boolean {
+    const id = canonicalSessionId(sessionId);
+    const launch = this.unboundSessions.get(id);
+    if (launch) this.retryBind(launch, id);
+    if (this.unboundSessions.has(id)) return true;
+    try { return !!this.store.identity(id)?.hidden; } catch { return true; }
+  }
+  /** Undefined when visibility cannot be established. */
+  hiddenSessions(): Set<string> | undefined {
+    for (const [id, launch] of [...this.unboundSessions]) this.retryBind(launch, id);
+    try { return new Set([...this.store.hiddenKeys(), ...this.unboundSessions.keys()]); } catch { return undefined; }
+  }
+
+  // --- transitions --------------------------------------------------------------------
+  /**
+   * Persist `pending(kind, T)` first, then ask the Hub for the decision (rows 2-4, 21). A
+   * lost reply leaves the record pending; reconcile() later asks `decide(T, abort)`.
+   */
+  async requestTransition(identityKey: string, kind: Exclude<TransitionKind, 'launch'>, company: string, expectedGeneration?: number) {
+    const transitionId = randomUUID();
+    const pending = this.store.beginTransition(identityKey, kind, transitionId, company);
+    let decision: HubDecision;
+    try { decision = await this.hub.decide(transitionId, 'commit', expectedGeneration); } catch { return pending; }
+    return this.applyDecision(identityKey, transitionId, decision);
+  }
+  async reconcile(identityKey: string): Promise<IdentityRecord> {
+    const record = this.store.identity(identityKey);
+    if (record?.state !== 'pending' || !record.transitionId) throw Error('hub_transition_not_pending');
+    let decision: HubDecision;
+    // An inspection that finds nothing is never an abort; only decide() resolves (design "Transition decisions").
+    try { decision = await this.hub.decide(record.transitionId, 'abort'); } catch { return record; }
+    // The store settles the launch and its bound session together, in one transaction.
+    return this.applyDecision(identityKey, record.transitionId, decision);
+  }
+  private applyDecision(identityKey: string, transitionId: string, decision: HubDecision): IdentityRecord {
+    if (decision.transitionId !== transitionId || !['commit', 'abort'].includes(decision.decision)) throw Error('hub_transition_mismatch');
+    const binding = decision.decision === 'commit' && decision.bindingGeneration !== undefined
+      ? { bindingGeneration: decision.bindingGeneration, selection: decision.selection, mode: decision.mode } : undefined;
+    return this.store.resolveTransition(identityKey, transitionId, decision.decision, binding);
+  }
+}
+
+function refuseRepeated(record: JournalRecord): never {
+  const refusedCode = record.outcome?.startsWith('refused:') ? record.outcome.slice('refused:'.length) : undefined;
+  const code = record.state === 'reserved' ? 'hub_operation_in_progress'
+    : record.state === 'unknown' ? 'hub_admission_unknown'
+    : ['intent', 'admitted', 'terminal'].includes(record.state) ? 'hub_operation_dispatched'
+    : record.state === 'abandoned' ? 'hub_operation_abandoned'
+    : refusedCode ?? 'hub_operation_settled';
+  refuse(code, `This operation was already recorded (${record.state}); nothing was sent again`, record);
+}
+
+/** Plain, legacy or fresh conversations: no Hub call and no journal, only the local vetoes. */
+class LocalGate implements HubWriteGate {
+  readonly kind: HubWriteKind;
+  constructor(private readonly interlock: HubInterlock, private readonly target: AdmittedTarget) { this.kind = target.kind; }
+  check(kind: HubWriteKind): void {
+    const code = this.interlock.checkTarget(this.target, kind);
+    if (code) throw new HubWriteRefused(code, code === 'hub_cancelled');
+    if (!this.interlock.stillLocal(this.target)) throw new HubWriteRefused('hub_identity_changed', false);
+  }
+  commit(kind: HubWriteKind, consume?: () => void): void { this.check(kind); consume?.(); }
+  admitted(): void { /* nothing journaled */ }
+  ended(): void { /* nothing journaled */ }
+  close(): void { /* nothing reserved */ }
+}
+
+/** Injection into a running managed turn: local, by the owner or a holder with a still-valid grant. */
+class ManagedInjectGate implements HubWriteGate {
+  readonly kind: HubWriteKind = 'inject';
+  constructor(private readonly interlock: HubInterlock, private readonly target: AdmittedTarget, private readonly approved: IdentityRecord) {
+    if (target.principal !== 'owner-ui' && interlock.stillManaged(target, approved)) {
+      refuse('hub_grant_required', 'A valid delegated grant is required to write into this running turn');
+    }
+  }
+  check(kind: HubWriteKind): void {
+    const code = this.interlock.checkTarget(this.target, kind) ?? this.interlock.stillManaged(this.target, this.approved);
+    if (code) throw new HubWriteRefused(code, code === 'hub_cancelled');
+  }
+  commit(kind: HubWriteKind, consume?: () => void): void { this.check(kind); consume?.(); }
+  admitted(): void { /* injections are not journaled */ }
+  ended(): void { /* injections are not journaled */ }
+  close(): void { /* nothing reserved */ }
+}
+
+/** An authorized managed start, or a launch's first send: one journaled operation. */
+class ManagedStartGate implements HubWriteGate {
+  readonly kind: HubWriteKind = 'start';
+  private phase: 'authorized' | 'claimed' | 'admitted' | 'closed' = 'authorized';
+  constructor(private readonly interlock: HubInterlock, private readonly target: AdmittedTarget, private readonly approved: IdentityRecord,
+    readonly operationKey: string, private readonly deadline: number, private readonly launch: boolean) {}
+
+  check(kind: HubWriteKind): void {
+    if (this.phase !== 'authorized') throw new HubWriteRefused('hub_operation_used', false);
+    const code = this.interlock.checkTarget(this.target, kind);
+    if (code) this.refuse(code);
+  }
+  commit(kind: HubWriteKind, consume?: () => void, prepared?: PreparedWrite): void {
+    this.check(kind);
+    const guard = this.interlock.intentGuard(this.target, this.approved, this.deadline, this.launch, prepared);
+    let result: ReturnType<HubInterlockStore['claimIntent']>;
+    try { result = this.interlock.store.claimIntent(this.operationKey, guard); } catch { return this.refuse('hub_journal_unavailable'); }
+    if (!result.won) {
+      if (result.code === 'hub_duplicate_operation') { this.phase = 'closed'; throw new HubWriteRefused(result.code, false); }
+      return this.refuse(result.code);
+    }
+    this.phase = 'claimed';
+    try { consume?.(); } catch (error) { this.revoke((error as Error).message || 'admission_refused'); throw error; }
+  }
+  admitted(nativeTurn?: string): void {
+    if (this.phase !== 'claimed') return;
+    try {
+      const entry = this.interlock.store.markAdmitted(this.operationKey, nativeTurn);
+      this.phase = 'admitted';
+      this.interlock.report({ operationKey: this.operationKey, state: 'admitted', version: entry.version, ...(nativeTurn && { nativeTurn }) });
+    } catch { /* journal keeps `intent`: dispatch-uncertain until a fact or recovery */ }
+  }
+  ended(outcome: string, nativeTurn?: string): void {
+    if (this.phase !== 'claimed' && this.phase !== 'admitted') return;
+    try {
+      const entry = this.interlock.store.markTerminal(this.operationKey, outcome, nativeTurn);
+      this.phase = 'closed';
+      const turn = entry.nativeTurn ?? nativeTurn;
+      this.interlock.report({ operationKey: this.operationKey, state: 'terminal', version: entry.version, outcome, ...(turn && { nativeTurn: turn }) });
+    } catch { /* held until a matched fact or owner recovery */ }
+  }
+  close(): void {
+    if (this.phase !== 'authorized') return;
+    this.phase = 'closed';
+    this.interlock.abandon(this.operationKey, 'hub_not_written');
+  }
+  private refuse(code: string): never {
+    this.phase = 'closed';
+    this.interlock.abandon(this.operationKey, code);
+    throw new HubWriteRefused(code, code === 'hub_cancelled');
+  }
+  // The intent existed only for the synchronous step before the write, which did not happen.
+  private revoke(reason: string): void {
+    this.phase = 'closed';
+    try {
+      const entry = this.interlock.store.revokeUnwrittenIntent(this.operationKey, reason);
+      this.interlock.report({ operationKey: this.operationKey, state: 'abandoned', version: entry.version, outcome: reason });
+    } catch { /* intent stays: dispatch-uncertain, resolved by recovery, never retried */ }
+  }
+}
+
+// --- process-wide switch and the entry points the rest of Argus calls -----------------
+let enabled: boolean | undefined;
+let instance: HubInterlock | undefined;
+function readSwitch(): boolean {
+  try { return (JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) as { hubInterlock?: unknown }).hubInterlock === true; }
+  catch { return false; }
+}
+export function hubInterlockDbPath(): string {
+  return process.env.ARGUS_HUB_INTERLOCK_DB || path.join(path.dirname(CONFIG_PATH), 'hub-interlock.sqlite');
+}
+/** Latched for the process lifetime; changing the switch needs a server restart. */
+export function hubInterlockEnabled(): boolean { return enabled ??= readSwitch(); }
+export function hubInterlock(): HubInterlock {
+  if (!hubInterlockEnabled()) throw Error('hub_interlock_disabled');
+  return instance ??= new HubInterlock({ store: new HubInterlockStore(hubInterlockDbPath()) });
+}
+/** Tests only: install an instance (or disable with undefined) without touching the config. */
+export function installHubInterlockForTest(value: HubInterlock | undefined): void { instance = value; enabled = !!value; }
+
+/** Owner Stop: never throws, whatever the state of the durable store. */
+export function cancelHubStart(state: SessionState): void {
+  let interlock: HubInterlock | undefined;
+  try { interlock = hubInterlock(); } catch { fenceBefore(state, nextHubReceipt()); return; }
+  interlock.cancel(state);
+}
+/**
+ * An owner Stop on arrival, before the ordered queue reaches it: fences admissions already
+ * waiting on the Hub. Memory only; the ordered handler still advances the durable generation.
+ */
+export function fenceHubStop(state: SessionState): void { fenceBefore(state, nextHubReceipt()); }
+/** Decision 2 for every handler that ends or replaces work: Stop, /clear and the force-error kill. */
+export function hubControlDecision(state: SessionState, client: ControlClient): ControlDecision {
+  // The owner's UI host never depends on the store (decision 2).
+  if (client.ui && client.agentToken === undefined && !client.hostDenied) return { allowed: true };
+  try { return hubInterlock().stopDecision(state, client); } catch { return { allowed: false, code: 'hub_identity_unavailable' }; }
+}
+/** Session identity broadcasts: fresh conversations are recorded at assignment, launches bound. */
+export function observeHubBroadcast(state: SessionState, message: string): void {
+  if (!message.startsWith('{"type":"sessionId"')) return;
+  try { hubInterlock().observeSessionId(state, canonicalSessionId((JSON.parse(message) as { id: string }).id)); } catch { /* fail closed later */ }
+}
+/** A live entry's conversation, including a launch that has no session ID yet. Fails closed. */
+export function isHubHiddenState(state: SessionState): boolean {
+  try { return hubInterlock().isStateHidden(state); } catch { return !!state.sessionId; }
+}
+/** Fails closed: a store that cannot answer hides the session. */
+export function isHubHidden(sessionId: string | undefined): boolean {
+  if (!sessionId) return false;
+  try { return hubInterlock().isHidden(sessionId); } catch { return true; }
+}
+/** Keeps hidden sessions out of a listing. Undefined when visibility cannot be established. */
+export function filterHubVisible<T extends { id: string }>(sessions: T[]): T[] | undefined {
+  let hidden: Set<string> | undefined;
+  try { hidden = hubInterlock().hiddenSessions(); } catch { return undefined; }
+  return hidden && sessions.filter(session => !hidden!.has(canonicalSessionId(session.id)));
+}
+export function tagHubPrincipal(input: object, principal: HubPrincipal, token?: unknown): void {
+  try { hubInterlock().tagPrincipal(input, principal, token); } catch { /* admission will refuse without a store */ }
+}
+/** The provider's entry point: synchronous, so a local conversation keeps its own path and timing. */
+export function routeHubSend(state: SessionState, input: TurnInput, options: HubAdmitOptions): HubRoute {
+  let interlock: HubInterlock;
+  try { interlock = hubInterlock(); } catch { refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store is unavailable'); }
+  return interlock.route(state, input, options);
+}
+export async function admitHubStart(state: SessionState, input: TurnInput, options: HubAdmitOptions): Promise<HubWriteGate> {
+  let interlock: HubInterlock;
+  try { interlock = hubInterlock(); } catch { refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store is unavailable'); }
+  return interlock.admit(state, input, options);
+}
+
+// Claude has no native turn ID: the `result` that ends the user's turn on the same process is the
+// correlated evidence. A pipe error, a timeout or a kill leaves the operation dispatch-uncertain.
+const claudeTurns = new WeakMap<SessionState, { gate: HubWriteGate; proc: object }>();
+export function awaitClaudeTurnEnd(state: SessionState, proc: object, gate: HubWriteGate): void {
+  if (gate.operationKey) claudeTurns.set(state, { gate, proc });
+}
+export function claudeTurnTracked(state: SessionState, proc: object | undefined): boolean {
+  return !!proc && claudeTurns.get(state)?.proc === proc;
+}
+export function claudeTurnEnded(state: SessionState, proc: object | undefined, outcome: string): void {
+  const turn = claudeTurns.get(state);
+  if (!turn || turn.proc !== proc) return;
+  claudeTurns.delete(state);
+  turn.gate.ended(outcome);
+}

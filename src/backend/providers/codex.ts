@@ -16,6 +16,7 @@ import { notifyAgentGraph, notifyNativeTerminal } from '../agentGraphLive';
 import { retirementSettled } from '../superRetirementState';
 import { readLongBuildRequest } from './codexLongBuild';
 import { LONG_BUILD_TIMEOUT_KIND, STOP_FAILURE_KIND } from '../errorRetry';
+import { commitHubWrite, hubInterlockEnabled, HubStartRefused, HubWriteRefused, routeHubSend, type HubWriteGate } from '../hubInterlock';
 
 class StoppedBeforeTurnWrite extends AdmissionCancelled {}
 
@@ -469,10 +470,19 @@ export class CodexSession implements AgentSession {
     if (!this.closed) this.state.broadcast(JSON.stringify(event));
   }
 
-  async send(input: TurnInput, admission?: SendAdmission): Promise<void> {
+  async send(input: TurnInput, admission?: SendAdmission, hubGate?: HubWriteGate, handoff?: ConfigurationOperation): Promise<void> {
+    // Off, the body below runs exactly as before. On, a plain, legacy or fresh conversation runs it
+    // too, with one identity veto at the native frame; managed work runs it once admitted.
+    let localVeto: (() => void) | undefined;
+    if (hubInterlockEnabled() && !hubGate) {
+      const route = this.routeThroughInterlock(input, admission);
+      if (!route.local) return this.sendThroughInterlock(input, admission, route.admit);
+      localVeto = route.veto;
+    }
+    hubGate?.check(hubGate.kind);
     if (!admission?.detached) this.pendingIdleStart?.();
     if (this.terminalStorage) throw Error('Detached terminal receipt is awaiting storage');
-    const continuation = this.configurationDispatch;
+    const continuation = hubGate ? handoff : this.configurationDispatch;
     this.configurationDispatch = undefined;
     if (continuation && continuation === this.pendingConfiguration && input.text === continuation.request.continuation
       && input.mode === continuation.mode && !input.images?.length) this.startingConfiguration = continuation;
@@ -523,14 +533,16 @@ export class CodexSession implements AgentSession {
         await rpc.request('turn/steer', { threadId: thread, expectedTurnId: turn, input: content }, () => {
           if (this.rpc !== rpc || this.threadId !== thread || this.turnId !== turn || !this.busy || this.closed ||
               this.stopping || this.interactions.size || this.state.runtime !== this) throw new AdmissionCancelled();
-          checkAdmission(admission, true);
+          localVeto?.();
+          commitHubWrite(hubGate, 'inject', () => checkAdmission(admission, true));
           this.state.lastMessage = null;
         });
         announce();
         return;
       }
-      checkAdmission(admission, true);
-      await rpc.request('turn/steer', { threadId: thread, expectedTurnId: turn, input: content });
+      if (!hubGate) checkAdmission(admission, true);
+      await rpc.request('turn/steer', { threadId: thread, expectedTurnId: turn, input: content },
+        hubGate ? () => hubGate.commit('inject', () => checkAdmission(admission, true)) : localVeto);
       if (previousQuestion?.async && this.state.interaction === previousQuestion) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
       announce();
       return;
@@ -541,7 +553,12 @@ export class CodexSession implements AgentSession {
       this.bindRpc();
       this.threadId = undefined;
     }
-    if (this.state.interaction?.async && input.expectedInteractionId === undefined) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
+    // A managed start removes the question and shows the input only once its write is committed:
+    // a refusal at the frame must leave both as they were.
+    const supersede = () => {
+      if (this.state.interaction?.async && input.expectedInteractionId === undefined) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
+    };
+    if (!hubGate) supersede();
     this.confirmedTurnId = undefined;
     this.busy = true; this.state.cliDone = false; this.deltas.clear(); this.lastAgentMessageId = '';
     this.longBuild = longBuildEnabled ? longBuild.allowance : undefined;
@@ -563,11 +580,13 @@ export class CodexSession implements AgentSession {
       this.state.lastMessage = admission?.inboxOnly || admission?.approvalNotice ? null : { text: input.text || '', images: input.images, mode: input.mode };
       this.state.lastInputMode = input.mode;
     }
-    if (!admission) this.announceInput(input);
+    if (!admission && !hubGate) this.announceInput(input);
+    const afterCommit = hubGate && (() => { supersede(); if (!admission) this.announceInput(input); });
     this.armIdleTimer();
     this.preparingDetached = !!admission?.detached;
     this.pendingIdleStart = admission?.yieldToNewInput;
-    this.startPending = this.startTurn(input, content, selection, this.startingConfiguration, admission);
+    this.startPending = this.startTurn(input, content, selection, this.startingConfiguration, admission,
+      hubGate && { gate: hubGate, afterCommit: afterCommit! }, localVeto);
     try { await this.startPending; }
     catch (error) {
       if (error instanceof StoppedBeforeTurnWrite && !admission?.detached && !admission?.inboxOnly && !admission?.approvalNotice) {
@@ -590,6 +609,60 @@ export class CodexSession implements AgentSession {
     finally { this.startPending = undefined; this.preparingDetached = false; this.pendingIdleStart = undefined; this.relayResumeStatus = undefined; }
   }
 
+  // Synchronous, so a local conversation reads the continuation handoff at the same moment as
+  // before. A refusal reports a pending continuation as failed.
+  private routeThroughInterlock(input: TurnInput, admission?: SendAdmission) {
+    try { return routeHubSend(this.state, input, { admission, active: this.busy, activeTurn: () => this.turnId }); }
+    catch (error) { this.failHandoff(this.takeHandoff(), error); throw error; }
+  }
+  private takeHandoff(): ConfigurationOperation | undefined {
+    const handoff = this.configurationDispatch;
+    this.configurationDispatch = undefined;
+    return handoff;
+  }
+  private failHandoff(handoff: ConfigurationOperation | undefined, error: unknown): void {
+    if (handoff && this.pendingConfiguration === handoff && error instanceof HubStartRefused) {
+      this.updateConfiguration(handoff, 'failed', error.message);
+    }
+  }
+  // The handoff is read before the asynchronous admission, as the producer requires.
+  private async sendThroughInterlock(input: TurnInput, admission: SendAdmission | undefined, admit: () => Promise<HubWriteGate>): Promise<void> {
+    const handoff = this.takeHandoff();
+    let gate: HubWriteGate;
+    try { gate = await admit(); } catch (error) { this.failHandoff(handoff, error); throw error; }
+    try { await this.send(input, admission, gate, handoff); } finally { gate.close(); }
+  }
+
+  // Correlated evidence for a journaled start: the turn/start reply names the turn, and only
+  // that turn's turn/completed ends it. An end seen before the reply is kept, bounded.
+  private hubTurn?: { gate: HubWriteGate; turnId?: string; early: Map<string, string> };
+  private trackHubTurn(gate: HubWriteGate, next?: (result: JsonObject) => void): (result: JsonObject) => void {
+    return result => {
+      const tracked = this.hubTurn;
+      const turnId = string(object(result.turn).id) || undefined;
+      // A reply that names no usable turn proves nothing: the operation stays dispatch-uncertain.
+      if (tracked?.gate === gate && (!turnId || turnId.length > 160)) this.hubTurn = undefined;
+      else if (tracked?.gate === gate && turnId) {
+        tracked.turnId = turnId;
+        gate.admitted(turnId);
+        const early = turnId && tracked.early.get(turnId);
+        if (early) this.noteHubTurnEnd(turnId, early);
+      }
+      next?.(result);
+    };
+  }
+  private noteHubTurnEnd(turnId: string, outcome: string): void {
+    const tracked = this.hubTurn;
+    if (!tracked || !turnId) return;
+    if (tracked.turnId === undefined) {
+      if (tracked.early.size < 4) tracked.early.set(turnId, outcome);
+      return;
+    }
+    if (tracked.turnId !== turnId) return;
+    this.hubTurn = undefined;
+    tracked.gate.ended(outcome, turnId);
+  }
+
   private checkTurnStart(): void {
     if (this.closed) throw new AdmissionCancelled();
     if (this.stopping) throw new StoppedBeforeTurnWrite();
@@ -599,7 +672,10 @@ export class CodexSession implements AgentSession {
     if (!input._silent) this.state.broadcast(JSON.stringify({ type: 'message', message: { id: randomUUID(), role: 'user', content: input.text || '', images: input.images } }));
     this.emit({ type: 'thinking_start' });
   }
-  private async startTurn(input: TurnInput, content: JsonObject[], selection: ProviderSelection, configuration?: ConfigurationOperation, admission?: SendAdmission): Promise<void> {
+  private async startTurn(input: TurnInput, content: JsonObject[], selection: ProviderSelection,
+    configuration?: ConfigurationOperation, admission?: SendAdmission,
+    hub?: { gate: HubWriteGate; afterCommit: () => void }, localVeto?: () => void): Promise<void> {
+    const hubGate = hub?.gate;
     const inputRevision = this.inputRevision;
     await this.rpc.start();
     this.checkTurnStart();
@@ -677,14 +753,38 @@ export class CodexSession implements AgentSession {
       throw new Error('Codex VPN mode changed while starting the turn. Retry with the new mode.');
     }
     const fencedWrite = admission?.inboxOnly || admission?.approvalNotice;
-    if (!fencedWrite) checkAdmission(admission, true);
-    if (input.expectedInteractionId !== undefined && this.state.interaction?.id === input.expectedInteractionId) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
+    if (!fencedWrite && !hubGate) checkAdmission(admission, true);
+    const answerQuestion = () => {
+      if (input.expectedInteractionId !== undefined && this.state.interaction?.id === input.expectedInteractionId) {
+        this.clearAsyncQuestion('superseded'); this.showInteraction();
+      }
+    };
+    if (!hubGate) answerQuestion();
     const publish = fencedWrite ? stageInputEvents(this.state, () => this.announceInput(input)) : undefined;
-    if (admission && !fencedWrite) this.announceInput(input);
+    if (admission && !fencedWrite && !hubGate) this.announceInput(input);
     const detached = admission?.detached;
+    // The interlock's last veto, then the admission's own effects. A Stop that won the race ends
+    // the turn like any stop before the write.
+    const commitStart = (consume: () => void) => {
+      if (!hubGate) return consume();
+      // The admission reads the question it answers while it still exists; it is removed after.
+      try { hubGate.commit('start', consume, { selection: { ...selection }, mode: input.mode }); } catch (error) {
+        if (error instanceof HubWriteRefused && error.cancelled) throw new StoppedBeforeTurnWrite();
+        throw error;
+      }
+      this.hubTurn = { gate: hubGate, early: new Map() };
+      answerQuestion();
+      hub!.afterCommit();
+      if (admission && !fencedWrite) this.announceInput(input);
+    };
     const beforeWrite = () => {
       this.checkTurnStart();
-      if (!fencedWrite) { this.longBuild?.begin(); return; }
+      localVeto?.();
+      if (!fencedWrite) {
+        if (hubGate) commitStart(() => checkAdmission(admission, true));
+        this.longBuild?.begin();
+        return;
+      }
       if (admission?.relaySessionId && (this.liveRelayThread !== admission.relaySessionId || this.inputRevision !== inputRevision ||
           this.relayResumeStatus?.blocked)) throw new AdmissionCancelled();
       if (resumeWorkspace && !resumedCwds?.every(cwd => physicalWorkspaceIdentity(cwd) === resumeWorkspace)) throw new AdmissionCancelled();
@@ -693,15 +793,12 @@ export class CodexSession implements AgentSession {
           this.state.runtime !== this || this.inputRevision !== inputRevision)) throw new AdmissionCancelled();
       if (detached && (this.closed || !this.busy || this.stopping || this.turnId || this.detached ||
         this.state.runtime !== this || this.state.interaction || this.pendingConfiguration)) throw new AdmissionCancelled();
-      checkAdmission(admission, true);
+      commitStart(() => checkAdmission(admission, true));
       if (admission?.relaySessionId) this.relayObservation = true;
       if (detached) this.detached = { hooks: detached, earlyEnds: new Map(), earlyInteractions: [], overflowed: false };
     };
     const longBuild = this.longBuild;
-    const response = await this.rpc.request('turn/start', { threadId: this.threadId, input: content,
-      ...(selection.model ? { model: selection.model } : {}), ...(selection.effort ? { effort: selection.effort } : {}),
-      approvalPolicy, sandboxPolicy,
-    }, beforeWrite, publish, detached ? result => {
+    const onResult = detached ? (result: JsonObject) => {
       const tracking = this.detached, id = string(object(result.turn).id);
       if (!tracking || tracking.hooks !== detached || !id) throw Error('receipt_native_proof_missing');
       detached.accepted(id);
@@ -715,7 +812,11 @@ export class CodexSession implements AgentSession {
       const early = tracking.earlyEnds.get(id);
       tracking.earlyEnds.clear();
       if (early) this.receive('turn/completed', early);
-    } : longBuild && (result => longBuild.prove(result)));
+    } : longBuild ? (result: JsonObject) => longBuild.prove(result) : undefined;
+    const response = await this.rpc.request('turn/start', { threadId: this.threadId, input: content,
+      ...(selection.model ? { model: selection.model } : {}), ...(selection.effort ? { effort: selection.effort } : {}),
+      approvalPolicy, sandboxPolicy,
+    }, beforeWrite, publish, hubGate ? this.trackHubTurn(hubGate, onResult) : onResult);
     if (this.busy) {
       this.confirmedTurnId = string(object(response.turn).id) || undefined;
       this.turnId = this.confirmedTurnId || this.turnId;
@@ -987,6 +1088,8 @@ export class CodexSession implements AgentSession {
       const duringStop = !!this.stopping;
       const outcome = turn.status === 'interrupted' ? 'interrupted'
         : turn.status === 'completed' && !turn.error ? 'success' : 'error';
+      // Only a recognized terminal status settles a journaled start; anything else stays held.
+      if (this.hubTurn && ['completed', 'failed', 'interrupted'].includes(string(turn.status))) this.noteHubTurnEnd(string(turn.id), outcome);
       const tracking = this.detached;
       if (tracking) {
         const id = string(turn.id);

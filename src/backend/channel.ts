@@ -10,6 +10,7 @@ import { sessionJournal } from './sessionJournal';
 import { hasApprovalHost, isCommandTool, isManagedCodexSession, projectApproval, projectApprovalHistory, summarizeCommandTool } from './managedApproval';
 import { observeAgentGraph, notifyAgentGraph, onAgentGraphChange, relayObservation } from './agentGraphLive';
 import { deliveryMetadata, scheduledRetry } from './agentDelivery';
+import { hubInterlockEnabled, isHubHidden, isHubHiddenState } from './hubInterlock';
 
 const MAX_HISTORY = 200;
 
@@ -405,7 +406,9 @@ export function notifyActiveSessions(): void {
   if (activeNotifyTimer) return;
   activeNotifyTimer = setTimeout(() => {
     activeNotifyTimer = null;
-    const payload = JSON.stringify({ type: 'activeSessions', sessions: listActiveSessions() });
+    const active = listActiveSessions();
+    const sessions = hubInterlockEnabled() ? active.filter(session => !isHubHidden(session.id)) : active;
+    const payload = JSON.stringify({ type: 'activeSessions', sessions });
     if (payload === lastActivePayload) return;
     lastActivePayload = payload;
     broadcastToAllChannels(payload);
@@ -715,14 +718,16 @@ function replayToClient(entry: SessionEntry, ws: WebSocket, stored?: ReplayMessa
   if (replaying) ws.send(JSON.stringify({ type: 'replay_end', ...(selectionRequestId === undefined ? {} : { selectionRequestId }) }));
 }
 
-// Pick the most recently active entry, or create a new one if none exist.
+// Pick the most recently active entry, or create a new one if none exist. A client that named
+// no session never lands on one the Hub has not committed.
 function defaultEntry(cd: ChannelData): SessionEntry {
   if (cd.entries.size === 0) return createEntry(cd);
   let best: SessionEntry | undefined;
   for (const entry of cd.entries.values()) {
+    if (hubInterlockEnabled() && isHubHiddenState(entry.state)) continue;
     if (!best || entry.lastActivityAt > best.lastActivityAt) best = entry;
   }
-  return best!;
+  return best ?? createEntry(cd);
 }
 
 // Move a client from its previous entry (if any) to a new target entry.
@@ -875,6 +880,9 @@ export function getOrCreateChannel(dir: string, daemonPort?: number): Channel {
       if (panelId) {
         for (const entry of _cd.entries.values()) {
           if (entry.owners.has(panelId)) {
+            // A conversation the Hub has not committed is not rejoined, even by its own panel:
+            // the panel starts a fresh entry, and selects the conversation once it is committed.
+            if (hubInterlockEnabled() && isHubHiddenState(entry.state)) continue;
             if (sessionId && entry.state.sessionId !== sessionId) {
               // An explicit deep link takes precedence over this panel's last session.
               entry.owners.delete(panelId);
@@ -897,7 +905,8 @@ export function getOrCreateChannel(dir: string, daemonPort?: number): Channel {
         // entry has none), which is fine: the client's own view of the old transcript
         // is still on screen from before the disconnect.
         const fresh = createEntry(_cd);
-        const lastSession = sessionId ? undefined : _cd.ownerLastSession.get(panelId);
+        let lastSession = sessionId ? undefined : _cd.ownerLastSession.get(panelId);
+        if (lastSession && hubInterlockEnabled() && isHubHidden(lastSession)) lastSession = undefined;
         if (lastSession) { fresh.state.sessionId = lastSession; fresh.state.selection = selectionFor(lastSession, dir); }
         joinEntry(_cd, ws, fresh);
         return false;

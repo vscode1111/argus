@@ -491,6 +491,37 @@ export class AgentGraph {
       finally { db.exec('ROLLBACK'); }
     }, true);
   }
+  /**
+   * Every local record that can associate one session with a company, read in one
+   * transaction for the Hub interlock: graph nodes, live scopes (orchestrator under either
+   * owner field, and workers), archived scopes the same way, super registrations, and
+   * provider ownership rows. Ownership without a company is reported, never ignored.
+   */
+  sessionMembership(session: string): { companies: string[]; archived: boolean; providerOwned: boolean } {
+    const target = canonicalSessionId(session);
+    const same = (value: unknown) => typeof value === 'string' && canonicalSessionId(value) === target;
+    type Members = { orchestratorConfiguration?: { sessionId?: unknown }; coordinatorConfiguration?: { sessionId?: unknown };
+      workers?: Record<string, { sessionId?: unknown }> };
+    const owns = (data: unknown) => {
+      const members = (data ?? {}) as Members;
+      return same(members.orchestratorConfiguration?.sessionId) || same(members.coordinatorConfiguration?.sessionId)
+        || Object.values(members.workers ?? {}).some(worker => same(worker.sessionId));
+    };
+    return this.database(db => {
+      db.exec('BEGIN');
+      try {
+        const graph = this.read(db);
+        const companies = new Set(graph.nodes.filter(node => same(node.id)).map(node => node.company));
+        for (const scope of graph.scopes) if (owns(scope.data)) companies.add(scope.company);
+        for (const row of this.superRegistrations(db)) if (same(row.sessionId)) companies.add(row.company);
+        const archived = decode<ArchivedScopePayload>(db.prepare('SELECT payload FROM graph_scope_archive').all())
+          .some(scope => owns(scope.data));
+        const ownership = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='super_session_ownership'").get();
+        const providerOwned = !!ownership && !!db.prepare('SELECT 1 FROM super_session_ownership WHERE sessionId=?').get(target);
+        return { companies: [...companies].sort(), archived, providerOwned };
+      } finally { db.exec('ROLLBACK'); }
+    }, true);
+  }
   transferSnapshot(): import('./agentTransferPreview').TransferSnapshot {
     return this.database(db => {
       db.exec('BEGIN');

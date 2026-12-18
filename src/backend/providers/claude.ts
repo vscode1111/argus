@@ -1,4 +1,4 @@
-import type { AgentProvider, AgentSession } from './types';
+import type { AgentProvider, AgentSession, SendAdmission, TurnInput } from './types';
 import { AdmissionCancelled, checkAdmission } from './types';
 import { handleSend, handleStop, handleToolAnswer } from './claudeExecution';
 import { clearClaudeQuestions } from './claudeQuestions';
@@ -12,9 +12,40 @@ import { listSessionsAsync, readSessionTitles, loadSession, renameSession, delet
 import type { SessionState } from '../sessionState';
 import type { CodexOwnershipBinding } from './rpc';
 import { retirementSettled } from '../superRetirementState';
+import { hubInterlockEnabled, routeHubSend, type HubWriteGate } from '../hubInterlock';
 
 export function createClaudeSession(state: SessionState, ownership?: CodexOwnershipBinding): AgentSession {
   let disposed = false;
+  // With an interlock gate the admission's irreversible effect runs inside the gate's last
+  // veto at the frame (ClaudeHubWrite.consume), never before it.
+  const sendNow = (input: TurnInput, admission?: SendAdmission, hubGate?: HubWriteGate) => {
+    hubGate?.check(hubGate.kind);
+    const nativeAutonomous = state.autonomousTurn, wasActive = !!state.currentProc && !state.cliDone;
+    if (admission?.nextTurnOnly && wasActive) throw new AdmissionCancelled();
+    if (admission?.approvalNotice && wasActive && (!state.currentProc?.stdin?.writable || state.stopping)) throw new AdmissionCancelled();
+    if (admission?.inboxOnly || admission?.approvalNotice) {
+      checkAdmission(admission);
+      const previousMessage = state.lastMessage;
+      let admitted = false;
+      try {
+        handleSend(state, input, () => { checkAdmission(admission, true); admitted = true; }, ownership, admission.approvalNotice, hubGate && { gate: hubGate });
+      } catch (error) {
+        if (!admitted && !wasActive) {
+          state.cliDone = true;
+          state.watchdog.state.active = false;
+          if (admission.approvalNotice && error instanceof AdmissionCancelled) state.lastMessage = previousMessage;
+        }
+        throw error;
+      }
+    } else if (hubGate) {
+      checkAdmission(admission);
+      handleSend(state, input, undefined, ownership, false, { gate: hubGate, consume: () => checkAdmission(admission, true) });
+    } else {
+      checkAdmission(admission, true);
+      handleSend(state, input, undefined, ownership);
+    }
+    if (admission?.automatic && wasActive) state.autonomousTurn = nativeAutonomous;
+  };
   const result: AgentSession = {
     get ownedRetirement() { return !!ownership; },
     get reconnectNeeded() { return !!ownership && disposed; },
@@ -22,28 +53,17 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
     get pid() { return state.currentProc?.pid; },
     async send(input, admission) {
       if (ownership && disposed) throw new Error('Claude session is closed');
-      const nativeAutonomous = state.autonomousTurn, wasActive = !!state.currentProc && !state.cliDone;
-      if (admission?.nextTurnOnly && wasActive) throw new AdmissionCancelled();
-      if (admission?.approvalNotice && wasActive && (!state.currentProc?.stdin?.writable || state.stopping)) throw new AdmissionCancelled();
-      if (admission?.inboxOnly || admission?.approvalNotice) {
-        checkAdmission(admission);
-        const previousMessage = state.lastMessage;
-        let admitted = false;
-        try {
-          handleSend(state, input, () => { checkAdmission(admission, true); admitted = true; }, ownership, admission.approvalNotice);
-        } catch (error) {
-          if (!admitted && !wasActive) {
-            state.cliDone = true;
-            state.watchdog.state.active = false;
-            if (admission.approvalNotice && error instanceof AdmissionCancelled) state.lastMessage = previousMessage;
-          }
-          throw error;
-        }
-      } else {
-        checkAdmission(admission, true);
-        handleSend(state, input, undefined, ownership);
-      }
-      if (admission?.automatic && wasActive) state.autonomousTurn = nativeAutonomous;
+      // Off, the send runs exactly as before. On, a plain, legacy or fresh conversation runs it the
+      // same way: routing is synchronous and so is the whole Claude write, so no identity check is
+      // needed later. Managed work runs once the interlock has admitted it.
+      if (!hubInterlockEnabled()) return sendNow(input, admission);
+      const route = routeHubSend(state, input, { admission, active: !!state.currentProc && !state.cliDone, activeTurn: () => state.currentProc });
+      if (route.local) return sendNow(input, admission);
+      const gate = await route.admit();
+      try {
+        if (ownership && disposed) throw new Error('Claude session is closed');
+        sendNow(input, admission, gate);
+      } finally { gate.close(); }
     },
     async stop() { handleStop(state, ownership); },
     respond(id, answers) { handleToolAnswer(state, { type: 'toolAnswer', id, answers }, ownership); },

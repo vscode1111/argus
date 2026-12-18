@@ -10,6 +10,7 @@ import { noticeFromSystemEvent, noticeLabel } from './taskNotification';
 import type { SessionState } from './sessionState';
 import { noteClaudeUsage } from './sessionStats';
 import { showClaudeQuestion, resolveClaudeQuestion, clearClaudeQuestions } from './providers/claudeQuestions';
+import { claudeTurnEnded, claudeTurnTracked, hubInterlockEnabled } from './hubInterlock';
 
 // The pending set is the only live inventory of background tasks anywhere in Argus, and
 // until now it was read once per turn, on `done`. A watch session runs for hours between
@@ -143,10 +144,18 @@ export function handleCliEvent(s: SessionState, event: Record<string, unknown>, 
   // block. The result is also the signal that the interrupt landed, which retires the
   // fallback kill.
   if (s.stopping) {
+    // A journaled turn is settled only by its own result: a background-task mini-turn that
+    // lands during the stop is not it, and must neither end the stop nor settle the journal.
+    if (event.type === 'result' && hubInterlockEnabled() && claudeTurnTracked(s, s.currentProc)
+      && (event.origin as { kind?: string } | undefined)?.kind === 'task-notification') {
+      s.sendLog('info', 'Stop: ignoring a task-notification result; the interrupted turn has not ended');
+      return;
+    }
     if (event.type === 'result') {
       s.stopping = false;
       if (s.stopKillTimer) { clearTimeout(s.stopKillTimer); s.stopKillTimer = null; }
       s.sendLog('info', 'Stop: interrupted turn ended, CLI kept alive for reuse');
+      if (hubInterlockEnabled()) claudeTurnEnded(s, s.currentProc, 'interrupted');
     }
     return;
   }
@@ -451,6 +460,8 @@ function handleResult(s: SessionState, event: Record<string, unknown>): void {
     s.sendLog('info', 'Ignoring task-notification result: the user turn it interrupted is still queued');
     return;
   }
+  // The result on the same process is the correlated end of the user's turn (Claude has no turn ID).
+  if (hubInterlockEnabled() && !s.autonomousTurn) claudeTurnEnded(s, s.currentProc, event.is_error === true ? 'error' : 'success');
   s.cliDone = true;
   s.resetStaleTimer();
   s.watchdog.state.active = false;

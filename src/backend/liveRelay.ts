@@ -10,6 +10,7 @@ import { detachedReceipts } from './detachedOwner';
 import type { DetachedReceipts, RelayAudit } from './detachedReceipt';
 import { runtime as getRuntime } from './providers/registry';
 import { physicalWorkspaceIdentity, records, sameWorkspace } from './providers/store';
+import { hubInterlockEnabled } from './hubInterlock';
 import type { SessionState } from './sessionState';
 
 const TTL = 120_000;
@@ -205,6 +206,8 @@ export class LiveRelay {
       if (!valid() || runtime.active) throw Error('graph_relay_stale');
       await runtime.send({ text: withAutomaticMarker(`From session ${audit.sender} on the owner's behalf.\n\n${item.text}`), mode: 'plan' }, {
         inboxOnly: true, nextTurnOnly: true, relaySessionId: audit.target,
+        // The confirmed relay request names its interlock operation.
+        ...(hubInterlockEnabled() && { operationKey: `relay:${audit.id}` }),
         ...(item.offline && { resumeRelayWorkspace: item.offline.directory }),
         valid,
         admitted: () => {

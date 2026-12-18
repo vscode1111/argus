@@ -17,7 +17,14 @@ export interface DetachedAdmission {
   accepted(turnId: string): void;
   terminal(turnId: string, outcome: 'success' | 'error' | 'interrupted'): void;
 }
-export interface SendAdmission { yieldToNewInput?: () => void; detached?: DetachedAdmission; automatic?: boolean; nextTurnOnly?: boolean; inboxOnly?: boolean; approvalNotice?: true; relaySessionId?: string; resumeRelayWorkspace?: string; valid(): boolean; admitted(): void }
+export interface SendAdmission {
+  yieldToNewInput?: () => void; detached?: DetachedAdmission;
+  automatic?: boolean; nextTurnOnly?: boolean; inboxOnly?: boolean; approvalNotice?: true;
+  relaySessionId?: string; resumeRelayWorkspace?: string;
+  valid(): boolean; admitted(): void;
+  /** Interlock only: the producer's stable ID for this request; every retry of it names the same operation. */
+  operationKey?: string;
+}
 export class AdmissionCancelled extends Error { constructor() { super('Automatic input is no longer current'); } }
 export function checkAdmission(admission?: SendAdmission, commit = false) {
   if (!admission) return;

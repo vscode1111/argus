@@ -8,6 +8,8 @@ import { withAutomaticMarker } from './automaticMarker';
 import { projectAgentState, agentRetryPending } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
 import { managedApprovalWakeups } from './managedApproval';
+import { randomUUID } from 'crypto';
+import { hubInterlockEnabled, HubStartRefused, HubWriteRefused } from './hubInterlock';
 
 interface Dependencies {
   states(): SessionState[];
@@ -19,7 +21,12 @@ interface Dependencies {
 }
 const StateRef = (globalThis as unknown as { WeakRef: new<T extends object>(value: T) => { deref(): T | undefined } }).WeakRef;
 const DISPATCH_LOCK_RETRY_MS = 1000;
-interface Report { generation: object; source: { deref(): SessionState | undefined }; question?: string; error: boolean; end: boolean; milestone: boolean; due: number; version: number }
+interface Report {
+  generation: object; source: { deref(): SessionState | undefined }; question?: string;
+  error: boolean; end: boolean; milestone: boolean; due: number; version: number;
+  /** Interlock only: this report's own identity, kept across retries of it and never reused by a later one. */
+  id?: string;
+}
 type ApprovalTarget = ReturnType<typeof managedApprovalWakeups>[number];
 interface ApprovalHead { id: string; due: number; targets: ApprovalTarget[]; attempted: Set<string> }
 const origins = new WeakMap<SessionState, boolean>();
@@ -131,6 +138,7 @@ export class AgentDelivery {
       if (!report) {
         if (this.reports.size >= this.limits.reports) continue;
         report = { generation: this.generations.get(edge.id)!, source: new StateRef(state), error: false, end: false, milestone: false, due: this.now() + this.limits.coalesce, version: 0 };
+        if (hubInterlockEnabled()) report.id = randomUUID();
         this.reports.set(edge.id, report);
       }
       report.version++; if (q) report.question = question; report.error ||= e; report.end ||= d; report.milestone ||= m;
@@ -255,7 +263,8 @@ export class AgentDelivery {
         state.selection.providerId === node.providerId && sameWorkspace(state.workspaceDir, node.workspace) &&
         !state.interaction && !scheduledRetry(state) && (!admission || admission.valid());
       await this.deps.send(state, { type: 'send', text: push.text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
-        automatic: true, nextTurnOnly: true, inboxOnly: true, valid, admitted: () => {
+        automatic: true, nextTurnOnly: true, inboxOnly: true, ...(hubInterlockEnabled() && { operationKey: `super:${push.id}` }),
+        valid, admitted: () => {
           if (!this.superInbox?.admit(push, valid, admission?.owner)) throw new AdmissionCancelled();
           admitted = true;
           origins.set(state, true);
@@ -329,7 +338,7 @@ export class AgentDelivery {
       if (!valid()) return;
       const text = withAutomaticMarker(`Managed worker approval pending. Next action: inspect --company ${company} --goal ${goal} --key ${key} --approval-id ${head.id}`);
       await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
-        automatic: true, approvalNotice: true, valid,
+        automatic: true, approvalNotice: true, ...(hubInterlockEnabled() && { operationKey: `approval:${head.id}:${node.id}` }), valid,
         admitted: () => { if (!wasActive || state.autonomousTurn) origins.set(state, true); },
       });
     } catch { /* No blind retry after a failed or ambiguous wake-up. */ }
@@ -368,7 +377,10 @@ export class AgentDelivery {
         selected.some(i => i.report.end) && 'turn ended', selected.some(i => i.report.milestone) && 'tool failure'].filter(Boolean);
       const text = withAutomaticMarker(`${facts.join(', ')}. Details: watch --session ${child}`.slice(0, 1500));
       for (const { edge } of selected) this.lastAttempt.set(edge.id, this.now());
-      await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, { automatic: true, valid, admitted: () => {
+      // A retry of these exact reports names the same interlock operation; a later report never does.
+      const operationKey = hubInterlockEnabled()
+        ? `parent:${parent}:` + selected.map(({ edge, report, version }) => `${edge.id}@${report.id}.${version}`).join(',') : undefined;
+      await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, { automatic: true, ...(operationKey && { operationKey }), valid, admitted: () => {
         admitted = true; if (!wasActive || state.autonomousTurn) origins.set(state, true);
         for (const { edge } of selected) this.reports.delete(edge.id);
       } });
@@ -378,7 +390,13 @@ export class AgentDelivery {
           || i.report.source.deref()?.interaction?.id === i.report.question))?.report.question;
         this.store.recordReverse(ids, selected.some(i => i.report.error) ? 'Child error report' : question ? 'Child question report' : 'Child turn report', question);
       }
-    } catch { /* No blind retry of an ambiguously submitted native input. */ }
+    } catch (error) {
+      // No blind retry of an ambiguously submitted native input. An interlock refusal drops these
+      // reports too: recovery of the Hub is not a reason to replay them; the next event reports afresh.
+      if (error instanceof HubStartRefused || error instanceof HubWriteRefused) {
+        for (const { edge, report } of selected) if (this.reports.get(edge.id) === report) this.reports.delete(edge.id);
+      }
+    }
     finally { if (owned && owned.release()) this.owners.delete(owned.state); this.busy.delete(parent); }
   }
   stats() { return { reports: this.reports.size, bytes: [...this.reports.values()].reduce((n, r) => n + 256 + Buffer.byteLength(r.question ?? ''), 0), timers: this.timer ? 1 : 0, active: this.busy.size }; }

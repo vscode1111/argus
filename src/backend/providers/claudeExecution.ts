@@ -16,6 +16,7 @@ import { providerCommand, providerNetworkEnvironment, vpnMode } from '../provide
 import { windowsBatchCommand } from './windowsBatchCommand';
 import type { CodexOwnershipBinding } from './rpc';
 import { DurableSupervisorEvidence } from '../durableSupervisorEvidence';
+import { awaitClaudeTurnEnd, commitHubWrite, HubWriteRefused, type HubWriteGate } from '../hubInterlock';
 export { getCliLaunchCount, resetCliLaunchCount } from '../cliLaunchCount';
 const ALLOWED_TOOLS = ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'AskUserQuestion'];
 const PLAN_BLOCKED_TOOLS = ['Write', 'Edit', 'AskUserQuestion'];
@@ -30,7 +31,11 @@ function checkOwnership(s: SessionState, ownership?: CodexOwnershipBinding, proc
       !ownership.evidence.matchesStore(ownership.store)))) throw new Error('Claude session ownership unavailable');
 }
 
-export function handleSend(s: SessionState, msg: { type?: string; text?: string; images?: Array<{ data: string; mediaType: string; name?: string }>; mode?: string; _silent?: boolean; _askResume?: boolean }, beforeSubmit?: () => void, ownership?: CodexOwnershipBinding, approvalNotice = false) {
+type ClaudeSendMessage = { type?: string; text?: string; images?: Array<{ data: string; mediaType: string; name?: string }>; mode?: string; _silent?: boolean; _askResume?: boolean };
+/** An admitted interlock write; `consume` is the caller's admission effect, run only after the last veto. */
+export interface ClaudeHubWrite { gate: HubWriteGate; consume?: () => void }
+
+export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit?: () => void, ownership?: CodexOwnershipBinding, approvalNotice = false, hub?: ClaudeHubWrite) {
   checkOwnership(s, ownership);
   const text = msg.text ?? '';
   const images = msg.images;
@@ -55,14 +60,18 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
       s.broadcast(JSON.stringify({ type: 'error', text: 'Claude VPN mode changed. Wait for the current turn to finish, then send again.' }));
       return;
     }
-    if (!approvalNotice) {
+    // With a gate, the vetoes run here and again at the frame, and the effects below run only
+    // after the frame's commit, so a refusal leaves the question and the retry slot as they were.
+    if (hub && !approvalNotice) hub.gate.check('inject');
+    const injectEffects = () => {
       s.lastMessage = { text, images, mode: msg.mode };
       s.lastInputMode = msg.mode;
-    }
-    // A question still open in this process blocks the CLI, so the message would never be
-    // read. Writing instead of choosing is an answer of its own: decline the question and
-    // let the model read the message next.
-    if (!approvalNotice) declinePendingAsks(s, 'The user wrote a message instead of choosing an option. Read it next and follow it.', 'superseded');
+      // A question still open in this process blocks the CLI, so the message would never be
+      // read. Writing instead of choosing is an answer of its own: decline the question and
+      // let the model read the message next.
+      declinePendingAsks(s, 'The user wrote a message instead of choosing an option. Read it next and follow it.', 'superseded');
+    };
+    if (!approvalNotice && !hub) injectEffects();
     const contentBlocks: Array<Record<string, unknown>> = [];
     if (images && images.length > 0) {
       for (const img of images) {
@@ -83,11 +92,22 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
       const proc = s.currentProc;
       const input = requireWritableInput(proc.stdin);
       if (!beforeSubmit || s.currentProc !== proc || s.cliDone || s.stopping || s.pendingAskTools.size) throw new AdmissionCancelled();
-      beforeSubmit();
+      commitHubWrite(hub?.gate, 'inject', beforeSubmit);
       s.lastMessage = null;
       s.lastInputMode = msg.mode;
       input.write(stdinMsg + '\n');
-    } else s.currentProc.stdin.write(stdinMsg + '\n');
+    } else {
+      if (hub) {
+        // The process admitted is the one written to: still current, still running this turn.
+        const proc = s.currentProc;
+        hub.gate.commit('inject', () => {
+          if (s.currentProc !== proc || !proc.stdin?.writable || s.cliDone) throw new HubWriteRefused('hub_target_changed', false);
+          hub.consume?.();
+        });
+        injectEffects();
+      }
+      s.currentProc.stdin.write(stdinMsg + '\n');
+    }
     // The turn stops being the CLI's own the moment the user speaks into it: they are now
     // waiting on this answer, so it must ring on completion. This branch returns before the
     // reset block below that normally clears the flag.
@@ -96,6 +116,7 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
     return;
   }
 
+  hub?.gate.check('start');
   if (!msg._silent && !beforeSubmit) {
     s.broadcast(JSON.stringify({ type: 'message', message: { id: String(Date.now()), role: 'user', content: text, images } }));
   }
@@ -135,7 +156,10 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
   }
   const procKey = route + ':' + (supervisor ?? '') + ':' + (ownership ? ownership.owner.generation + ':' : '') + baseArgs.join(' ');
   const args = [...baseArgs];
-  if (s.sessionId && (!s.currentProc || s.currentProcKey !== procKey || s.stopping)) {
+  // A managed start decides reuse once: a process it does not reuse is always replaced with
+  // --resume on the admitted conversation, never started blank.
+  const hubReuse = !!hub && !s.stopping && s.currentProc?.stdin?.writable === true && s.currentProcKey === procKey;
+  if (s.sessionId && (hub ? !hubReuse : !s.currentProc || s.currentProcKey !== procKey || s.stopping)) {
     args.push('--resume', nativeClaudeSessionId(s.sessionId));
   }
 
@@ -172,7 +196,7 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
   // lands in that window - it falls back to the old kill-and-respawn, never to a wrong turn.
   if (s.stopping) abortPendingStop(s, 'Send arrived before the stopped turn settled; respawning');
 
-  const canReuse = s.currentProc?.stdin?.writable === true && s.currentProcKey === procKey;
+  const canReuse = hub ? hubReuse : s.currentProc?.stdin?.writable === true && s.currentProcKey === procKey;
   let proc: ReturnType<typeof spawn>;
   if (canReuse) {
     proc = s.currentProc!;
@@ -260,11 +284,36 @@ export function handleSend(s: SessionState, msg: { type?: string; text?: string;
     });
     if (s.currentProc !== proc || proc.pid === undefined || proc.killed) throw new Error('Provider process is unavailable');
     const input = requireWritableInput(proc.stdin);
-    beforeSubmit();
-    checkOwnership(s, ownership, proc);
+    if (!hub) {
+      beforeSubmit();
+      checkOwnership(s, ownership, proc);
+    } else {
+      // Ownership was checked just above; the consumed notice is the last step before the write.
+      try { hub.gate.commit('start', beforeSubmit); }
+      catch (error) { abandonUnwrittenTurn(s, false); throw error; }
+    }
     input.write(frame);
     publish();
-  } else proc.stdin!.write(frame);
+  } else {
+    if (hub) {
+      try { hub.gate.commit('start', hub.consume); } catch (error) {
+        abandonUnwrittenTurn(s, true, error instanceof HubWriteRefused && error.cancelled);
+        if (error instanceof HubWriteRefused && error.cancelled) return;
+        throw error;
+      }
+    }
+    proc.stdin!.write(frame);
+  }
+  if (hub) awaitClaudeTurnEnd(s, proc, hub.gate);
+}
+
+// The interlock or the admission refused the frame at the last moment. Nothing reached the
+// provider, so the turn ends here instead of waiting on output that will never come. A staged
+// send published nothing and only resets state; the refusal itself reaches the caller.
+function abandonUnwrittenTurn(s: SessionState, announced: boolean, stopped = false) {
+  s.cliDone = true;
+  s.watchdog.state.active = false;
+  if (announced) s.broadcast(JSON.stringify({ type: 'done', ...(stopped && { interrupted: true }) }));
 }
 
 // Sends the reply to a question asked through `can_use_tool`, now or as soon as the CLI's

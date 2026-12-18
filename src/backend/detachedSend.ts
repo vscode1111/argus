@@ -10,6 +10,7 @@ import { hasPendingWorkspaceInput } from './agentPendingInputs';
 import { withAutomaticMarker } from './automaticMarker';
 import { runtime, restoreSelection } from './providers/registry';
 import { sameWorkspace } from './providers/store';
+import { hubInterlockEnabled } from './hubInterlock';
 import type { SessionState } from './sessionState';
 
 const hash = (fields: unknown[]) => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
@@ -155,7 +156,7 @@ async function dispatch(receipts: DetachedReceipts, operationId: string, session
     }
     const adapter = runtime(state);
     await adapter.send({ text, mode }, {
-      inboxOnly: true, nextTurnOnly: true,
+      inboxOnly: true, nextTurnOnly: true, ...(hubInterlockEnabled() && { operationKey: `detached:${operationId}` }),
       yieldToNewInput: queueStore ? () => {
         if (submitted || superseded) return;
         // This fence must succeed before manual input can proceed. The queue

@@ -15,6 +15,7 @@ import { WorkdayHubGoals } from './workdayHubGoals';
 import { logAccess, pruneAccessLog, type AccessEvent } from './accessLog';
 import { checkRateLimit, createSession, hasPassword, isValidSession, noteLoginFailure, noteLoginSuccess, verifyPassword } from './auth';
 import { findWorkspaceForSession } from './sessions';
+import { hubInterlockEnabled, isHubHidden } from './hubInterlock';
 import { lookupGrant, serveMedia } from './media';
 import { readConfig, CONFIG_PATH } from './config';
 import { startUsagePoller } from './usagePoller';
@@ -544,6 +545,9 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
     const rawSession = canonicalSessionId(reqUrl.searchParams.get('session'));
     const strict = reqUrl.searchParams.get('purpose') === 'dashboard-target';
     const providerId = reqUrl.searchParams.get('provider');
+    // An explicit link to a session the Hub has not bound and committed is refused before any
+    // channel is chosen, so the socket never joins another entry in its place.
+    if (rawSession && hubInterlockEnabled() && isHubHidden(rawSession)) { ws.close(4404, 'Target unavailable'); return; }
     if (strict) {
       const live = listAgentStates().find(s => s.sessionId === rawSession && sameWorkspace(s.workspaceDir, workspaceDir));
       const storedWorkspace = rawSession && (rawSession.startsWith('codex:') ? sessionRecord(rawSession)?.cwd : findWorkspaceForSession(rawSession));

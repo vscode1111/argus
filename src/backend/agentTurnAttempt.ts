@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from './agentGraph';
 import { transferLedgerInTransaction } from './agentTransferLedger';
+import { inImmediateTransaction, withDurableLedger } from './durableSqlite';
 
-const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string) => Database };
 type Provider = 'claude' | 'codex';
 type Outcome = 'success' | 'error' | 'interrupted';
 interface TerminalRoute { scope: string; recipient: string; generation: string }
@@ -32,11 +32,10 @@ export class TurnAttemptStore {
     );`));
   }
   private database<T>(action: (db: Database) => T): T {
-    const db = new DatabaseSync(this.file);
-    try { db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL'); return action(db); } finally { db.close(); }
+    return withDurableLedger(this.file, action);
   }
   private transaction<T>(action: (db: Database) => T): T {
-    return this.database(db => { db.exec('BEGIN IMMEDIATE'); try { const result = action(db); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } });
+    return this.database(db => inImmediateTransaction(db, action));
   }
   reserve(storeId: string, worker: string, provider: Provider): TurnAttempt {
     const attempt = { storeId, worker, provider, attemptId: randomUUID(), correlation: randomUUID() }; check(attempt);

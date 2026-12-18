@@ -52,6 +52,10 @@ import { beginRequest, readRequestStats, readSessionTaskKey, readSessionTaskKeys
 import { loadVapid, saveSubscription, removeSubscription } from './webPush';
 import { sendInitialPage, sendEarlierPage, sendCachedEarlierPage, sendProviderEarlierPage } from './sessionPages';
 import { loadSessionHistory } from './sessionHistory';
+import {
+  cancelHubStart, fenceHubStop, filterHubVisible, hubControlDecision, hubInterlockEnabled, isHubHidden, observeHubBroadcast, tagHubPrincipal,
+  type HubPrincipal,
+} from './hubInterlock';
 
 export { getCliLaunchCount } from './providers/claudeExecution';
 
@@ -144,6 +148,7 @@ function initChannelSession(s: SessionState, model: string): void {
   });
   s.broadcast = message => {
     if (s.stagedBroadcast) { s.stagedBroadcast.push(message); return; }
+    if (hubInterlockEnabled()) observeHubBroadcast(s, message);
     s.errorRetry!.broadcast(message);
   };
 
@@ -279,11 +284,31 @@ export function attachClientHandlers(
   let selectionBlocked = false;
   const ordered = new Set(['send', 'steer', 'retry', 'stop', 'forceError', 'newSession', 'resumeSession', 'refreshSession', 'reserveAgentTurn', 'releaseAgentTurn', 'linkAgents', 'updateAgentScope', 'switchProvider', 'configureSession', 'queueSessionConfiguration', 'switchModel', 'switchEffort', 'switchThinking', 'saveProviderDefault', 'providerResponse', 'toolAnswer']);
   const workerMutations = new Set([...ordered, 'deleteSession']);
+  // With the interlock on, an owner Stop also fences on arrival every admission already waiting
+  // on the Hub (row 11), so a mutation queued ahead of it cannot hold the Stop past the write.
+  // Only when the target cannot change before the Stop is reached and every check the ordered
+  // handler makes already passes here; otherwise the ordered handler alone fences.
+  const retargeting = new Set(['newSession', 'resumeSession', 'refreshSession', 'switchProvider']);
+  let retargetsQueued = 0;
+  const hostDenied = (agentToken: unknown) => agentToken === undefined && !!hooks.hostWorkerControl && !hooks.hostWorkerControl();
+  const fenceStopOnArrival = (data: Buffer) => {
+    let msg: { agentToken?: unknown; expectedSessionId?: unknown; expectedWorkspace?: unknown };
+    try { msg = JSON.parse(data.toString()); } catch { return; }
+    if (retargetsQueued || selectionBlocked || channel.getViewingSessionId(ws) || !isUiClient(ws) || hooks.strictTarget
+      || msg.agentToken !== undefined || msg.expectedSessionId !== undefined || msg.expectedWorkspace !== undefined
+      || hostDenied(msg.agentToken)) return;
+    const s = channel.getClientState(ws);
+    try { if (agentGraphService().isExpandedWorker(s.sessionId) && !hasApprovalHost(ws)) return; } catch { return; }
+    fenceHubStop(s);
+  };
   ws.on('message', (data: Buffer) => {
     let type = '';
     try { type = JSON.parse(data.toString()).type; } catch {}
     const queuedState = workerMutations.has(type) ? channel.getClientState(ws) : undefined;
     const finishQueued = queuedState && beginPendingInput(queuedState);
+    const tracksRetarget = hubInterlockEnabled() && retargeting.has(type);
+    if (type === 'stop' && hubInterlockEnabled()) fenceStopOnArrival(data);
+    if (tracksRetarget) retargetsQueued++;
     const handle = async () => {
     // Resolve the session state fresh on every message so that after moveToNewSession
     // we automatically use the new entry's state without re-registering handlers.
@@ -449,6 +474,7 @@ export function attachClientHandlers(
         else if (!selectionBlocked && current()) channel.replayHistory(ws);
       }
     } else if (msg.type === 'send' && msg.text?.trim() === '/clear') {
+      if (hubInterlockEnabled() && !hubControlAllowed(ws, s, msg, hostDenied(msg.agentToken))) return;
       invalidateSessionLoad(ws);
       channel.setBrowsing(ws, false);
       s.errorRetry?.cancel(false);
@@ -479,9 +505,11 @@ export function attachClientHandlers(
       controlledState = detached ?? s;
       if (detached) {
         if (!detached.sendLog) initChannelSession(detached, model);
+        if (hubInterlockEnabled()) tagHubPrincipal(msg, requestPrincipal(ws, msg.agentToken), msg.agentToken);
         handleSend(detached, msg, isUiClient(ws), controlAdmission);
       } else {
         channel.setBrowsing(ws, false);
+        if (hubInterlockEnabled()) tagHubPrincipal(msg, requestPrincipal(ws, msg.agentToken), msg.agentToken);
         handleSend(s, msg, isUiClient(ws), controlAdmission);
       }
     } else if (msg.type === 'getWorkspaceChanges') {
@@ -596,7 +624,7 @@ export function attachClientHandlers(
       // Answers even when the hook is absent, with the reason: an empty list would
       // claim zero connections while this very request proves there is at least one.
       ws.send(hooks.getClients
-        ? JSON.stringify({ type: 'clientList', clients: hooks.getClients() })
+        ? JSON.stringify({ type: 'clientList', clients: hubInterlockEnabled() ? withoutHiddenSessions(hooks.getClients()) : hooks.getClients() })
         : JSON.stringify({ type: 'clientList', clients: [], error: 'this server cannot list its connections' }));
     } else if (msg.type === 'closeClient') {
       // The id is validated against the live socket set inside closeClient - a client
@@ -676,9 +704,12 @@ export function attachClientHandlers(
         s.sendLog('info', 'Retrying last message');
         s.broadcast(JSON.stringify({ type: 'retry_clean' }));
         beginRequest(s);
-        handleSend(s, { type: 'send', text: s.lastMessage.text, images: s.lastMessage.images, mode: s.lastMessage.mode, _silent: true }, false, controlAdmission);
+        const retryInput: TurnInput = { type: 'send', text: s.lastMessage.text, images: s.lastMessage.images, mode: s.lastMessage.mode, _silent: true };
+        if (hubInterlockEnabled()) tagHubPrincipal(retryInput, requestPrincipal(ws, msg.agentToken), msg.agentToken);
+        handleSend(s, retryInput, false, controlAdmission);
       }
     } else if (msg.type === 'forceError') {
+      if (hubInterlockEnabled() && !hubControlAllowed(ws, s, msg, hostDenied(msg.agentToken))) return;
       if (s.currentProc) killProc(s.currentProc);
       s.broadcast(JSON.stringify({ type: 'error', text: 'Forced error (kill button)' }));
     } else if (msg.type === 'login') {
@@ -747,8 +778,10 @@ export function attachClientHandlers(
       });
     } else if (msg.type === 'stop') {
       const sessionId = s.sessionId;
+      if (hubInterlockEnabled() && !hubControlAllowed(ws, s, msg, hostDenied(msg.agentToken))) return;
       try {
-        stopAgentDelivery(s);
+        if (!hubInterlockEnabled()) stopAgentDelivery(s);
+        else stopDeliveryForStop(s);
         s.runtime?.cancelConfiguration?.('Conversation stopped');
         if (!s.errorRetry?.cancel(true)) await (s.runtime ?? runtime(s)).stop();
         if (msg.requestId && ws.readyState === 1) ws.send(JSON.stringify({ type: 'sessionStopAccepted', requestId: msg.requestId, sessionId }));
@@ -776,15 +809,20 @@ export function attachClientHandlers(
       newState.broadcast(JSON.stringify(selectionMessage(newState)));
     } else if (msg.type === 'refreshSession' && msg.id) {
       const currentId = channel.getViewingSessionId(ws) ?? s.sessionId;
-      if (msg.id !== currentId) {
+      if (msg.id !== currentId || hubInterlockEnabled() && isHubHidden(msg.id)) {
         selectionBlocked = true;
-        ws.send(JSON.stringify({ type: 'sessionRefreshRejected', requestedId: msg.id, currentId: currentId ?? null, ...(typeof msg.selectionRequestId === 'string' ? { selectionRequestId: msg.selectionRequestId } : {}) }));
+        const shownId = hubInterlockEnabled() && isHubHidden(currentId) ? null : currentId ?? null;
+        ws.send(JSON.stringify({ type: 'sessionRefreshRejected', requestedId: msg.id, currentId: shownId, ...(typeof msg.selectionRequestId === 'string' ? { selectionRequestId: msg.selectionRequestId } : {}) }));
       } else {
         selectionBlocked = true;
         selectionBlocked = !await handleResumeSession(s, ws, channel, msg.id, typeof msg.selectionRequestId === 'string' ? msg.selectionRequestId : undefined);
       }
     } else if (msg.type === 'resumeSession' && msg.id) {
       selectionBlocked = true;
+      if (hubInterlockEnabled() && isHubHidden(msg.id)) {
+        ws.send(JSON.stringify({ type: 'providerNotice', code: 'hub_session_hidden', error: true, message: 'This conversation is not available until the Hub binds it' }));
+        return;
+      }
       selectionBlocked = !await handleResumeSession(s, ws, channel, msg.id, typeof msg.selectionRequestId === 'string' ? msg.selectionRequestId : undefined);
     } else if (msg.type === 'loadEarlier' && typeof msg.id === 'string' && typeof msg.before === 'number' && Number.isSafeInteger(msg.before) && msg.before > 0 && typeof msg.revision === 'number' && Number.isSafeInteger(msg.revision) && msg.revision >= 0) {
       const { id, before, revision, prefetch } = msg;
@@ -819,7 +857,14 @@ export function attachClientHandlers(
           sessions.push({ id: r.id, title: r.title, lastPrompt: '', updatedAt: r.updatedAt, ...codexSessionMeta(r.id), workspacePath: r.cwd, workspaceName: path.basename(r.cwd) });
         }
         sessions.sort((a, b) => b.updatedAt - a.updatedAt);
-        try { ws.send(JSON.stringify({ type: 'allSessionList', sessions: sessions.map(session => ({ ...session, taskKey: taskKeys[session.id] ?? null })), currentId: channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId })); } catch {}
+        const currentId = channel.getViewingSessionId(ws) || channel.getClientState(ws).sessionId;
+        if (hubInterlockEnabled()) {
+          const visible = filterHubVisible(sessions);
+          try { ws.send(JSON.stringify({ type: 'allSessionList', sessions: (visible ?? []).map(session => ({ ...session, taskKey: taskKeys[session.id] ?? null })),
+            currentId: isHubHidden(currentId) ? null : currentId, ...(!visible && { error: 'Session visibility is unavailable' }) })); } catch {}
+          return;
+        }
+        try { ws.send(JSON.stringify({ type: 'allSessionList', sessions: sessions.map(session => ({ ...session, taskKey: taskKeys[session.id] ?? null })), currentId })); } catch {}
       }).catch(() => {});
     } else if (msg.type === 'findSession' && typeof msg.id === 'string') {
       // Resolve one session by id for the "All workspaces" search, which otherwise
@@ -836,13 +881,14 @@ export function attachClientHandlers(
           session = findClaudeGlobalSession(raw);
         }
         if (session) session.taskKey = readSessionTaskKeys()[session.id] ?? null;
+        if (session && hubInterlockEnabled() && isHubHidden(session.id)) session = null;
       }
       // Parent navigation tells its successive lookups for one id apart by an echoed request id.
       ws.send(JSON.stringify({ type: 'sessionFound', query, session, ...(typeof msg.requestId === 'string' && { requestId: msg.requestId }) }));
     } else if (msg.type === 'getActiveSessions') {
       // Initial sync for a client that just connected; later changes arrive as
       // `activeSessions` pushes from notifyActiveSessions().
-      ws.send(JSON.stringify({ type: 'activeSessions', sessions: listActiveSessions() }));
+      ws.send(JSON.stringify({ type: 'activeSessions', sessions: visibleActiveSessions() }));
     } else if (msg.type === 'getOrchestratorGoals') {
       const goals = listOrchestratorGoals();
       ws.send(JSON.stringify({ type: 'orchestratorGoals', goals }));
@@ -902,10 +948,46 @@ export function attachClientHandlers(
     const operation = ordered.has(type) ? mutations.then(handle) : handle();
     const settled = operation.catch(error => {
       if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Request failed' }));
-    }).finally(() => finishQueued?.());
+    }).finally(() => { finishQueued?.(); if (tracksRetarget) retargetsQueued--; });
     if (ordered.has(type)) mutations = settled;
     if (ordered.has(type) || type === 'deleteSession') void settled.then(() => notifyAgentGraph());
   });
+}
+
+function requestPrincipal(ws: WebSocket, agentToken: unknown): HubPrincipal {
+  return agentToken !== undefined ? 'agent' : isUiClient(ws) ? 'owner-ui' : 'tokenless';
+}
+
+// Decision 2 for every handler that ends or replaces work (Stop, /clear, the force-error kill),
+// reached only after checkControl accepted the target. The owner's UI host always proceeds; a
+// tokenless non-UI client cannot end managed work and a delegated one needs a holder grant. A
+// host the worker authority does not admit gets no control of managed work through any of the
+// three. An allowed request fences every admitted write that has not reached its native frame
+// yet; a refused one changes nothing.
+function hubControlAllowed(ws: WebSocket, s: SessionState, msg: { agentToken?: unknown; requestId?: unknown }, hostDenied: boolean): boolean {
+  const decision = hubControlDecision(s, { ui: isUiClient(ws), agentToken: msg.agentToken, hostDenied });
+  if (!decision.allowed) {
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'providerNotice', requestId: msg.requestId, code: decision.code, error: true, message: 'Control of managed work denied' }));
+    }
+    return false;
+  }
+  cancelHubStart(s);
+  return true;
+}
+// With the interlock on, a delivery bookkeeping failure must not keep the provider Stop from running.
+function stopDeliveryForStop(s: SessionState): void {
+  try { stopAgentDelivery(s); } catch (error) { s.sendLog('error', `Stop: agent delivery cleanup failed: ${(error as Error).message}`); }
+}
+// The connection list names the session behind every socket; a hidden one is left unnamed.
+function withoutHiddenSessions(clients: ClientInfo[]): ClientInfo[] {
+  return clients.map(client => ({ ...client,
+    sessionId: isHubHidden(client.sessionId) ? undefined : client.sessionId,
+    viewingSessionId: isHubHidden(client.viewingSessionId) ? undefined : client.viewingSessionId }));
+}
+function visibleActiveSessions() {
+  const sessions = listActiveSessions();
+  return hubInterlockEnabled() ? sessions.filter(session => !isHubHidden(session.id)) : sessions;
 }
 
 function handleSend(s: SessionState, msg: TurnInput, manual = false, admission?: SendAdmission): void {

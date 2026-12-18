@@ -1,5 +1,6 @@
 import type { WebSocket } from 'ws';
 import { sessionJournal, type JournalCursor } from './sessionJournal';
+import { hubInterlockEnabled, isHubHidden } from './hubInterlock';
 
 const pending = new WeakMap<WebSocket, AbortController>();
 export async function watchSession(ws: WebSocket, message: Record<string, unknown>): Promise<void> {
@@ -15,6 +16,7 @@ export async function watchSession(ws: WebSocket, message: Record<string, unknow
       || !/^[a-zA-Z0-9:_-]{1,160}$/.test(message.sessionId) || message.full !== undefined && typeof message.full !== 'boolean'
       || message.wait !== undefined && (typeof message.wait !== 'number' || !Number.isFinite(message.wait) || message.wait < 0 || message.wait > 30)
       || message.since !== undefined && (!message.since || typeof message.since !== 'object' || Array.isArray(message.since))) throw Error('invalid_request');
+    if (hubInterlockEnabled() && isHubHidden(message.sessionId)) throw Error('session_hidden');
     if (pending.has(ws)) throw Error('busy');
     abort = new AbortController(); pending.set(ws, abort);
     const close = () => abort?.abort(); ws.once('close', close);
