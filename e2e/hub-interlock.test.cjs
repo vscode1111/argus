@@ -489,6 +489,100 @@ test('scheduler: a grant cancelled locally with no new child event is delivered 
   assert.match(env.texts()[0], /"🤖 turn ended\. Details/);
 });
 
+// R5-1: the two orderings the Round 5 review reproduced. Each retry flushes three more times, six seconds apart, and
+// reads what the parent was actually sent. The switch-off controls show the reports the scheduler sends without it.
+async function retryReports(env) {
+  for (let i = 0; i < 3; i++) {
+    env.now += 6000;
+    await env.delivery.flush();
+    if (env.parent.state.runtime.activeTurnId) env.parent.complete(env.parent.state.runtime.activeTurnId);
+  }
+  assert.equal(env.delivery.stats().reports, 0, 'a report was left queued');
+  return env.texts().map(raw => JSON.parse(raw).input[0].text.split('. Details')[0]);
+}
+for (const enabled of [true, false]) {
+  const label = enabled ? '' : ' (switch off control)';
+  test(`scheduler: a validation failure during the send keeps the error received meanwhile${label}`, async t => {
+    const double = hubDouble();
+    const env = parentDelivery(t, double.client), { child, delivery, parent } = env;
+    if (!enabled) installHubInterlockForTest(undefined);
+    let attempts = 0;
+    // The provider handles this failure itself: the send returns without having admitted anything.
+    parent.runtime.validate = async () => {
+      if (attempts++ > 0) return;
+      delivery.observe(child, { type: 'thinking_start' });
+      delivery.observe(child, { type: 'error' });
+      throw Error('model validation failed');
+    };
+    delivery.observe(child, { type: 'done' });
+    await delivery.flush();
+    assert.equal(parent.turnStarts(), 0);
+    if (enabled) {
+      assert.equal(journalOf(env.store, double.admits).state, 'abandoned');
+      // The merged facts are a new operation, written on the first retry rather than refused under the old key.
+      env.now += 6000;
+      await delivery.flush();
+      assert.equal(parent.turnStarts(), 1);
+      assert.notEqual(double.admits[1].operationKey, double.admits[0].operationKey);
+    }
+    assert.deepEqual(await retryReports(env), ['🤖 error, turn ended']);
+  });
+
+  test(`scheduler: a question resolved during the send retires only the question, not a tool failure received meanwhile${label}`, async t => {
+    const double = hubDouble();
+    const env = parentDelivery(t, double.client, {}, { questions: true, errors: true, turnEnd: true, milestones: ['tool-failure'] });
+    const { child, delivery, parent } = env;
+    const barrier = deferred();
+    if (enabled) double.hold();
+    else {
+      // Off there is no Hub wait: hold the same send before the provider instead.
+      installHubInterlockForTest(undefined);
+      const send = delivery.deps.send;
+      delivery.deps.send = async (...args) => { await barrier.promise; return send(...args); };
+    }
+    child.interaction = { id: 'open', kind: 'question' };
+    delivery.observe(child, { type: 'interaction', request: child.interaction });
+    const first = delivery.flush();
+    if (enabled) await until(() => double.admits.length === 1);
+    delivery.observe(child, { type: 'tool_end', call: { outcome: 'failure' } });
+    child.interaction = undefined;
+    delivery.observe(child, { type: 'interaction_resolved', id: 'open', reason: 'answered' });
+    double.release();
+    barrier.resolve();
+    await first;
+    assert.equal(parent.turnStarts(), 0);
+    assert.deepEqual(await retryReports(env), ['🤖 tool failure']);
+  });
+}
+
+// R5-1, the third case: an uncertain dispatch is never retried, even with a newer fact queued behind it. The admission
+// comes back unknown; the error received meanwhile goes out alone as a new operation, and the old key is not reused.
+test('scheduler: an unknown admission is not retried with the facts received meanwhile; those go out alone', async t => {
+  const admits = [], replies = [];
+  const client = { admit: request => { admits.push(request); const reply = deferred(); replies.push(reply); return reply.promise; },
+    decide: () => Promise.reject(new HubUnavailable()), report: async () => {} };
+  const env = parentDelivery(t, client, { admitTimeoutMs: 30 }), { store, parent, child, delivery } = env;
+  delivery.observe(child, { type: 'done' });
+  const first = delivery.flush();
+  await until(() => admits.length === 1);
+  delivery.observe(child, { type: 'thinking_start' });
+  delivery.observe(child, { type: 'error' });
+  await first;
+  assert.deepEqual([parent.turnStarts(), journalOf(store, admits).state], [0, 'unknown']);
+  env.now += 6000;
+  const second = delivery.flush();
+  await until(() => admits.length === 2);
+  assert.notEqual(admits[1].operationKey, admits[0].operationKey);
+  replies[1].resolve(authorized(admits[1]));
+  await second;
+  parent.complete();
+  env.now += 6000;
+  await delivery.flush();
+  assert.equal(admits.length, 2, 'the unknown operation was asked for again');
+  assert.deepEqual(env.texts().map(raw => JSON.parse(raw).input[0].text.split('. Details')[0]), ['🤖 error']);
+  assert.equal(delivery.stats().reports, 0);
+});
+
 // R4-4, parent half: a restored parent entry has no last mode; its report takes the approved mode.
 test('scheduler: a cold parent with no last mode is sent its report in the approved mode', async t => {
   const double = hubDouble();

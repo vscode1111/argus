@@ -85,7 +85,8 @@ before(async () => {
   server = await startServer({ port: 0 });
 });
 after(async () => {
-  const armed = listAgentStates().filter(state => state.stopKillTimer).length;
+  const states = listAgentStates();
+  const armed = states.filter(state => state.stopKillTimer).length;
   native.createSession = previous.create; native.validate = previous.validate;
   installHubInterlockForTest(undefined);
   for (const ws of sockets) ws.terminate();
@@ -93,8 +94,11 @@ after(async () => {
   server?.close();
   require(path.join(out, 'backend/sessionStats')).closeStatsDatabase();
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  // The guard stays until no timer can fire through the restored OS call: each one still armed is cleared first.
+  let late = 0;
+  for (const state of states) if (state.stopKillTimer) { clearTimeout(state.stopKillTimer); state.stopKillTimer = null; late++; }
   cp.execFileSync = osExecFileSync;
-  assert.deepEqual([escapedKills, armed], [[], 0], 'a termination of a fake process escaped its test, or a Stop kill timer outlived the suite');
+  assert.deepEqual([escapedKills, armed, late], [[], 0, 0], 'a termination of a fake process escaped its test, or a Stop kill timer outlived the suite');
 });
 
 async function until(predicate, label, ms = 5000) {

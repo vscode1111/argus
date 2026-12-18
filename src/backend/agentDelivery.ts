@@ -120,7 +120,9 @@ export class AgentDelivery {
     if (event.type === 'thinking_start') { turn.ended = false; this.schedule(); return; }
     if (event.type === 'interaction_resolved') {
       for (const [id, report] of this.reports) if (report.source.deref() === state && report.question === event.id) {
-        report.question = undefined; report.version++; if (!report.end && !report.error && !report.milestone) this.reports.delete(id);
+        // Only the question is retired: facts that arrived while this report was being sent stay owed.
+        report.question = undefined; report.version++;
+        if (!report.end && !report.error && !report.milestone) { if (report.next) this.reports.set(id, report.next); else this.reports.delete(id); }
       }
       if (this.graph.edges.some(e => e.to === child && e.reverse?.questionId === event.id && e.reverse?.awaitingReply)) this.store.resolveReverse(child, String(event.id));
       if (turn.question === event.id) turn.question = undefined;
@@ -404,6 +406,8 @@ export class AgentDelivery {
         admitted = true; if (!wasActive || state.autonomousTurn) origins.set(state, true);
         for (const { edge } of selected) this.reports.delete(edge.id);
       } });
+      // Returned without admitting: the provider handled a failure before the write, so nothing was written.
+      if (operationKey && !admitted) this.keepUnwritten(selected, false);
       if (admitted) {
         const ids = selected.filter(({ edge, report }) => this.generations.get(edge.id) === report.generation).map(i => i.edge.id);
         const question = selected.find(i => i.report.question && (!i.report.source.deref()
@@ -413,17 +417,10 @@ export class AgentDelivery {
     } catch (error) {
       // No blind retry of an ambiguously submitted native input. A proven non-write still owes its facts, and those
       // received during the send: they go out together as a new operation, as they would with the switch off.
-      if (operationKey && provenUnwritten(error)) {
-        for (const { edge, report } of selected) {
-          if (this.reports.get(edge.id) !== report) continue;
-          const next = report.next; report.next = undefined;
-          if (next) { report.question = next.question ?? report.question; report.error ||= next.error; report.end ||= next.end; report.milestone ||= next.milestone; }
-          // The version is part of the operation key, so the retry is a new operation.
-          report.version++;
-        }
+      if (operationKey && provenUnwritten(error)) this.keepUnwritten(selected, true);
       // An interlock refusal drops these reports too: recovery of the Hub is not a reason to replay them; the next
       // event reports afresh.
-      } else if (error instanceof HubStartRefused || error instanceof HubWriteRefused) {
+      else if (error instanceof HubStartRefused || error instanceof HubWriteRefused) {
         for (const { edge, report } of selected) {
           if (this.reports.get(edge.id) !== report) continue;
           if (report.next) this.reports.set(edge.id, report.next);
@@ -435,6 +432,17 @@ export class AgentDelivery {
       for (const { report } of selected) this.sending.delete(report);
       if (owned && owned.release()) this.owners.delete(owned.state);
       this.busy.delete(parent);
+    }
+  }
+  // A proven non-write keeps its facts and takes those received during the send. The version is part of the operation
+  // key. Receiving those facts already bumped it; a refusal that settled the old key bumps it too. Otherwise the retry
+  // of an unchanged report keeps its key.
+  private keepUnwritten(selected: { edge: GraphEdge; report: Report }[], settled: boolean) {
+    for (const { edge, report } of selected) {
+      if (this.reports.get(edge.id) !== report) continue;
+      const next = report.next; report.next = undefined;
+      if (next) { report.question = next.question ?? report.question; report.error ||= next.error; report.end ||= next.end; report.milestone ||= next.milestone; }
+      if (settled) report.version++;
     }
   }
   stats() { return { reports: this.reports.size, bytes: [...this.reports.values()].reduce((n, r) => n + 256 + Buffer.byteLength(r.question ?? ''), 0), timers: this.timer ? 1 : 0, active: this.busy.size }; }
