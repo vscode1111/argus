@@ -402,11 +402,13 @@ test('switch off: a Claude send over a kept process whose input closed writes on
   const spawned = [];
   cp.spawn = (binary, args) => { spawned.push(args); return spawned.length === 1 ? first.proc : second.proc; };
   // No external command reaches the OS: the executable lookup is answered, a termination is
-  // recorded, and anything else fails the test.
-  const kills = [];
+  // recorded, and anything else is recorded before it throws, so a caller that swallows the
+  // throw still fails the test.
+  const kills = [], unexpected = [];
   cp.execFileSync = (binary, args) => {
     if (binary === 'where') return process.execPath + '\r\n';
     if (binary === 'taskkill') { kills.push(args[args.indexOf('/PID') + 1]); return ''; }
+    unexpected.push(binary);
     throw Error(`unexpected external command: ${binary}`);
   };
   t.after(() => { cp.spawn = realSpawn; cp.execFileSync = realExec; });
@@ -420,8 +422,9 @@ test('switch off: a Claude send over a kept process whose input closed writes on
   assert.equal(spawned.length, 2, 'no replacement process');
   assert.equal(userFrames(first.writes).length, 1, 'input reached the closed process');
   assert.equal(userFrames(second.writes).length, 1);
-  const fakePids = [String(first.proc.pid), String(second.proc.pid)];
-  assert.ok(kills.every(pid => fakePids.includes(pid)), `a termination named a process the test did not start: ${kills}`);
+  // The closed process, once; never the replacement, never a process the test did not start.
+  assert.deepEqual(kills, [String(first.proc.pid)]);
+  assert.deepEqual(unexpected, [], 'an external command other than the lookup and a termination');
   // Recorded, not asserted: whether the replacement resumes the conversation (review finding 3).
   t.diagnostic(`replacement resumes: ${spawned[1].includes('--resume')}; first: ${spawned[0].includes('--resume')}`);
 });

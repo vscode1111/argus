@@ -476,7 +476,7 @@ export class CodexSession implements AgentSession {
     let localVeto: (() => void) | undefined;
     if (hubInterlockEnabled() && !hubGate) {
       const route = this.routeThroughInterlock(input, admission);
-      if (!route.local) return this.sendThroughInterlock(input, admission, route.admit);
+      if (!route.local) return this.sendThroughInterlock(route.input, admission, route.admit);
       localVeto = route.veto;
     }
     hubGate?.check(hubGate.kind);
@@ -593,8 +593,9 @@ export class CodexSession implements AgentSession {
         if (!this.closed) this.finish(true);
         return;
       }
-      // A veto at the frame (HubWriteRefused) wrote nothing either: the session and its question stay as they were.
-      if (error instanceof AdmissionCancelled || error instanceof HubWriteRefused || admission?.detached && !this.detached) {
+      // A managed write vetoed at the frame wrote nothing either: the session and its question stay as they were.
+      // A plain conversation's identity veto fails the runtime as before, so its continuation and next sends recover.
+      if (error instanceof AdmissionCancelled || hubGate && error instanceof HubWriteRefused || admission?.detached && !this.detached) {
         this.busy = false;
         this.state.cliDone = true;
         this.activeSelection = undefined;

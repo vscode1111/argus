@@ -173,9 +173,8 @@ interface AdmittedTarget {
   /** Position of this admission in the process order; a later Stop fences it. */
   receipt: number;
   durableGenerations: Map<string, number>;
-  /** Selection and mode frozen at admission; the prepared native request must still match. */
+  /** Selection frozen at admission; the prepared native request must still match. The mode is the frozen input's. */
   selection: ApprovedSelection;
-  mode: string;
 }
 /** What the provider actually put in the native request, compared at the last veto. */
 export interface PreparedWrite { selection: ApprovedSelection }
@@ -188,7 +187,7 @@ type Identity = { kind: 'local'; fresh: boolean } | { kind: 'managed'; record: I
 /** `hostDenied`: the host worker authority is configured and does not admit this socket. */
 export interface ControlClient { ui: boolean; agentToken: unknown; hostDenied?: boolean }
 export type ControlDecision = { allowed: true } | { allowed: false; code: string };
-export type HubRoute = { local: true; veto: () => void } | { local: false; admit: () => Promise<HubWriteGate> };
+export type HubRoute = { local: true; veto: () => void } | { local: false; input: TurnInput; admit: () => Promise<HubWriteGate> };
 
 export class HubInterlock {
   readonly store: HubInterlockStore;
@@ -363,7 +362,11 @@ export class HubInterlock {
       if (current === 'fresh') this.freshStates.add(state);
       return { local: true, veto: () => this.localVeto(state) };
     }
-    return { local: false, admit: () => this.admit(state, input, options) };
+    // Managed input is copied before any wait, so the mode the Hub approves is the one the provider writes.
+    const frozen = { ...input };
+    const tag = this.principals.get(input);
+    if (tag) this.principals.set(frozen, tag);
+    return { local: false, input: frozen, admit: () => this.admit(state, frozen, options) };
   }
   /** The local path's one check at the frame: the conversation must still be plain, legacy or fresh. */
   private localVeto(state: SessionState): void {
@@ -406,7 +409,7 @@ export class HubInterlock {
     return { state, input, principal, token, kind: options.active ? 'inject' : 'start',
       sessionId: state.sessionId, launchKey: this.launches.get(state), runtime: state.runtime,
       activeTurn: options.activeTurn, turnAtAdmission: options.activeTurn?.(),
-      receipt: nextHubReceipt(), durableGenerations, selection: { ...state.selection }, mode: input.mode ?? '' };
+      receipt: nextHubReceipt(), durableGenerations, selection: { ...state.selection } };
   }
   private checkApproved(target: AdmittedTarget, record: IdentityRecord): void {
     if (!record.mode) refuse('hub_mode_missing', 'This managed binding has no approved mode');
@@ -506,9 +509,9 @@ export class HubInterlock {
         if (identity?.state !== 'pending' || identity.transitionId !== approved.transitionId) return 'hub_identity_changed';
         if (otherDispatches > 0) return 'hub_launch_first_send_used';
       } else {
+        // The stored mode and selection need no comparison: a managed record changes only through release, which the
+        // store refuses while this operation is outstanding, and the target's mode was checked against it at admission.
         if (identity?.state !== 'managed' || identity.bindingGeneration !== approved.bindingGeneration) return 'hub_binding_changed';
-        if (identity.mode !== approved.mode || target.mode !== approved.mode) return 'hub_mode_changed';
-        if (!sameSelection(identity.selection, frozen)) return 'hub_selection_changed';
       }
       if (!sameSelection(target.state.selection, frozen)) return 'hub_selection_changed';
       if (prepared && !sameSelection(prepared.selection, frozen)) return 'hub_selection_changed';
@@ -754,6 +757,12 @@ export function observeHubBroadcast(state: SessionState, message: string): void 
 /** A live entry's conversation, including a launch that has no session ID yet. Fails closed. */
 export function isHubHiddenState(state: SessionState): boolean {
   try { return hubInterlock().isStateHidden(state); } catch { return !!state.sessionId; }
+}
+/** A managed session's approved mode, read from current authority; undefined when not managed or unreadable. */
+export function hubApprovedMode(sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined;
+  try { const record = hubInterlock().store.identity(sessionId); return record?.state === 'managed' ? record.mode : undefined; }
+  catch { return undefined; }
 }
 /** Fails closed: a store that cannot answer hides the session. */
 export function isHubHidden(sessionId: string | undefined): boolean {

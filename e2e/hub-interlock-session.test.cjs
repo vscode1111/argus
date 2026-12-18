@@ -30,11 +30,21 @@ const agentDelivery = require(path.join(out, 'backend/agentDelivery'));
 const { listAgentStates } = require(path.join(out, 'backend/channel'));
 const sessionHistory = require(path.join(out, 'backend/sessionHistory'));
 
+// Process-wide, installed before any test: a termination aimed at a fake process never reaches the OS, even from a
+// timer that outlives the test that armed it. after() asserts none was attempted and none is still armed.
+const FAKE_PIDS = new Set([4343, 998001]);
+const escapedKills = [];
+const osExecFileSync = cp.execFileSync;
+cp.execFileSync = function guardedExecFileSync(binary, args, options) {
+  if (binary === 'taskkill' && FAKE_PIDS.has(Number(args?.[args.indexOf('/PID') + 1]))) { escapedKills.push(args.join(' ')); return ''; }
+  return osExecFileSync.call(this, binary, args, options);
+};
+
 const UI_ORIGIN = 'http://localhost:5173';
 const sockets = [], runtimes = [], calls = [];
 const native = providers().find(p => p.descriptor.id === 'codex');
 const previous = { create: native.createSession, validate: native.validate };
-let server, store, interlock, turn = 0, validateGate;
+let server, store, interlock, turn = 0, validateGate, startGate;
 const admits = [];
 let holding = false, held = [];
 const hubDouble = {
@@ -51,7 +61,7 @@ const releaseHub = () => { holding = false; for (const next of held.splice(0)) n
 
 before(async () => {
   const rpc = {
-    pid: 4343, start: async () => {}, dispose: () => {}, respond() {}, reject() {},
+    pid: 4343, start: async () => { const gate = startGate; startGate = undefined; if (gate) await gate.promise; }, dispose: () => {}, respond() {}, reject() {},
     request: async (method, input, beforeWrite, afterWrite, onResult) => {
       beforeWrite?.();
       calls.push({ method, input });
@@ -75,6 +85,7 @@ before(async () => {
   server = await startServer({ port: 0 });
 });
 after(async () => {
+  const armed = listAgentStates().filter(state => state.stopKillTimer).length;
   native.createSession = previous.create; native.validate = previous.validate;
   installHubInterlockForTest(undefined);
   for (const ws of sockets) ws.terminate();
@@ -82,6 +93,8 @@ after(async () => {
   server?.close();
   require(path.join(out, 'backend/sessionStats')).closeStatsDatabase();
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  cp.execFileSync = osExecFileSync;
+  assert.deepEqual([escapedKills, armed], [[], 0], 'a termination of a fake process escaped its test, or a Stop kill timer outlived the suite');
 });
 
 async function until(predicate, label, ms = 5000) {
@@ -272,6 +285,26 @@ test('a Stop whose expected target is rejected fences nothing', async () => {
   assert.equal(answer.code, 'agent_forbidden');
 });
 
+// R4-7: each field that makes the ordered handler check the target excludes the arrival fence on its own. Removing
+// any one exclusion fences a start this rejected Stop never owned.
+test('a UI Stop carrying an invalid agent token is refused and fences nothing', async () => {
+  const answer = await heldStartThen('token-exclusion', ({ owner }) =>
+    request(owner, { type: 'stop', agentToken: 'not-a-token' }, 'sessionStopAccepted'));
+  assert.deepEqual([answer.type, answer.code], ['providerNotice', 'agent_forbidden']);
+});
+
+test('a Stop naming only a wrong expected session is refused and fences nothing', async () => {
+  const answer = await heldStartThen('expected-session-exclusion', ({ owner }) =>
+    request(owner, { type: 'stop', expectedSessionId: `codex:${randomUUID()}` }, 'sessionStopAccepted'));
+  assert.deepEqual([answer.type, answer.code], ['providerNotice', 'agent_forbidden']);
+});
+
+test('a Stop naming only a wrong expected workspace is refused and fences nothing', async () => {
+  const answer = await heldStartThen('expected-workspace-exclusion', ({ owner }) =>
+    request(owner, { type: 'stop', expectedWorkspace: path.join(dir, 'elsewhere') }, 'sessionStopAccepted'));
+  assert.deepEqual([answer.type, answer.code], ['providerNotice', 'agent_forbidden']);
+});
+
 test('a strict-link Stop that names no expected target is refused and fences nothing', async () => {
   const answer = await heldStartThen('strict-exclusion', async ({ sessionId }) => {
     const strict = await open({ purpose: 'dashboard-target', session: sessionId, provider: 'codex' }, UI_ORIGIN);
@@ -319,7 +352,14 @@ function fakeClaudeSpawn(t) {
   const proc = new EventEmitter();
   proc.pid = 998001; proc.killed = false; proc.kill = () => true;
   proc.stdout = new EventEmitter(); proc.stderr = new EventEmitter();
-  proc.stdin = Object.assign(new EventEmitter(), { writable: true, write: data => { writes.push(String(data)); return true; }, end() {} });
+  // Like the real CLI, an interrupt is acknowledged with the interrupted turn's result, which retires the Stop's
+  // fallback kill; the double never leaves that timer armed behind the test.
+  proc.stdin = Object.assign(new EventEmitter(), { writable: true, end() {}, write: data => {
+    writes.push(String(data));
+    if (String(data).includes('"subtype":"interrupt"')) setImmediate(() => proc.stdout.emit('data', Buffer.from(JSON.stringify(
+      { type: 'result', subtype: 'error_during_execution', is_error: true, result: '' }) + '\n')));
+    return true;
+  } });
   const realSpawn = cp.spawn, realExec = cp.execFileSync;
   cp.spawn = () => proc;
   cp.execFileSync = (binary, args, options) => {
@@ -470,10 +510,39 @@ test('a denied host cannot end managed work through Stop, /clear or force-error;
   assert.deepEqual([store.cancellation(sessionId), interrupts(), runtimeOf(state), state.sessionId],
     [generation, interruptsBefore, live, sessionId]);
   assert.ok(live.busy && !owner.seen.some(m => m.type === 'clear' || m.type === 'error'));
+  // R4-7 positive controls: the session as an expanded worker, controlled by the enrolled host over TLS.
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService();
+  const original = graph.isExpandedWorker;
+  graph.isExpandedWorker = id => id === sessionId || original.call(graph, id);
+  t.after(() => { graph.isExpandedWorker = original; });
+  // Force-error is allowed: it advances the cancellation and broadcasts the error, but it interrupts nothing; the
+  // Codex turn keeps running. An error event is not evidence of a native termination.
+  const beforeForce = owner.seen.length;
+  send(owner, { type: 'forceError' });
+  await until(() => owner.seen.slice(beforeForce).some(m => m.type === 'error'), 'the enrolled force-error');
+  assert.deepEqual([store.cancellation(sessionId), interrupts(), runtimeOf(state), live.busy], [generation + 1, interruptsBefore, live, true]);
+  // Stop is the one that interrupts the native turn.
   const accepted = await request(owner, { type: 'stop' }, 'sessionStopAccepted');
   assert.equal(accepted.type, 'sessionStopAccepted');
-  assert.equal(store.cancellation(sessionId), generation + 1);
+  assert.equal(store.cancellation(sessionId), generation + 2);
   await until(() => !runtimeOf(state).busy, 'interrupted');
+  assert.equal(interrupts(), interruptsBefore + 1);
+  // The enrolled host's Stop fences on arrival a start the Hub is still admitting, behind a queued configuration.
+  const startsBefore = turnStarts(), admitsHeld = admits.length;
+  holdHub();
+  send(owner, { type: 'send', text: 'expanded worker start, held at the Hub', mode: 'plan' });
+  await until(() => admits.length === admitsHeld + 1, 'expanded worker admission asked');
+  const validation = validateGate = deferred();
+  send(owner, { type: 'configureSession', providerId: 'codex', model: 'scub-model' });
+  await settle(30);
+  send(owner, { type: 'stop' });
+  await settle(30);
+  releaseHub();
+  await settle(30);
+  validation.resolve();
+  await settle();
+  assert.equal(turnStarts(), startsBefore, 'the expanded worker\'s held start was written past the enrolled Stop');
+  assert.equal(store.journal(admits[admitsHeld].operationKey).state, 'abandoned');
   send(owner, { type: 'send', text: '/clear' });
   await reply(owner, m => m.type === 'clear', 'enrolled /clear');
 });
@@ -640,4 +709,38 @@ test('cold restore: a panel whose hidden launch was evicted reconnects to a fres
   await settle(200);
   assert.ok(!listAgentStates().some(state => state.sessionId === hidden), 'the reconnected panel was seeded with the hidden session');
   assert.ok(!JSON.stringify(back.seen).includes(hidden.slice('codex:'.length)), 'the hidden session was named to the panel');
+});
+
+// --- Round 4 -----------------------------------------------------------------------------
+
+// R4-1: a frame veto on a plain conversation's continuation must not strand it. Adoption begins while the
+// continuation waits for the provider, the veto writes nothing, adoption is aborted, and the next two manual
+// messages each start a turn.
+test('a plain continuation vetoed at the frame does not strand the conversation: the next two manual sends start', async () => {
+  const owner = await panel('plain-veto');
+  const runtime = await firstTurn(owner, 'plain turn before a configuration');
+  const sessionId = runtime.state.sessionId;
+  assert.equal(store.identity(sessionId)?.state, 'plain');
+  const queued = await request(owner, { type: 'queueSessionConfiguration', operationId: `op-${randomUUID()}`, expectedTurnId: runtime.activeTurnId,
+    model: 'scub-model-next', effort: 'low', continuation: 'continue after the switch' }, 'sessionConfigurationQueued');
+  assert.equal(queued.type, 'sessionConfigurationQueued', JSON.stringify(queued));
+  const startsBefore = turnStarts();
+  const gate = startGate = deferred();
+  runtime.receive('turn/completed', { threadId: runtime.threadId, turn: { id: runtime.activeTurnId, status: 'completed' } });
+  await until(() => startGate === undefined, 'the continuation waiting on the provider start');
+  store.beginTransition(sessionId, 'adopt', `T-veto-${sessionId}`, 'acme');
+  gate.resolve();
+  await settle();
+  assert.equal(turnStarts(), startsBefore, 'the vetoed continuation was written');
+  store.resolveTransition(sessionId, `T-veto-${sessionId}`, 'abort');
+  assert.equal(store.identity(sessionId).state, 'plain');
+  for (const text of ['first manual message after the veto', 'second manual message after the veto']) {
+    const before = turnStarts();
+    send(owner, { type: 'send', text, mode: 'plan' });
+    await until(() => turnStarts() === before + 1, () => `turn/start for "${text}" ` + JSON.stringify(owner.seen.filter(m => /notice|error|done/i.test(m.type)).slice(-3)));
+    await complete(runtimeOf(listAgentStates().find(state => state.sessionId === sessionId)));
+  }
+  const statuses = owner.seen.filter(m => m.type === 'sessionConfiguration' && m.configuration.operationId === queued.configuration.operationId)
+    .map(m => m.configuration.status);
+  assert.notEqual(statuses.at(-1), 'applied', 'the vetoed continuation still reads as applied');
 });

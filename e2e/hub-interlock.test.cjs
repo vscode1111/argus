@@ -91,14 +91,13 @@ const journalOf = (store, admits, index = 0) => store.journal(admits[index].oper
 // Codex over a scripted transport. Like the real AppServerRpc, request() runs beforeWrite
 // synchronously right before the frame and onResult synchronously with the reply.
 let conversation = 0;
-function codexSession({ sessionId, validate = async () => {}, turnReply } = {}) {
-  const state = createSessionState(dir);
+function codexSession({ sessionId, validate = async () => {}, turnReply, state = createSessionState(dir), launchMode } = {}) {
   state.selection = { ...SELECTION };
   const events = [], calls = [], atFrame = {};
   const threadId = sessionId ? sessionId.slice('codex:'.length) : `hub-thread-${++conversation}`;
   let turn = 0, startGate, startCalls = 0;
   const rpc = {
-    pid: 4242, disposed: false,
+    pid: 4242, disposed: false, launchMode,
     start: () => { startCalls++; return startGate?.promise ?? Promise.resolve(); },
     async request(method, params, beforeWrite, afterWrite, onResult) {
       atFrame[method]?.();
@@ -119,7 +118,7 @@ function codexSession({ sessionId, validate = async () => {}, turnReply } = {}) 
   if (sessionId) { state.sessionId = sessionId; runtime.threadId = threadId; }
   const complete = (id = runtime.activeTurnId, status = 'completed') => rpc.onMessage('turn/completed', { threadId, turn: { id, status } });
   return {
-    state, runtime, events, calls, atFrame, complete,
+    state, runtime, rpc, events, calls, atFrame, complete,
     holdStart() { startGate = deferred(); return startGate; },
     startCalls: () => startCalls,
     turnStarts: () => calls.filter(call => call.method === 'turn/start').length,
@@ -304,7 +303,7 @@ test('journal: a request that never reached a Hub may ask for the same right aga
 
 // Finding 7, through the scheduler. A parent with one child edge; reports flush with no coalescing and a
 // five-second interval on an injected clock, as the delivery runs in session.ts.
-function parentDelivery(t, client, options = {}) {
+function parentDelivery(t, client, options = {}, push) {
   const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
   const { AgentDelivery } = require(path.join(out, 'backend/agentDelivery'));
   const store = new HubInterlockStore(storeFile());
@@ -314,6 +313,7 @@ function parentDelivery(t, client, options = {}) {
   const node = id => ({ id, providerId: 'codex', role: 'work', workspace: dir, company: 'acme', goal: 'g', title: id, createdAt: 1, updatedAt: 1 });
   const graph = new AgentGraph(path.join(dir, `graph-${files}.sqlite`));
   graph.link(parentId, childId, 'delegates', [node(parentId), node(childId)]);
+  if (push) graph.configurePush(parentId, childId, 'delegates', push, graph.snapshot().storeRevision);
   const parent = codexSession({ sessionId: parentId });
   parent.state.lastInputMode = 'edit';
   const child = createSessionState(dir); child.sessionId = childId; child.cliDone = true; child.selection = { ...SELECTION };
@@ -321,7 +321,15 @@ function parentDelivery(t, client, options = {}) {
   const env = { store, parent, child, now: 0 };
   env.delivery = new AgentDelivery(graph, { states: () => states, now: () => env.now,
     acquire: n => ({ state: states.find(s => s.sessionId === n.id), release() {} }),
-    send: (state, input, admission) => state.runtime.send(input, admission) }, { coalesce: 0, interval: 5000 });
+    // As the registry does: a closed runtime is replaced over the same transport before the next send.
+    send: (state, input, admission) => {
+      if (state.runtime.closed) {
+        const threadId = state.runtime.threadId;
+        state.runtime = new CodexSession(state, parent.rpc, async () => {});
+        state.runtime.threadId = threadId; live.push(state.runtime);
+      }
+      return state.runtime.send(input, admission);
+    } }, { coalesce: 0, interval: 5000 });
   t.after(() => env.delivery.dispose());
   env.texts = () => parent.calls.filter(call => call.method === 'turn/start').map(call => JSON.stringify(call.params));
   return env;
@@ -400,6 +408,156 @@ test('scheduler: a refusal retires only its report; an event received during the
   env.now += 6000;
   await delivery.flush();
   assert.deepEqual([admits.length, parent.turnStarts()], [2, 1], 'delivered once');
+});
+
+// R4-2: the Hub grants the first report, but the child errored during the send, so the admission is cancelled
+// locally (the report changed). Nothing was written; the newer error must still reach the parent, once.
+test('scheduler: a grant cancelled locally because the child errored during the send still delivers that error once', async t => {
+  const admits = [], replies = [];
+  const client = { admit: request => { admits.push(request); const reply = deferred(); replies.push(reply); return reply.promise; },
+    decide: () => Promise.reject(new HubUnavailable()), report: async () => {} };
+  const env = parentDelivery(t, client), { store, parent, child, delivery } = env;
+  delivery.observe(child, { type: 'done' });
+  const first = delivery.flush();
+  await until(() => admits.length === 1);
+  delivery.observe(child, { type: 'thinking_start' });
+  delivery.observe(child, { type: 'error' });
+  replies[0].resolve(authorized(admits[0]));
+  await first;
+  assert.equal(parent.turnStarts(), 0);
+  assert.equal(journalOf(store, admits).state, 'abandoned');
+  env.now += 6000;
+  const second = delivery.flush();
+  await until(() => admits.length === 2);
+  assert.notEqual(admits[1].operationKey, admits[0].operationKey, 'the unwritten report was retried under its abandoned key');
+  replies[1].resolve(authorized(admits[1]));
+  await second;
+  assert.equal(parent.turnStarts(), 1);
+  // Nothing reached the parent the first time: it is owed both the turn end and the error that followed it.
+  assert.match(env.texts()[0], /"🤖 error, turn ended\. Details/, 'the error received during the send was lost');
+  assert.equal(delivery.stats().reports, 0);
+  env.now += 6000;
+  await delivery.flush();
+  assert.deepEqual([admits.length, parent.turnStarts()], [2, 1], 'delivered once');
+});
+
+test('scheduler: a question and a tool failure received during a send cancelled locally are owed with the unsent facts', async t => {
+  const admits = [], replies = [];
+  const client = { admit: request => { admits.push(request); const reply = deferred(); replies.push(reply); return reply.promise; },
+    decide: () => Promise.reject(new HubUnavailable()), report: async () => {} };
+  const env = parentDelivery(t, client, {}, { questions: true, errors: true, turnEnd: true, milestones: ['tool-failure'] });
+  const { parent, child, delivery } = env;
+  delivery.observe(child, { type: 'done' });
+  const first = delivery.flush();
+  await until(() => admits.length === 1);
+  delivery.observe(child, { type: 'thinking_start' });
+  child.interaction = { id: 'child-question', kind: 'question' };
+  delivery.observe(child, { type: 'interaction', request: { id: 'child-question', kind: 'question' } });
+  delivery.observe(child, { type: 'tool_end', call: { outcome: 'failure' } });
+  replies[0].resolve(authorized(admits[0]));
+  await first;
+  env.now += 6000;
+  const second = delivery.flush();
+  await until(() => admits.length === 2);
+  replies[1].resolve(authorized(admits[1]));
+  await second;
+  assert.match(env.texts()[0], /"🤖 question pending, turn ended, tool failure\. Details/);
+});
+
+// R4-2, without a successor: the parent took a question while the Hub answered, so the grant is cancelled
+// locally with no new child event. The unsent report is a new operation next time, not its abandoned key.
+test('scheduler: a grant cancelled locally with no new child event is delivered later as a new operation', async t => {
+  const admits = [], replies = [];
+  const client = { admit: request => { admits.push(request); const reply = deferred(); replies.push(reply); return reply.promise; },
+    decide: () => Promise.reject(new HubUnavailable()), report: async () => {} };
+  const env = parentDelivery(t, client), { store, parent, child, delivery } = env;
+  delivery.observe(child, { type: 'done' });
+  const first = delivery.flush();
+  await until(() => admits.length === 1);
+  parent.state.interaction = { id: 'parent-question', kind: 'question' };
+  replies[0].resolve(authorized(admits[0]));
+  await first;
+  assert.deepEqual([parent.turnStarts(), journalOf(store, admits).state], [0, 'abandoned']);
+  parent.state.interaction = undefined;
+  env.now += 6000;
+  const second = delivery.flush();
+  await until(() => admits.length === 2);
+  assert.notEqual(admits[1].operationKey, admits[0].operationKey);
+  replies[1].resolve(authorized(admits[1]));
+  await second;
+  assert.equal(parent.turnStarts(), 1);
+  assert.match(env.texts()[0], /"🤖 turn ended\. Details/);
+});
+
+// R4-4, parent half: a restored parent entry has no last mode; its report takes the approved mode.
+test('scheduler: a cold parent with no last mode is sent its report in the approved mode', async t => {
+  const double = hubDouble();
+  const env = parentDelivery(t, double.client), { parent, child, delivery } = env;
+  delete parent.state.lastInputMode;
+  delivery.observe(child, { type: 'done' });
+  await delivery.flush();
+  assert.equal(parent.turnStarts(), 1);
+  assert.match(env.texts()[0], /"sandboxPolicy":\{"type":"workspaceWrite"/);
+});
+
+// R4-7: the retry of an unchanged report names the same operation. After a failure the journal recorded as
+// abandoned, that retry is refused locally from the journal with no new Hub request; only the attempt after it is a
+// new operation. Not forwarding the parent key would ask the Hub again at once.
+test('scheduler: the retry of an unchanged report forwards the same operation key and reads its abandoned disposition locally', async t => {
+  const double = hubDouble();
+  const env = parentDelivery(t, double.client), { store, parent, child, delivery } = env;
+  let failures = 0;
+  parent.runtime.validate = async () => { if (!failures++) throw Error('model validation failed'); };
+  delivery.observe(child, { type: 'done' });
+  await delivery.flush();
+  assert.deepEqual([double.admits.length, parent.turnStarts(), journalOf(store, double.admits).state], [1, 0, 'abandoned']);
+  env.now += 6000;
+  await delivery.flush();
+  assert.deepEqual([double.admits.length, parent.turnStarts()], [1, 0], 'the retry asked the Hub under a new key');
+  env.now += 6000;
+  await delivery.flush();
+  assert.equal(double.admits.length, 2);
+  assert.notEqual(double.admits[1].operationKey, double.admits[0].operationKey);
+  assert.equal(parent.turnStarts(), 1);
+  assert.match(env.texts()[0], /"🤖 turn ended\. Details/);
+});
+
+// R4-7: a confirmed owner relay is admitted as owner-relay under the operation named by its audit ID, so two relays
+// are two operations and each is written once. Graph proof, readiness and the receipt ledger are stubbed; the channel
+// entry, the Codex runtime and the interlock are real.
+test('relay: each confirmed relay is admitted as owner-relay under relay:<audit id> and written once', async () => {
+  const { LiveRelay } = require(path.join(out, 'backend/liveRelay'));
+  const { acquireSessionEntry } = require(path.join(out, 'backend/channel'));
+  const { vpnMode } = require(path.join(out, 'backend/providerVpn'));
+  const target = 'codex:relay-target';
+  const store = new HubInterlockStore(storeFile());
+  makeManaged(store, target, SELECTION, 'plan');
+  const double = hubDouble();
+  interlock(store, double.client);
+  const lease = acquireSessionEntry(dir, target, 0);
+  lease.state.selection = { ...SELECTION };
+  const codex = codexSession({ sessionId: target, state: lease.state, launchMode: vpnMode('codex') });
+  const ledger = { available: () => true, decideRelay: () => true, admitRelay: audit => `native-${audit.id}`, accepted() {}, terminal() {} };
+  const relay = new LiveRelay({}, ledger);
+  Object.assign(relay, { available: () => true, ready: () => true, proof: () => ({ graphProof: 'proof' }) });
+  const decide = async id => {
+    const audit = { id, sender: 'codex:relay-sender', target, workspace: dir, digest: 'd', graphProof: 'proof',
+      expiresAt: Date.now() + 60_000, createdAt: Date.now() };
+    relay.pending.set(id, { audit, text: `relay ${id}`, token: 't', sender: { sessionId: audit.sender, daemonPort: 0 },
+      identity: { sessionId: target, workspaceDir: dir, selection: SELECTION }, target: lease.state, runtime: codex.runtime,
+      reserved: () => false, init() {}, dispatching: false, deadline: performance.now() + 60_000 });
+    return relay.decide(audit, 'approve', 'owner', 'enrollment', () => true);
+  };
+  try {
+    assert.equal((await decide('relay-one')).disposition, 'admitted');
+    codex.complete();
+    assert.equal((await decide('relay-two')).disposition, 'admitted');
+  } finally { relay.close(); lease.release(true); }
+  // The interlock names a caller's operation by a digest of its key.
+  const named = key => 'op:' + require('node:crypto').createHash('sha256').update(key).digest('hex').slice(0, 48);
+  assert.deepEqual(double.admits.map(request => [request.operationKey, request.principal]),
+    [[named('relay:relay-one'), 'owner-relay'], [named('relay:relay-two'), 'owner-relay']]);
+  assert.equal(codex.turnStarts(), 2);
 });
 
 test('interlock: an authorization that arrives after the admission timeout is unknown, whatever the timer did', async () => {
@@ -576,15 +734,18 @@ test('identity: managed at routing and released before admission is refused with
 test('Codex: a plain session that becomes pending during provider preparation writes nothing', async () => {
   const store = new HubInterlockStore(storeFile());
   interlock(store, undefined);
-  const { runtime, turnStarts, holdStart, startCalls } = codexSession({ sessionId: 'codex:plain-then-pending' });
+  const { runtime, events, turnStarts, holdStart, startCalls } = codexSession({ sessionId: 'codex:plain-then-pending' });
   const start = holdStart();
   const sending = runtime.send({ text: 'plain start', mode: 'edit' });
   await until(() => startCalls() === 1);
   assert.equal(store.identity('codex:plain-then-pending').state, 'plain');
   store.beginTransition('codex:plain-then-pending', 'adopt', 'T-late', 'acme');
   start.resolve();
-  await assert.rejects(sending, error => error instanceof HubWriteRefused && error.code === 'hub_identity_changed');
+  await sending;
   assert.equal(turnStarts(), 0);
+  // As any provider failure before the write: the turn ends with the veto's error and the runtime is replaced.
+  assert.match(events.find(event => event.type === 'error')?.text ?? '', /hub_identity_changed/);
+  assert.equal(runtime.closed, true);
 });
 
 test('Codex: a managed start is vetoed at the frame when the selection changed after authorization', async () => {
@@ -602,6 +763,81 @@ test('Codex: a managed start is vetoed at the frame when the selection changed a
   assert.equal(turnStarts(), 0);
   const journal = journalOf(store, double.admits);
   assert.deepEqual([journal.state, journal.outcome], ['abandoned', 'hub_selection_changed']);
+});
+
+// R4-5: the caller still holds the input object while the Hub decides. Changing its mode there must not change the
+// policy written: the frame carries the approved mode (edit: workspace-write), in both providers and for a launch.
+const policyOf = codex => codex.calls.filter(call => call.method === 'turn/start').map(call => call.params.sandboxPolicy.type);
+test('Codex: a managed start whose caller changes the input mode during admission writes the approved policy', async () => {
+  const store = new HubInterlockStore(storeFile());
+  makeManaged(store, 'codex:managed-mode-hold', SELECTION, 'edit');
+  const double = hubDouble();
+  interlock(store, double.client);
+  const codex = codexSession({ sessionId: 'codex:managed-mode-hold' });
+  double.hold();
+  const input = ownerSend('managed start, mode changed while held', 'edit');
+  const sending = codex.runtime.send(input);
+  await until(() => double.admits.length === 1);
+  input.mode = 'plan';
+  double.release();
+  await sending;
+  assert.deepEqual(policyOf(codex), ['workspaceWrite']);
+});
+
+test('Codex: a launch first send whose caller changes the input mode during admission writes the approved policy', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const double = hubDouble();
+  const codex = launchCodex(interlock(store, double.client));
+  double.hold();
+  const input = ownerSend('launch first send, mode changed while held', 'edit');
+  const sending = codex.runtime.send(input);
+  await until(() => double.admits.length === 1);
+  input.mode = 'plan';
+  double.release();
+  await sending;
+  assert.equal(codex.calls.find(call => call.method === 'thread/start').params.sandbox, 'workspace-write');
+  assert.deepEqual(policyOf(codex), ['workspaceWrite']);
+});
+
+// R4-7: why the commit guard compares no stored mode or selection. A managed record changes only through release,
+// which the store refuses while the operation is outstanding: during the Hub wait and up to the frame.
+test('Codex: the stored binding cannot change while a managed start is outstanding; the start writes the approved policy', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const sessionId = 'codex:managed-no-drift';
+  const before = makeManaged(store, sessionId, SELECTION, 'edit');
+  const double = hubDouble();
+  interlock(store, double.client);
+  const tryRelease = id => { try { store.beginTransition(sessionId, 'release', id, 'acme'); return 'released'; } catch (error) { return error.message; } };
+  const attempts = [];
+  const codex = codexSession({ sessionId, validate: async () => { attempts.push(tryRelease('release-at-frame')); } });
+  double.hold();
+  const sending = codex.runtime.send(ownerSend('managed start, release attempted twice', 'edit'));
+  await until(() => double.admits.length === 1);
+  attempts.push(tryRelease('release-during-wait'));
+  double.release();
+  await sending;
+  assert.deepEqual(attempts, ['hub_transition_outstanding', 'hub_transition_outstanding']);
+  assert.deepEqual(store.identity(sessionId), before);
+  assert.deepEqual(policyOf(codex), ['workspaceWrite']);
+});
+
+test('Claude: a managed start whose caller changes the input mode during admission spawns with the approved mode', async t => {
+  const store = new HubInterlockStore(storeFile());
+  makeManaged(store, CLAUDE_B, CLAUDE_SELECTION, 'edit');
+  const double = hubDouble();
+  interlock(store, double.client);
+  const fake = fakeClaude();
+  useFakeSpawn(t, fake);
+  const { session } = claudeSession(CLAUDE_B);
+  double.hold();
+  const input = ownerSend('managed claude start, mode changed while held', 'edit');
+  const sending = session.send(input);
+  await until(() => double.admits.length === 1);
+  input.mode = 'plan';
+  double.release();
+  await sending;
+  assert.equal(fake.writes.length, 1);
+  assert.doesNotMatch(fake.argv, /--permission-mode plan/);
 });
 
 // Finding 3: the guard compares the frozen selection with the prepared turn/start arguments, not only with live
@@ -791,6 +1027,22 @@ test('Codex: a managed answer refused at the frame keeps its question and announ
   assert.deepEqual([resolved(codex), announced(codex)], [['q-2'], ['next answer']]);
 });
 
+// R4-1, answer half: a plain answer vetoed at the frame (the conversation became pending) writes nothing and
+// still ends its turn with an error and done, as before the interlock; the runtime is replaced, not left busy.
+test('Codex: a plain answer vetoed at the frame writes nothing, ends its turn with error and done, and frees the session', async () => {
+  const store = new HubInterlockStore(storeFile());
+  interlock(store, undefined);
+  const codex = codexSession({ sessionId: 'codex:plain-answer-veto' });
+  pendingQuestion(codex, 'q-plain');
+  const input = { text: 'plain answer', mode: 'edit', expectedInteractionId: 'q-plain' };
+  codex.atFrame['turn/start'] = () => { store.beginTransition('codex:plain-answer-veto', 'adopt', 'T-plain-answer', 'acme'); };
+  await codex.runtime.send(input).catch(() => {});
+  assert.equal(codex.turnStarts(), 0);
+  const tail = codex.events.slice(codex.events.findIndex(event => event.type === 'thinking_start'));
+  assert.deepEqual(tail.filter(event => event.type === 'error' || event.type === 'done').map(event => event.type), ['error', 'done']);
+  assert.deepEqual([codex.runtime.closed, codex.runtime.busy, codex.state.cliDone], [true, false, true]);
+});
+
 // Finding 6, second half: the super notice is consumed by the admission callback, which runs last, right before the
 // write. A start refused at the frame leaves the notice pending and the journal abandoned (a proven non-write), and
 // the same notice is then delivered exactly once.
@@ -833,15 +1085,15 @@ test('Claude: a staged super notice refused at the frame stays pending, then a n
 // The same through the real super delivery: the refused attempt's operation is settled as abandoned, and the
 // pending notice is delivered once more as a new operation, instead of being refused forever under the old key.
 // A super notice whose start was proven unwritten stays pending; its next attempt is a new Hub operation.
-function superDelivery(t) {
+function superDelivery(t, mode = 'edit') {
   const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
   const { AgentDelivery } = require(path.join(out, 'backend/agentDelivery'));
   const graph = new AgentGraph(path.join(dir, `super-graph-${++files}.sqlite`));
   graph.putNodes([{ id: CLAUDE_A, company: 'acme', role: 'coordinator', providerId: 'claude', workspace: dir,
     title: 'Acme coordinator', goal: 'acme', createdAt: 1, updatedAt: 1 }]);
   graph.registerSuper('acme', CLAUDE_A, 'claude', dir);
-  const store = new HubInterlockStore(storeFile());
-  makeManaged(store, CLAUDE_A, CLAUDE_SELECTION);
+  const file = storeFile(), store = new HubInterlockStore(file);
+  makeManaged(store, CLAUDE_A, CLAUDE_SELECTION, mode);
   const double = hubDouble();
   interlock(store, double.client);
   const fake = fakeClaude();
@@ -849,12 +1101,12 @@ function superDelivery(t) {
   const { state, session } = claudeSession(CLAUDE_A);
   state.cliDone = true;
   // The notice carries the session's last input mode, which must be the approved one.
-  state.lastInputMode = 'edit';
-  const env = { store, double, fake, state, clock: 1000 };
+  state.lastInputMode = mode;
+  const env = { store, double, fake, state, session, clock: 1000 };
   env.open = () => {
     const delivery = new AgentDelivery(graph, {
-      now: () => env.clock, states: () => [state], acquire: () => ({ state, release: () => true }),
-      send: (_state, input, admission) => session.send(input, admission),
+      now: () => env.clock, states: () => [env.state], acquire: () => ({ state: env.state, release: () => true }),
+      send: (_state, input, admission) => env.session.send(input, admission),
     }, {}, true);
     t.after(() => delivery.dispose());
     return delivery;
@@ -873,6 +1125,17 @@ function superDelivery(t) {
     return flushes;
   };
   env.next = async () => { env.clock += 60_000; await env.delivery.flush(); };
+  // A process restart: the store, interlock and delivery are reopened over the same files, and the provider state
+  // is cold, as a restored entry is (selection only: no previous message, no last mode, no process).
+  env.restart = () => {
+    env.delivery.dispose();
+    env.store = new HubInterlockStore(file);
+    interlock(env.store, double.client);
+    const cold = claudeSession(CLAUDE_A);
+    cold.state.cliDone = true;
+    Object.assign(env, { state: cold.state, session: cold.session });
+    env.delivery = env.open();
+  };
   return env;
 }
 
@@ -908,22 +1171,24 @@ test('super delivery: a notice whose inbox admission is lost at the frame is del
   assert.equal(fake.writes.length, 1);
 });
 
-test('super delivery: after a restart forgets the attempts, an abandoned key is skipped and the notice is delivered once', async t => {
-  const env = superDelivery(t), { double, fake, store, state } = env;
+// R4-4 and R4-8: a real restart. The cold provider state has no last mode, so the notice takes the approved mode from
+// current authority (here plan, visible in the native arguments) rather than being refused as a mode mismatch.
+test('super delivery: after a restart with a cold provider state, an abandoned key is skipped and the notice is delivered once in the approved mode', async t => {
+  const env = superDelivery(t, 'plan'), { double, fake, store, state } = env;
   double.hold();
   const flushes = await env.firstAdmit();
   cancelHubStart(state);
   double.release();
   await Promise.all(flushes);
-  env.delivery.dispose();
-  // A new delivery reads the same durable inbox but has no memory of the abandoned attempt.
-  env.delivery = env.open();
+  env.restart();
+  assert.deepEqual([env.state.lastInputMode, env.state.lastMessage, env.store.identity(CLAUDE_A).mode], [undefined, null, 'plan']);
   await env.next();
   assert.deepEqual([double.admits.length, fake.writes.length], [1, 0], 'the abandoned key is refused locally, not asked again');
   await env.next();
   assert.equal(double.admits.length, 2);
   assert.notEqual(double.admits[1].operationKey, double.admits[0].operationKey, 'the next attempt is a new operation');
   assert.equal(fake.writes.length, 1);
+  assert.match(fake.argv, /--permission-mode plan/);
   await env.next();
   assert.deepEqual([double.admits.length, fake.writes.length], [2, 1], 'delivered once');
 });
@@ -1224,7 +1489,7 @@ test('launch: a session whose bind cannot be stored stays hidden and its write i
 });
 
 // Finding 8: the launch and its session settle together, one to one, and stay hidden until resolved.
-test('launch: after a failed bind a second process over the same store sees the session hidden and unknown, never plain', async () => {
+test('launch: after a failed bind a second interlock on its own connection to the same database sees the session hidden and unknown, never plain', async () => {
   const store = new HubInterlockStore(storeFile());
   const double = hubDouble();
   const value = interlock(store, double.client);
@@ -1234,7 +1499,8 @@ test('launch: after a failed bind a second process over the same store sees the 
   await assert.rejects(codex.runtime.send(ownerSend('launch first send')), error => error.code === 'hub_launch_unbound');
   store.bindLaunchSession = bind;
   const sessionId = codex.state.sessionId;
-  // Another Argus process opens the same database before this one retries the bind.
+  // A second interlock with its own connection to the database file, in this process, stands in for another Argus
+  // process opening it before this one retries the bind.
   const other = new HubInterlock({ store: new HubInterlockStore(store.file), hub: double.client, evidenceOf: NO_MEMBERSHIP });
   const seen = other.classify(sessionId);
   assert.deepEqual([seen.state, seen.hidden, seen.launchId], ['unknown', true, codex.launchKey]);

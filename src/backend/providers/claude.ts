@@ -62,7 +62,7 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
       const gate = await route.admit();
       try {
         if (ownership && disposed) throw new Error('Claude session is closed');
-        sendNow(input, admission, gate);
+        sendNow(route.input, admission, gate);
       } finally { gate.close(); }
     },
     async stop() { handleStop(state, ownership); },

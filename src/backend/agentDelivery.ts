@@ -9,7 +9,7 @@ import { projectAgentState, agentRetryPending } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
 import { managedApprovalWakeups } from './managedApproval';
 import { randomUUID } from 'crypto';
-import { hubInterlockEnabled, HubStartRefused, HubWriteRefused } from './hubInterlock';
+import { hubApprovedMode, hubInterlockEnabled, HubStartRefused, HubWriteRefused } from './hubInterlock';
 
 interface Dependencies {
   states(): SessionState[];
@@ -277,7 +277,7 @@ export class AgentDelivery {
       const valid = () => !this.closed && this.store.superTargets().get(push.company)?.id === node.id && state.sessionId === node.id &&
         state.selection.providerId === node.providerId && sameWorkspace(state.workspaceDir, node.workspace) &&
         !state.interaction && !scheduledRetry(state) && (!admission || admission.valid());
-      await this.deps.send(state, { type: 'send', text: push.text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
+      await this.deps.send(state, { type: 'send', text: push.text, mode: automaticMode(state) }, {
         automatic: true, nextTurnOnly: true, inboxOnly: true,
         ...(hubInterlockEnabled() && { operationKey: superOperationKey(push.id, this.superAttempts.get(push.id)) }),
         valid, admitted: () => {
@@ -376,7 +376,7 @@ export class AgentDelivery {
     }).filter(item => item.edge.from === parent);
     if (!selected.length) return;
     selected = selected.filter(item => item.edge.to === selected[0].edge.to);
-    this.busy.set(parent, selected[0].edge.to); let owned: ReturnType<Dependencies['acquire']> | undefined;
+    this.busy.set(parent, selected[0].edge.to); let owned: ReturnType<Dependencies['acquire']> | undefined, operationKey: string | undefined;
     try {
       owned = this.acquireTarget(node, live); const state = owned.state;
       const wasActive = !!(state.runtime?.active || state.currentProc && !state.cliDone);
@@ -397,10 +397,10 @@ export class AgentDelivery {
       const text = withAutomaticMarker(`${facts.join(', ')}. Details: watch --session ${child}`.slice(0, 1500));
       for (const { edge } of selected) this.lastAttempt.set(edge.id, this.now());
       // A retry of these exact reports names the same interlock operation; a later report never does.
-      const operationKey = hubInterlockEnabled()
+      operationKey = hubInterlockEnabled()
         ? `parent:${parent}:` + selected.map(({ edge, report, version }) => `${edge.id}@${report.id}.${version}`).join(',') : undefined;
       if (operationKey) for (const { report } of selected) this.sending.add(report);
-      await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, { automatic: true, ...(operationKey && { operationKey }), valid, admitted: () => {
+      await this.deps.send(state, { type: 'send', text, mode: automaticMode(state) }, { automatic: true, ...(operationKey && { operationKey }), valid, admitted: () => {
         admitted = true; if (!wasActive || state.autonomousTurn) origins.set(state, true);
         for (const { edge } of selected) this.reports.delete(edge.id);
       } });
@@ -411,9 +411,19 @@ export class AgentDelivery {
         this.store.recordReverse(ids, selected.some(i => i.report.error) ? 'Child error report' : question ? 'Child question report' : 'Child turn report', question);
       }
     } catch (error) {
-      // No blind retry of an ambiguously submitted native input. An interlock refusal drops these
-      // reports too: recovery of the Hub is not a reason to replay them; the next event reports afresh.
-      if (error instanceof HubStartRefused || error instanceof HubWriteRefused) {
+      // No blind retry of an ambiguously submitted native input. A proven non-write still owes its facts, and those
+      // received during the send: they go out together as a new operation, as they would with the switch off.
+      if (operationKey && provenUnwritten(error)) {
+        for (const { edge, report } of selected) {
+          if (this.reports.get(edge.id) !== report) continue;
+          const next = report.next; report.next = undefined;
+          if (next) { report.question = next.question ?? report.question; report.error ||= next.error; report.end ||= next.end; report.milestone ||= next.milestone; }
+          // The version is part of the operation key, so the retry is a new operation.
+          report.version++;
+        }
+      // An interlock refusal drops these reports too: recovery of the Hub is not a reason to replay them; the next
+      // event reports afresh.
+      } else if (error instanceof HubStartRefused || error instanceof HubWriteRefused) {
         for (const { edge, report } of selected) {
           if (this.reports.get(edge.id) !== report) continue;
           if (report.next) this.reports.set(edge.id, report.next);
@@ -440,6 +450,11 @@ export class AgentDelivery {
   }
 }
 
+/** The session's last mode; a cold managed session with none takes its approved mode from current authority. */
+function automaticMode(state: SessionState): TurnInput['mode'] {
+  const mode = state.lastInputMode ?? state.lastMessage?.mode;
+  return mode !== undefined || !hubInterlockEnabled() ? mode : hubApprovedMode(state.sessionId) as TurnInput['mode'];
+}
 function superOperationKey(id: string, attempt?: number): string { return attempt ? `super:${id}:${attempt}` : `super:${id}`; }
 /** Nothing reached the provider: a veto at the frame, a cancellation, or an operation the journal recorded as abandoned. */
 function provenUnwritten(error: unknown): boolean {
