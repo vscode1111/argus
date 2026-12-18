@@ -778,7 +778,8 @@ export function attachClientHandlers(
       });
     } else if (msg.type === 'stop') {
       const sessionId = s.sessionId;
-      if (hubInterlockEnabled() && !hubControlAllowed(ws, s, msg, hostDenied(msg.agentToken))) return;
+      // A denied host's Stop never gets here: checkControl above refuses it for every target.
+      if (hubInterlockEnabled() && !hubControlAllowed(ws, s, msg)) return;
       try {
         if (!hubInterlockEnabled()) stopAgentDelivery(s);
         else stopDeliveryForStop(s);
@@ -964,7 +965,8 @@ function requestPrincipal(ws: WebSocket, agentToken: unknown): HubPrincipal {
 // host the worker authority does not admit gets no control of managed work through any of the
 // three. An allowed request fences every admitted write that has not reached its native frame
 // yet; a refused one changes nothing.
-function hubControlAllowed(ws: WebSocket, s: SessionState, msg: { agentToken?: unknown; requestId?: unknown }, hostDenied: boolean): boolean {
+function hubControlAllowed(ws: WebSocket, s: SessionState, msg: { agentToken?: unknown; requestId?: unknown },
+  hostDenied = false): boolean {
   const decision = hubControlDecision(s, { ui: isUiClient(ws), agentToken: msg.agentToken, hostDenied });
   if (!decision.allowed) {
     if (ws.readyState === 1) {

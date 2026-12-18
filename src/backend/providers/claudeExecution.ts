@@ -98,10 +98,10 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
       input.write(stdinMsg + '\n');
     } else {
       if (hub) {
-        // The process admitted is the one written to: still current, still running this turn.
-        const proc = s.currentProc;
+        // The gate checks that the admitted process is still current; the write also needs that
+        // process still taking input and still in this turn, or the inject would start a turn.
         hub.gate.commit('inject', () => {
-          if (s.currentProc !== proc || !proc.stdin?.writable || s.cliDone) throw new HubWriteRefused('hub_target_changed', false);
+          if (!s.currentProc?.stdin?.writable || s.cliDone) throw new HubWriteRefused('hub_target_changed', false);
           hub.consume?.();
         });
         injectEffects();

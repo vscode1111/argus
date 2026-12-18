@@ -401,7 +401,14 @@ test('switch off: a Claude send over a kept process whose input closed writes on
   const first = fakeClaude(990001), second = fakeClaude(990002);
   const spawned = [];
   cp.spawn = (binary, args) => { spawned.push(args); return spawned.length === 1 ? first.proc : second.proc; };
-  cp.execFileSync = (binary, args, options) => binary === 'where' ? process.execPath + '\r\n' : realExec(binary, args, options);
+  // No external command reaches the OS: the executable lookup is answered, a termination is
+  // recorded, and anything else fails the test.
+  const kills = [];
+  cp.execFileSync = (binary, args) => {
+    if (binary === 'where') return process.execPath + '\r\n';
+    if (binary === 'taskkill') { kills.push(args[args.indexOf('/PID') + 1]); return ''; }
+    throw Error(`unexpected external command: ${binary}`);
+  };
   t.after(() => { cp.spawn = realSpawn; cp.execFileSync = realExec; });
   const { state, session } = claudeSession('claude:55555555-5555-4555-8555-555555555555');
   await session.send({ text: 'first plain turn', mode: 'edit' });
@@ -413,6 +420,8 @@ test('switch off: a Claude send over a kept process whose input closed writes on
   assert.equal(spawned.length, 2, 'no replacement process');
   assert.equal(userFrames(first.writes).length, 1, 'input reached the closed process');
   assert.equal(userFrames(second.writes).length, 1);
+  const fakePids = [String(first.proc.pid), String(second.proc.pid)];
+  assert.ok(kills.every(pid => fakePids.includes(pid)), `a termination named a process the test did not start: ${kills}`);
   // Recorded, not asserted: whether the replacement resumes the conversation (review finding 3).
   t.diagnostic(`replacement resumes: ${spawned[1].includes('--resume')}; first: ${spawned[0].includes('--resume')}`);
 });
@@ -461,6 +470,11 @@ test('switch off: two later child events on one edge deliver two reports and bui
     acquire: n => ({ state: states.find(s => s.sessionId === n.id), release() {} }),
     send: async (s, input, admission) => { if (!admission.valid()) return; admission.admitted(); sends.push({ id: s.sessionId, admission }); } }, { coalesce: 0, interval: 0 });
   t.after(() => { delivery.dispose(); try { graph.close?.(); } catch { /* closed */ } });
+  // Reaching the interlock's key allocation at all is the regression, so it is observed directly.
+  const nodeCrypto = require('crypto'), realUUID = nodeCrypto.randomUUID;
+  let uuids = 0;
+  nodeCrypto.randomUUID = (...args) => { uuids++; return realUUID.apply(nodeCrypto, args); };
+  t.after(() => { nodeCrypto.randomUUID = realUUID; });
   delivery.observe(states[1], { type: 'thinking_start' }); delivery.observe(states[1], { type: 'done' });
   await delivery.flush();
   now += 6000;
@@ -468,6 +482,7 @@ test('switch off: two later child events on one edge deliver two reports and bui
   await delivery.flush();
   assert.deepEqual(sends.map(s => s.id), ['parent', 'parent']);
   assert.deepEqual(sends.map(s => s.admission.operationKey), [undefined, undefined]);
+  assert.equal(uuids, 0, 'delivery allocated report identities with the switch off');
   assert.equal(delivery.stats().reports, 0);
 });
 

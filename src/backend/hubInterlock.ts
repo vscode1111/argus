@@ -82,7 +82,7 @@ export interface HubWriteGate {
    * Every veto, then the one durable right for a managed start, then `consume` (the
    * caller's own irreversible admission effects). Nothing irreversible precedes the
    * vetoes. If `consume` throws, the right is revoked as proven non-dispatch. `prepared`
-   * is the selection and mode the native request carries.
+   * is the selection the native request carries.
    */
   commit(kind: HubWriteKind, consume?: () => void, prepared?: PreparedWrite): void;
   /** Correlated evidence that the native turn exists (a reply naming it). */
@@ -178,7 +178,7 @@ interface AdmittedTarget {
   mode: string;
 }
 /** What the provider actually put in the native request, compared at the last veto. */
-export interface PreparedWrite { selection: ApprovedSelection; mode?: string }
+export interface PreparedWrite { selection: ApprovedSelection }
 type Classified = IdentityRecord | 'legacy' | 'fresh';
 type Identity = { kind: 'local'; fresh: boolean } | { kind: 'managed'; record: IdentityRecord } | { kind: 'launch'; record: IdentityRecord };
 /**
@@ -383,7 +383,11 @@ export class HubInterlock {
       if (error instanceof HubStartRefused) throw error;
       refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store or graph is unavailable');
     }
-    if (identity.kind === 'local') return new LocalGate(this, target);
+    // Routing found managed work. A conversation that is plain by now was released in between: it is
+    // refused rather than sent through a second, local gate (resend it to take the plain path).
+    if (identity.kind === 'local') {
+      refuse('hub_identity_changed', 'Ownership changed while this input was being admitted; nothing was written');
+    }
     // Managed work names the request it serves; a retry or continuation that cannot is refused.
     if (principal === 'derived') refuse('hub_operation_unidentified', 'This input does not name the request it repeats');
     if (target.kind === 'inject') {
@@ -482,13 +486,6 @@ export class HubInterlock {
     if (kind === 'inject' && target.activeTurn && target.activeTurn() !== target.turnAtAdmission) return 'hub_target_changed';
     return undefined;
   }
-  /** A local write stays local only while the live target is still plain, legacy or a fresh conversation. */
-  stillLocal(target: AdmittedTarget): boolean {
-    try {
-      const current = this.currentIdentity(target.state);
-      return current === 'fresh' || current === 'legacy' || current.state === 'plain';
-    } catch { return false; }
-  }
   stillManaged(target: AdmittedTarget, approved: IdentityRecord): string | undefined {
     let current: IdentityRecord | undefined;
     try { current = this.store.identity(approved.key); } catch { return 'hub_identity_unavailable'; }
@@ -503,7 +500,6 @@ export class HubInterlock {
    */
   intentGuard(target: AdmittedTarget, approved: IdentityRecord, deadline: number, launch: boolean, prepared?: PreparedWrite) {
     const frozen = target.selection;
-    const preparedMode = prepared ? prepared.mode ?? '' : target.mode;
     return (identity: IdentityRecord | undefined, cancellation: number, otherDispatches: number): string | undefined => {
       if (cancellation !== (target.durableGenerations.get(approved.key) ?? 0)) return 'hub_cancelled';
       if (launch) {
@@ -514,7 +510,6 @@ export class HubInterlock {
         if (identity.mode !== approved.mode || target.mode !== approved.mode) return 'hub_mode_changed';
         if (!sameSelection(identity.selection, frozen)) return 'hub_selection_changed';
       }
-      if (preparedMode !== target.mode) return 'hub_mode_changed';
       if (!sameSelection(target.state.selection, frozen)) return 'hub_selection_changed';
       if (prepared && !sameSelection(prepared.selection, frozen)) return 'hub_selection_changed';
       return this.now() > deadline ? 'hub_window_passed' : undefined;
@@ -634,21 +629,6 @@ function refuseRepeated(record: JournalRecord): never {
     : record.state === 'abandoned' ? 'hub_operation_abandoned'
     : refusedCode ?? 'hub_operation_settled';
   refuse(code, `This operation was already recorded (${record.state}); nothing was sent again`, record);
-}
-
-/** Plain, legacy or fresh conversations: no Hub call and no journal, only the local vetoes. */
-class LocalGate implements HubWriteGate {
-  readonly kind: HubWriteKind;
-  constructor(private readonly interlock: HubInterlock, private readonly target: AdmittedTarget) { this.kind = target.kind; }
-  check(kind: HubWriteKind): void {
-    const code = this.interlock.checkTarget(this.target, kind);
-    if (code) throw new HubWriteRefused(code, code === 'hub_cancelled');
-    if (!this.interlock.stillLocal(this.target)) throw new HubWriteRefused('hub_identity_changed', false);
-  }
-  commit(kind: HubWriteKind, consume?: () => void): void { this.check(kind); consume?.(); }
-  admitted(): void { /* nothing journaled */ }
-  ended(): void { /* nothing journaled */ }
-  close(): void { /* nothing reserved */ }
 }
 
 /** Injection into a running managed turn: local, by the owner or a holder with a still-valid grant. */
@@ -794,11 +774,6 @@ export function routeHubSend(state: SessionState, input: TurnInput, options: Hub
   let interlock: HubInterlock;
   try { interlock = hubInterlock(); } catch { refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store is unavailable'); }
   return interlock.route(state, input, options);
-}
-export async function admitHubStart(state: SessionState, input: TurnInput, options: HubAdmitOptions): Promise<HubWriteGate> {
-  let interlock: HubInterlock;
-  try { interlock = hubInterlock(); } catch { refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store is unavailable'); }
-  return interlock.admit(state, input, options);
 }
 
 // Claude has no native turn ID: the `result` that ends the user's turn on the same process is the

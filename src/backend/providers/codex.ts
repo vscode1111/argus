@@ -593,7 +593,8 @@ export class CodexSession implements AgentSession {
         if (!this.closed) this.finish(true);
         return;
       }
-      if (error instanceof AdmissionCancelled || admission?.detached && !this.detached) {
+      // A veto at the frame (HubWriteRefused) wrote nothing either: the session and its question stay as they were.
+      if (error instanceof AdmissionCancelled || error instanceof HubWriteRefused || admission?.detached && !this.detached) {
         this.busy = false;
         this.state.cliDone = true;
         this.activeSelection = undefined;
@@ -768,7 +769,7 @@ export class CodexSession implements AgentSession {
     const commitStart = (consume: () => void) => {
       if (!hubGate) return consume();
       // The admission reads the question it answers while it still exists; it is removed after.
-      try { hubGate.commit('start', consume, { selection: { ...selection }, mode: input.mode }); } catch (error) {
+      try { hubGate.commit('start', consume, { selection: { ...selection } }); } catch (error) {
         if (error instanceof HubWriteRefused && error.cancelled) throw new StoppedBeforeTurnWrite();
         throw error;
       }

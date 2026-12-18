@@ -26,6 +26,8 @@ interface Report {
   error: boolean; end: boolean; milestone: boolean; due: number; version: number;
   /** Interlock only: this report's own identity, kept across retries of it and never reused by a later one. */
   id?: string;
+  /** Interlock only: facts that arrived while this report was being sent; they become the next report. */
+  next?: Report;
 }
 type ApprovalTarget = ReturnType<typeof managedApprovalWakeups>[number];
 interface ApprovalHead { id: string; due: number; targets: ApprovalTarget[]; attempted: Set<string> }
@@ -55,6 +57,10 @@ export class AgentDelivery {
   private superTargets = new Map<string, GraphNode>();
   private superRetryAt = new Map<string, number>();
   private superInFlight = new Set<string>();
+  // With the interlock: parent reports a send is carrying right now.
+  private sending = new WeakSet<Report>();
+  // With the interlock: attempts of a still-pending notice whose earlier operation was proven unwritten.
+  private superAttempts = new Map<string, number>();
   private owners = new Map<SessionState, ReturnType<Dependencies['acquire']>>();
   private timer?: NodeJS.Timeout;
   private timerDue?: number;
@@ -137,13 +143,22 @@ export class AgentDelivery {
       let report = this.reports.get(edge.id);
       if (!report) {
         if (this.reports.size >= this.limits.reports) continue;
-        report = { generation: this.generations.get(edge.id)!, source: new StateRef(state), error: false, end: false, milestone: false, due: this.now() + this.limits.coalesce, version: 0 };
-        if (hubInterlockEnabled()) report.id = randomUUID();
+        report = this.newReport(edge, state);
         this.reports.set(edge.id, report);
+      } else if (this.sending.has(report)) {
+        // The send in flight goes stale; its refusal retires only its own facts, never these.
+        report.version++;
+        report = report.next ??= this.newReport(edge, state);
       }
       report.version++; if (q) report.question = question; report.error ||= e; report.end ||= d; report.milestone ||= m;
     }
     this.schedule();
+  }
+  private newReport(edge: GraphEdge, state: SessionState): Report {
+    const report: Report = { generation: this.generations.get(edge.id)!, source: new StateRef(state),
+      error: false, end: false, milestone: false, due: this.now() + this.limits.coalesce, version: 0 };
+    if (hubInterlockEnabled()) report.id = randomUUID();
+    return report;
   }
   private observeApproval(state: SessionState, event: Record<string, unknown>): void {
     if (this.closed || !this.store.sealedVersion) return;
@@ -263,7 +278,8 @@ export class AgentDelivery {
         state.selection.providerId === node.providerId && sameWorkspace(state.workspaceDir, node.workspace) &&
         !state.interaction && !scheduledRetry(state) && (!admission || admission.valid());
       await this.deps.send(state, { type: 'send', text: push.text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
-        automatic: true, nextTurnOnly: true, inboxOnly: true, ...(hubInterlockEnabled() && { operationKey: `super:${push.id}` }),
+        automatic: true, nextTurnOnly: true, inboxOnly: true,
+        ...(hubInterlockEnabled() && { operationKey: superOperationKey(push.id, this.superAttempts.get(push.id)) }),
         valid, admitted: () => {
           if (!this.superInbox?.admit(push, valid, admission?.owner)) throw new AdmissionCancelled();
           admitted = true;
@@ -272,6 +288,8 @@ export class AgentDelivery {
       });
     } catch (error) {
       cancelled = error instanceof AdmissionCancelled;
+      // A proven non-write settles that operation; the notice, still pending, is retried as a new one.
+      if (hubInterlockEnabled() && provenUnwritten(error)) this.superAttempts.set(push.id, (this.superAttempts.get(push.id) ?? 0) + 1);
     } finally {
       if (owned && owned.release()) this.owners.delete(owned.state);
       this.busy.delete(node.id);
@@ -279,6 +297,7 @@ export class AgentDelivery {
       if (admitted || (cancelled && !this.superInbox?.pending().some(notice => notice.id === push.id))) {
         this.superPushes = this.superPushes.filter(notice => notice.id !== push.id);
         this.superRetryAt.delete(push.id);
+        this.superAttempts.delete(push.id);
       } else if (cancelled) this.refreshSuperTargets();
       else this.superRetryAt.set(push.id, this.now() + this.limits.interval);
     }
@@ -380,6 +399,7 @@ export class AgentDelivery {
       // A retry of these exact reports names the same interlock operation; a later report never does.
       const operationKey = hubInterlockEnabled()
         ? `parent:${parent}:` + selected.map(({ edge, report, version }) => `${edge.id}@${report.id}.${version}`).join(',') : undefined;
+      if (operationKey) for (const { report } of selected) this.sending.add(report);
       await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, { automatic: true, ...(operationKey && { operationKey }), valid, admitted: () => {
         admitted = true; if (!wasActive || state.autonomousTurn) origins.set(state, true);
         for (const { edge } of selected) this.reports.delete(edge.id);
@@ -394,10 +414,18 @@ export class AgentDelivery {
       // No blind retry of an ambiguously submitted native input. An interlock refusal drops these
       // reports too: recovery of the Hub is not a reason to replay them; the next event reports afresh.
       if (error instanceof HubStartRefused || error instanceof HubWriteRefused) {
-        for (const { edge, report } of selected) if (this.reports.get(edge.id) === report) this.reports.delete(edge.id);
+        for (const { edge, report } of selected) {
+          if (this.reports.get(edge.id) !== report) continue;
+          if (report.next) this.reports.set(edge.id, report.next);
+          else this.reports.delete(edge.id);
+        }
       }
     }
-    finally { if (owned && owned.release()) this.owners.delete(owned.state); this.busy.delete(parent); }
+    finally {
+      for (const { report } of selected) this.sending.delete(report);
+      if (owned && owned.release()) this.owners.delete(owned.state);
+      this.busy.delete(parent);
+    }
   }
   stats() { return { reports: this.reports.size, bytes: [...this.reports.values()].reduce((n, r) => n + 256 + Buffer.byteLength(r.question ?? ''), 0), timers: this.timer ? 1 : 0, active: this.busy.size }; }
   dispose() {
@@ -410,4 +438,11 @@ export class AgentDelivery {
     for (const owned of this.owners.values()) owned.release(true);
     this.owners.clear();
   }
+}
+
+function superOperationKey(id: string, attempt?: number): string { return attempt ? `super:${id}:${attempt}` : `super:${id}`; }
+/** Nothing reached the provider: a veto at the frame, a cancellation, or an operation the journal recorded as abandoned. */
+function provenUnwritten(error: unknown): boolean {
+  return error instanceof AdmissionCancelled || error instanceof HubWriteRefused
+    || error instanceof HubStartRefused && error.disposition?.state === 'abandoned';
 }

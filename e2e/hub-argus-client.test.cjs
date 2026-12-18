@@ -62,7 +62,7 @@ function fakeDaemon({ key = randomBytes(32), instance = randomUUID(), serverKey,
       }
     }, () => {});
   });
-  servers.push(server);
+  servers.push({ close: () => { for (const s of state.sockets) s.destroy(); server.close(); } });
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => {
     state.port = server.address().port;
     state.publish = () => fs.writeFileSync(path.join(data, 'daemon.json'), JSON.stringify({ port: state.port, instance: state.instance, protocols: [1], pid: process.pid, startedAt: new Date().toISOString() }));
@@ -184,11 +184,13 @@ test('a request with no verified reply is unknown, and a refusal reply is a refu
 
 test('the interlock client maps admit refusal to a refusal and keeps unknown and unavailable distinct', async () => {
   const daemon = await fakeDaemon({ handlers: { admit: () => ({ ok: false, body: { code: 'capacity', message: 'full' } }), decide: () => ({ ok: true, body: { transitionId: 't', decision: 'abort' } }) }, behavior: { swallow: 'report' } });
-  const hub = serviceHub(clientFor(daemon));
+  const client = clientFor(daemon);
+  const hub = serviceHub(client);
   assert.deepEqual(await hub.admit({ operationKey: 'op:1' }), { result: 'refused', code: 'capacity' });
   assert.deepEqual(await hub.decide('t', 'abort'), { transitionId: 't', decision: 'abort' });
   await assert.rejects(() => hub.report({ operationKey: 'op:1', state: 'abandoned', version: 1 }), HubOutcomeUnknown);
   await assert.rejects(() => hub.lookup('op:1'), error => error instanceof HubRefusal && error.code === 'unknown_method');
+  client.close();
 });
 
 test('keys are read at each handshake (a rotated key is picked up) and discovery holds no secret', async () => {

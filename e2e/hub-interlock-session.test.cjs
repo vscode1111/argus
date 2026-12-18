@@ -7,6 +7,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const WebSocket = require('ws');
+const cp = require('node:child_process');
+const { EventEmitter } = require('node:events');
 
 const out = path.resolve(process.env.ARGUS_TEST_OUT || path.join(__dirname, '../out'));
 const base = path.resolve(__dirname, '../tmp'); fs.mkdirSync(base, { recursive: true });
@@ -114,10 +116,10 @@ async function reply(ws, predicate, label) {
 }
 // The first frame after this request that is its reply: the named type (echoing the request ID
 // when the reply carries one) or a notice for it. Not every handler echoes the request ID.
-// The close code of a connection the server refuses right after the upgrade.
+// The close code of a connection the server refuses right after the upgrade, or 'open' when it stays up.
 async function closeCodeOf(params, origin) {
   const ws = await open(params, origin);
-  return new Promise(resolve => ws.once('close', code => resolve(code)));
+  return new Promise(resolve => { ws.once('close', code => resolve(code)); setTimeout(() => resolve('open'), 1000); });
 }
 async function request(ws, message, type) {
   const requestId = randomUUID(), mark = ws.seen.length;
@@ -189,6 +191,179 @@ test('an owner Stop queued after a send fences that send, and is accepted before
   await complete(runtimeOf(state));
 });
 
+// The reviewer's held-switch order: the send is held at the Hub first, then a model switch waits on validation, then
+// Stop arrives behind it. The Hub answers while the switch still waits: the arrival fence keeps the start out.
+test('an owner Stop behind a held model switch fences the send the Hub is still admitting', async () => {
+  const { owner, sessionId, state } = await managedOwner('arrival-fence');
+  const startsBefore = turnStarts(), admitsBefore = admits.length, generation = store.cancellation(sessionId);
+  holdHub();
+  send(owner, { type: 'send', text: 'managed start, held at the Hub', mode: 'plan' });
+  await until(() => admits.length === admitsBefore + 1, 'admission asked');
+  const validation = validateGate = deferred();
+  send(owner, { type: 'configureSession', providerId: 'codex', model: 'scub-model' });
+  await settle(30);
+  const stopId = randomUUID();
+  send(owner, { type: 'stop', requestId: stopId });
+  await settle(30);
+  releaseHub();
+  await settle();
+  assert.equal(turnStarts(), startsBefore, 'no start went out while the Stop waited behind the switch');
+  validation.resolve();
+  await reply(owner, m => m.type === 'sessionStopAccepted' && m.requestId === stopId, 'Stop accepted');
+  assert.equal(store.cancellation(sessionId), generation + 1);
+  assert.equal(store.journal(admits[admitsBefore].operationKey).state, 'abandoned');
+  assert.equal(runtimeOf(state)?.busy ?? false, false);
+});
+
+// An expanded worker without an approval host cannot be stopped by a tokenless UI: the Stop is refused, so arriving
+// it must not fence the start that is being admitted.
+test('a Stop refused for an expanded worker without an approval host fences nothing', async t => {
+  const { owner, sessionId, state } = await managedOwner('expanded-exclusion');
+  const startsBefore = turnStarts(), admitsBefore = admits.length, generation = store.cancellation(sessionId);
+  holdHub();
+  send(owner, { type: 'send', text: 'managed start, held at the Hub', mode: 'plan' });
+  await until(() => admits.length === admitsBefore + 1, 'admission asked');
+  // The session becomes an expanded worker while its start is being admitted.
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService();
+  const original = graph.isExpandedWorker;
+  graph.isExpandedWorker = id => id === sessionId || original.call(graph, id);
+  t.after(() => { graph.isExpandedWorker = original; });
+  const answer = await request(owner, { type: 'stop' }, 'sessionStopAccepted');
+  assert.deepEqual([answer.type, answer.code], ['providerNotice', 'agent_forbidden']);
+  releaseHub();
+  await until(() => turnStarts() === startsBefore + 1, 'the held start went out');
+  assert.equal(store.cancellation(sessionId), generation);
+  graph.isExpandedWorker = original;
+  await complete(runtimeOf(state));
+});
+
+// The arrival fence only runs for a Stop that will certainly target the pending work. Each exclusion keeps the
+// held start alive: it goes out once the Hub answers.
+async function heldStartThen(name, act) {
+  const ctx = await managedOwner(name);
+  const startsBefore = turnStarts(), admitsBefore = admits.length, generation = store.cancellation(ctx.sessionId);
+  holdHub();
+  send(ctx.owner, { type: 'send', text: `${name}: managed start, held at the Hub`, mode: 'plan' });
+  await until(() => admits.length === admitsBefore + 1, 'admission asked');
+  const answer = await act(ctx);
+  releaseHub();
+  await until(() => turnStarts() === startsBefore + 1, 'the held start went out');
+  assert.equal(store.cancellation(ctx.sessionId), generation, 'nothing advanced the cancellation');
+  await complete(runtimeOf(ctx.state));
+  return answer;
+}
+
+test('a Stop queued behind a new-session request does not fence the old session\'s held start', async () => {
+  await heldStartThen('retarget-exclusion', async ({ owner }) => {
+    const validation = validateGate = deferred();
+    send(owner, { type: 'configureSession', providerId: 'codex', model: 'scub-model' });
+    await settle(30);
+    send(owner, { type: 'newSession' });
+    const stopId = randomUUID();
+    send(owner, { type: 'stop', requestId: stopId });
+    await settle(30);
+    return () => validation.resolve();
+  }).then(resolve => resolve());
+});
+
+test('a Stop whose expected target is rejected fences nothing', async () => {
+  const answer = await heldStartThen('expected-exclusion', ({ owner, sessionId }) =>
+    request(owner, { type: 'stop', expectedSessionId: sessionId, expectedWorkspace: path.join(dir, 'elsewhere') }, 'sessionStopAccepted'));
+  assert.equal(answer.code, 'agent_forbidden');
+});
+
+test('a strict-link Stop that names no expected target is refused and fences nothing', async () => {
+  const answer = await heldStartThen('strict-exclusion', async ({ sessionId }) => {
+    const strict = await open({ purpose: 'dashboard-target', session: sessionId, provider: 'codex' }, UI_ORIGIN);
+    return request(strict, { type: 'stop' }, 'sessionStopAccepted');
+  });
+  assert.deepEqual([answer.type, answer.code], ['providerNotice', 'agent_forbidden']);
+});
+
+test('a Stop from a client whose session selection was refused fences nothing', async () => {
+  const answer = await heldStartThen('blocked-exclusion', async ({ owner }) => {
+    const panelId = [...new URL(owner.url).searchParams].find(([name]) => name === 'panel')[1];
+    const viewer = await open({ panel: panelId }, UI_ORIGIN);
+    send(viewer, { type: 'resumeSession', id: `codex:${randomUUID()}` });
+    await reply(viewer, m => m.type === 'providerNotice' || m.type === 'sessionLoaded', 'resume answered');
+    return request(viewer, { type: 'stop' }, 'sessionStopAccepted');
+  });
+  assert.equal(answer.type, 'providerNotice');
+});
+
+test('a tokenless non-UI Stop is refused and fences nothing', async () => {
+  const answer = await heldStartThen('script-exclusion', ({ owner }) => {
+    const panelId = [...new URL(owner.url).searchParams].find(([name]) => name === 'panel')[1];
+    return open({ panel: panelId }).then(script => request(script, { type: 'stop' }, 'sessionStopAccepted'));
+  });
+  assert.deepEqual([answer.type, answer.code], ['providerNotice', 'hub_stop_forbidden']);
+});
+
+// A browsing client's queued send moves it to the browsed session's entry, so its Stop behind that send targets the
+// browsed session. Arriving, that Stop must not fence the owner's held start in the entry it is leaving. The browsed
+// session is a Claude transcript in the test's own home folder, and its CLI is a fake: nothing reaches the OS.
+function browsedClaudeTranscript() {
+  const uuid = randomUUID();
+  const folder = path.join(process.env.HOME, '.claude', 'projects', path.resolve(dir).replace(/[^a-zA-Z0-9]/g, '-'));
+  fs.mkdirSync(folder, { recursive: true });
+  const at = new Date().toISOString();
+  fs.writeFileSync(path.join(folder, `${uuid}.jsonl`), [
+    { type: 'user', uuid: randomUUID(), sessionId: uuid, cwd: dir, timestamp: at, message: { role: 'user', content: 'browsed question' } },
+    { type: 'assistant', uuid: randomUUID(), sessionId: uuid, cwd: dir, timestamp: at,
+      message: { role: 'assistant', model: 'claude-test', content: [{ type: 'text', text: 'browsed answer' }] } },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n');
+  return `claude:${uuid}`;
+}
+function fakeClaudeSpawn(t) {
+  const writes = [], kills = [];
+  const proc = new EventEmitter();
+  proc.pid = 998001; proc.killed = false; proc.kill = () => true;
+  proc.stdout = new EventEmitter(); proc.stderr = new EventEmitter();
+  proc.stdin = Object.assign(new EventEmitter(), { writable: true, write: data => { writes.push(String(data)); return true; }, end() {} });
+  const realSpawn = cp.spawn, realExec = cp.execFileSync;
+  cp.spawn = () => proc;
+  cp.execFileSync = (binary, args, options) => {
+    if (binary === 'where') return process.execPath + '\r\n';
+    if (binary !== 'taskkill') return realExec(binary, args, options);
+    if (Number(args[args.indexOf('/PID') + 1]) === proc.pid) { kills.push(proc.pid); return ''; }
+    throw Error('test double refuses to terminate a process it did not create');
+  };
+  t.after(() => { cp.spawn = realSpawn; cp.execFileSync = realExec; });
+  return { writes, kills };
+}
+test('a Stop from a client browsing another session does not fence the held start of the entry it is leaving', async t => {
+  const claude = fakeClaudeSpawn(t);
+  const browsedId = browsedClaudeTranscript();
+  const { owner, sessionId, state } = await managedOwner('browsing-exclusion');
+  send(owner, { type: 'send', text: 'managed live turn', mode: 'plan' });
+  await until(() => runtimeOf(state)?.busy && runtimeOf(state).activeTurnId, 'managed turn active');
+  const panelId = [...new URL(owner.url).searchParams].find(([name]) => name === 'panel')[1];
+  const viewer = await open({ panel: panelId }, UI_ORIGIN);
+  send(viewer, { type: 'resumeSession', id: browsedId });
+  await reply(viewer, m => m.type === 'sessionLoaded', () => 'browsed session loaded ' + JSON.stringify(viewer.seen.slice(-2)));
+  await complete(runtimeOf(state));
+  const startsBefore = turnStarts(), admitsBefore = admits.length, generation = store.cancellation(sessionId);
+  holdHub();
+  send(owner, { type: 'send', text: 'managed start, held at the Hub', mode: 'plan' });
+  await until(() => admits.length === admitsBefore + 1, 'admission asked');
+  const validation = validateGate = deferred();
+  send(viewer, { type: 'configureSession', providerId: 'codex', model: 'scub-model' });
+  await settle(30);
+  send(viewer, { type: 'send', text: 'a send into the browsed session', mode: 'edit' });
+  send(viewer, { type: 'stop' });
+  await settle(30);
+  releaseHub();
+  await settle(30);
+  // The authorized start waits for the configuration queued on the same runtime; once that resolves, it goes out.
+  validation.resolve();
+  const journal = () => JSON.stringify(store.journal(admits[admitsBefore].operationKey));
+  await until(() => turnStarts() === startsBefore + 1, () => 'the owner\'s held start went out ' + journal());
+  await until(() => claude.writes.some(line => line.includes('a send into the browsed session')), 'the browsed send reached its own CLI');
+  assert.equal(store.cancellation(sessionId), generation, 'the Stop did not fence the entry the viewer left');
+  await settle();
+  await complete(runtimeOf(state));
+});
+
 test('a Stop rejected by its target checks advances nothing and interrupts nothing', async () => {
   const { owner, sessionId, state } = await managedOwner('rejected-stop');
   send(owner, { type: 'send', text: 'managed live turn', mode: 'plan' });
@@ -242,6 +417,67 @@ test('an owner Stop still interrupts when agent delivery bookkeeping throws', as
   await until(() => interrupts() === interruptsBefore + 1, 'owner interrupt');
 });
 
+// With a host worker authority configured (HTTPS with a client authentication leaf), a socket without that
+// certificate is a denied host: it may not end managed work through any of the three handlers. An enrolled host may.
+test('a denied host cannot end managed work through Stop, /clear or force-error; the enrolled host can', async t => {
+  const { makeCerts, withEnv } = require('./remote-test-helpers.cjs');
+  const serverDir = path.join(dir, 'host-certs'), clientDir = path.join(dir, 'host-client-certs');
+  const workspace = path.join(dir, 'host-workspace');
+  for (const folder of [serverDir, clientDir, workspace]) fs.mkdirSync(folder, { recursive: true });
+  const certs = makeCerts(serverDir), client = makeCerts(clientDir, { client: true });
+  if (!certs || !client) return t.skip('openssl is not available');
+  const reserve = require('node:net').createServer().listen(0, '127.0.0.1');
+  await new Promise(resolve => reserve.once('listening', resolve));
+  const tlsPort = reserve.address().port;
+  await new Promise(resolve => reserve.close(resolve));
+  const restore = withEnv({ ARGUS_HOST_WORKER_CERT_FILE: client.certFile });
+  let host;
+  try { host = await startServer({ port: 0, tls: { cert: certs.cert, key: certs.key, port: tlsPort } }); } finally { restore(); }
+  t.after(() => host.close());
+  const panelId = `host-${randomUUID()}`;
+  const openTls = async identity => {
+    const url = new URL(`wss://127.0.0.1:${tlsPort}/agent`);
+    url.searchParams.set('nonce', host.nonce); url.searchParams.set('dir', workspace); url.searchParams.set('panel', panelId);
+    for (let attempt = 0; ; attempt++) {
+      const ws = new WebSocket(url, { ca: certs.ca, cert: identity?.cert, key: identity?.key, headers: { Origin: UI_ORIGIN } });
+      ws.seen = []; ws.on('message', raw => ws.seen.push(JSON.parse(raw.toString())));
+      const opened = await new Promise(resolve => { ws.once('open', () => resolve(true)); ws.once('error', () => resolve(false)); });
+      if (opened) { sockets.push(ws); return ws; }
+      assert.ok(attempt < 50, 'the HTTPS listener did not start');
+      await settle(50);
+    }
+  };
+  const owner = await openTls(client);
+  const ownerRuntime = await firstTurn(owner, 'host owner first plain turn');
+  await complete(ownerRuntime);
+  const { sessionId } = ownerRuntime.state, state = ownerRuntime.state;
+  makeManaged(sessionId, state.selection);
+  const denied = await openTls();
+  // Arriving while the owner's start is held at the Hub, the denied Stop fences nothing: the start goes out.
+  const generation = store.cancellation(sessionId), admitsBefore = admits.length;
+  holdHub();
+  send(owner, { type: 'send', text: 'managed live turn', mode: 'plan' });
+  await until(() => admits.length === admitsBefore + 1, 'admission asked');
+  const early = await request(denied, { type: 'stop' }, 'sessionStopAccepted');
+  assert.equal(early.code, 'agent_forbidden');
+  releaseHub();
+  await until(() => runtimeOf(state)?.busy && runtimeOf(state).activeTurnId, 'managed turn active');
+  const live = runtimeOf(state), interruptsBefore = interrupts();
+  for (const message of [{ type: 'stop' }, { type: 'send', text: '/clear' }, { type: 'forceError' }]) {
+    const answer = await request(denied, message, 'sessionStopAccepted');
+    assert.deepEqual([answer.type, answer.code], ['providerNotice', 'agent_forbidden'], JSON.stringify(message));
+  }
+  assert.deepEqual([store.cancellation(sessionId), interrupts(), runtimeOf(state), state.sessionId],
+    [generation, interruptsBefore, live, sessionId]);
+  assert.ok(live.busy && !owner.seen.some(m => m.type === 'clear' || m.type === 'error'));
+  const accepted = await request(owner, { type: 'stop' }, 'sessionStopAccepted');
+  assert.equal(accepted.type, 'sessionStopAccepted');
+  assert.equal(store.cancellation(sessionId), generation + 1);
+  await until(() => !runtimeOf(state).busy, 'interrupted');
+  send(owner, { type: 'send', text: '/clear' });
+  await reply(owner, m => m.type === 'clear', 'enrolled /clear');
+});
+
 // --- Finding 9: hidden sessions -----------------------------------------------------------
 
 test('a session the Hub has not committed is absent from every listing, attach and replay path until it commits', async t => {
@@ -293,6 +529,7 @@ test('a session the Hub has not committed is absent from every listing, attach a
   assert.deepEqual([watch.ok, watch.error.code], [false, 'session_hidden']);
   const refreshed = await request(worker, { type: 'refreshSession', id: hidden }, 'sessionRefreshRejected');
   assert.equal(refreshed.type, 'sessionRefreshRejected');
+  assert.equal(refreshed.currentId, null, 'the rejection named the hidden current session');
   assert.equal(await strictClose(), 4404);
 
   // A panel rejoin, a deep link and a client that names no session neither attach to it nor
@@ -312,6 +549,8 @@ test('a session the Hub has not committed is absent from every listing, attach a
   send(rejoined, { type: 'webviewReady' });
   await settle(300);
   const linkedClose = await closeCodeOf({ session: hidden }, UI_ORIGIN);
+  // The hidden turn is the latest activity, so its entry is the one a client naming no session would join.
+  workerRuntime.state.broadcast(JSON.stringify({ type: 'log', text: 'hidden worker activity' }));
   const unnamed = await open({}, UI_ORIGIN);
   send(unnamed, { type: 'webviewReady' });
   await settle(300);
@@ -353,4 +592,52 @@ test('a session the Hub has not committed is absent from every listing, attach a
   // Once committed, selecting it succeeds and input is no longer blocked.
   const selected = await request(owner, { type: 'resumeSession', id: hidden }, 'sessionLoaded');
   assert.deepEqual([selected.type, selected.code], ['sessionLoaded', undefined], 'selection after commit failed');
+});
+
+// Finding 9, the paths without a live session ID or without a live entry.
+test('a launch that has no session ID yet is not joined by its panel\'s rejoin; the rejoined send is not the launch\'s write', async () => {
+  const name = `pre-id-${randomUUID()}`;
+  const statesBefore = new Set(listAgentStates());
+  const worker = await open({ panel: name }, UI_ORIGIN);
+  await configure(worker);
+  const workerState = listAgentStates().find(state => !statesBefore.has(state));
+  const launchKey = interlock.beginLaunch(workerState, 'acme');
+  const rejoined = await open({ panel: name }, UI_ORIGIN);
+  await configure(rejoined);
+  const startsBefore = turnStarts();
+  send(rejoined, { type: 'send', text: 'rejoined panel send', mode: 'plan' });
+  await until(() => turnStarts() === startsBefore + 1, 'the rejoined panel turn');
+  assert.ok(!admits.some(request => request.launchId === launchKey), 'the rejoined panel spent the launch\'s first write');
+  assert.equal(workerState.sessionId, undefined, 'the launch entry took the rejoined send');
+  // Control: the launching socket itself still makes the launch's one write.
+  await firstTurn(worker, 'launch first send', true);
+  assert.ok(admits.some(request => request.launchId === launchKey));
+});
+
+test('a link to a hidden session that has no live entry is refused before channel selection', async () => {
+  store.beginTransition('launch:cold-link', 'launch', 'cold-link-t', 'acme');
+  store.bindLaunchSession('launch:cold-link', 'codex:cold-hidden-link');
+  assert.equal(await closeCodeOf({ session: 'codex:cold-hidden-link' }, UI_ORIGIN), 4404);
+});
+
+test('cold restore: a panel whose hidden launch was evicted reconnects to a fresh entry, not to the hidden session', async t => {
+  const grace = process.env.ARGUS_ENTRY_GRACE_MS;
+  process.env.ARGUS_ENTRY_GRACE_MS = '20';
+  t.after(() => { if (grace === undefined) delete process.env.ARGUS_ENTRY_GRACE_MS; else process.env.ARGUS_ENTRY_GRACE_MS = grace; });
+  const name = `cold-${randomUUID()}`;
+  const statesBefore = new Set(listAgentStates());
+  const worker = await open({ panel: name }, UI_ORIGIN);
+  await configure(worker);
+  const workerState = listAgentStates().find(state => !statesBefore.has(state));
+  interlock.beginLaunch(workerState, 'acme');
+  const runtime = await firstTurn(worker, 'cold launch turn', true);
+  const hidden = runtime.state.sessionId;
+  await complete(runtime);
+  worker.close();
+  await until(() => !listAgentStates().includes(workerState), 'eviction of the launch entry');
+  const back = await open({ panel: name }, UI_ORIGIN);
+  send(back, { type: 'webviewReady' });
+  await settle(200);
+  assert.ok(!listAgentStates().some(state => state.sessionId === hidden), 'the reconnected panel was seeded with the hidden session');
+  assert.ok(!JSON.stringify(back.seen).includes(hidden.slice('codex:'.length)), 'the hidden session was named to the panel');
 });
