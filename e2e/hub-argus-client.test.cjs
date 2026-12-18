@@ -185,9 +185,9 @@ test('a request with no verified reply is unknown, and a refusal reply is a refu
 test('the interlock client maps admit refusal to a refusal and keeps unknown and unavailable distinct', async () => {
   const daemon = await fakeDaemon({ handlers: { admit: () => ({ ok: false, body: { code: 'capacity', message: 'full' } }), decide: () => ({ ok: true, body: { transitionId: 't', decision: 'abort' } }) }, behavior: { swallow: 'report' } });
   const client = clientFor(daemon);
-  const hub = serviceHub(client);
-  assert.deepEqual(await hub.admit({ operationKey: 'op:1' }), { result: 'refused', code: 'capacity' });
-  assert.deepEqual(await hub.decide('t', 'abort'), { transitionId: 't', decision: 'abort' });
+  const hub = serviceHub(client, { company: 'scub111g' });
+  assert.deepEqual(await hub.admit({ operationKey: 'op:1', digest: 'd', identityKey: 'k', principal: 'agent', kind: 'start', callerKey: 'c', bindingGeneration: 1 }), { result: 'refused', code: 'capacity' });
+  assert.deepEqual(await hub.decide('t', 'abort', undefined, { company: 'scub111g', identityKey: 'k', kind: 'import' }), { transitionId: 't', decision: 'abort' });
   await assert.rejects(() => hub.report({ operationKey: 'op:1', state: 'abandoned', version: 1 }), HubOutcomeUnknown);
   await assert.rejects(() => hub.lookup('op:1'), error => error instanceof HubRefusal && error.code === 'unknown_method');
   client.close();

@@ -2,16 +2,17 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, randomBytes } = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { homedir } = require('node:os');
 const { privateQuestionServer } = require('./fixtures/private-question-server.cjs');
 
-async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude') {
+async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow) {
   const server = await privateQuestionServer({
     providerPreload: path.join(__dirname, 'fixtures/delivery-spawn.cjs'),
-    serverPreload: path.join(__dirname, 'fixtures/detached-rpc.cjs'),
+    serverPreload: path.join(__dirname, shadow ? 'fixtures/detached-shadow.cjs' : 'fixtures/detached-rpc.cjs'),
+    shadow,
     captureIdentity: true,
     detachedOwner,
     managedApprovals,
@@ -40,7 +41,7 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
   }
   const doc = { version: 1, goal: { title: 'Inventory', status: 'active', profile: 'normal',
     profileRevision: 1, createdAt: 1, updatedAt: 1 }, workers: {}, reviewCycles: [] };
-  const scope = { company: 'inventory', goal: 'stock' };
+  const scope = { company: shadow ? 'scub111g' : 'inventory', goal: 'stock' };
   const worker = { role: 'work', workspace: server.dir, providerId: 'codex', model: 'inventory-model',
     effort: 'low', mode: 'edit', title: 'Stock', profile: 'normal', sessionId: null };
   async function registerWorker(socket, bindingScope) {
@@ -1012,6 +1013,164 @@ function writes(server) {
   const file = marker(server, 'writes');
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').length : 0;
 }
+
+function shadowCoverage(server) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(server.dir, 'shadow.sqlite'), { readOnly: true });
+  try {
+    return db.prepare(`SELECT COALESCE(a.reason, o.failure, o.state) AS disposition, COUNT(*) AS count
+      FROM shadow_attempts a LEFT JOIN shadow_ops o ON o.op_key=a.op_key GROUP BY disposition ORDER BY disposition`)
+      .all().map(row => ({ ...row }));
+  } finally { db.close(); }
+}
+
+function assertLegacyAdmission(reply, operation) {
+  assert.ok(reply.ok, JSON.stringify(reply));
+  const { turnId, ...receipt } = reply.receipt;
+  assert.ok(turnId);
+  assert.deepEqual(receipt, { version: 1, operationId: operation.operationId, sessionId: operation.sessionId,
+    assignmentRevision: operation.expectedRevision, status: 'admitted', outcome: null });
+}
+
+for (const fault of ['off', 'import', 'store', 'down']) {
+  test('M2b real detached admission survives shadow ' + fault, async t => {
+    const { server, parent, client, request, operation } = await fixture(t, true, undefined, true, 'claude',
+      { key: randomBytes(32), off: fault === 'off', fault });
+    if (fault === 'store') fs.mkdirSync(path.join(server.dir, 'shadow.sqlite'));
+    const reply = await request(parent, { ...operation, type: 'sendDetached', text: 'Hold inventory' });
+    assertLegacyAdmission(reply, operation);
+    assert.equal(writes(server), 1);
+    client.send({ type: 'stop' });
+    await client.wait(f => f.type === 'done' && f.interrupted);
+    const end = await request(parent, { ...operation, type: 'getDetachedReceipt' });
+    assert.equal(end.receipt.status, 'terminal');
+    assert.equal(writes(server), 1);
+    if (fault === 'off') assert.equal(fs.existsSync(path.join(server.dir, 'shadow.sqlite')), false);
+    else {
+      const reason = fault === 'down' ? 'shadow_projection_hub_unavailable' : 'shadow_observer_unavailable';
+      await until(() => server.spawns.some(f => f.type === 'shadowLog' && f.text.includes(reason)));
+    }
+  });
+}
+
+const pinnedHubRelease = '2026-12-18t21-47-16-789z-98af7819';
+test('M2b exact Hub release records real detached sends, replays, occupancy, and skips', {
+  skip: !process.env.HUB_RELEASE_DIR && 'Set HUB_RELEASE_DIR to the pinned release dist/src',
+}, async t => {
+  const { pathToFileURL } = require('node:url');
+  const { DatabaseSync } = require('node:sqlite');
+  const release = fs.realpathSync(process.env.HUB_RELEASE_DIR);
+  assert.equal(path.basename(path.resolve(release, '../..')), pinnedHubRelease);
+  const hubImport = name => import(pathToFileURL(path.join(release, name + '.js')).href);
+  const [{ startDaemon }, { Ledger }, { readArgusGraph }] = await Promise.all([
+    hubImport('daemon'), hubImport('ledger'), hubImport('argus-graph'),
+  ]);
+  const root = path.resolve(__dirname, '../tmp');
+  fs.mkdirSync(root, { recursive: true });
+  const data = fs.mkdtempSync(path.join(root, 'shadow-hub-'));
+  const ledgerPath = path.join(data, 'test.sqlite');
+  const key = randomBytes(32);
+  let daemon;
+  t.after(async () => {
+    await daemon?.close();
+    fs.rmSync(data, { recursive: true, force: true });
+  });
+  new Ledger(ledgerPath, false, { create: true }).close();
+  daemon = await startDaemon({ data, ledgerPath, port: 0, registry: () => ['scub111g'], keys: async () => key });
+  const { server, request, parent, client, operation, owner, registerWorker } = await fixture(t, true, undefined, true, 'claude',
+    { data, key, fault: 'lost-replies' });
+  const company = operation.company;
+  const graph = readArgusGraph(path.join(server.dir, 'graph.sqlite'));
+  graph.supers.set(company, owner);
+  const confirm = { quote: 'Compare inventory dispatch on disposable data.', quoteDate: '2026-12-18' };
+  const { teams, operations } = daemon.ledger.orchestration;
+  const obligation = daemon.ledger.addObligation({ company, text: 'Compare stock availability' }).id;
+  assert.equal(daemon.ledger.linkObligationGoal({ company, id: obligation, goal: operation.goal }), true);
+  teams.registerSuper(company, { sessionId: owner, provider: 'claude', workspace: server.dir, mode: 'full-access' }, confirm, graph);
+  teams.confirmTeam(company, { obligationId: obligation, goal: operation.goal }, confirm, graph);
+  const { binding } = teams.importBinding(company, { obligationId: obligation, workerKey: operation.key }, confirm, graph);
+  daemon.ledger.orchestration.setShadow(company, true);
+
+  // A refused pre-journal request with this ID must never replace the later valid operation.
+  const send = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+  assert.equal((await request(parent, { ...send, expectedMode: 'x'.repeat(100) })).ok, false);
+  fs.writeFileSync(path.join(server.dir, 'hold-projection'), '');
+  assertLegacyAdmission(await request(parent, send), operation);
+  assert.equal(writes(server), 1);
+  const replies = method => server.spawns.filter(f => f.type === 'shadowReply' && f.method === method);
+  await until(() => server.spawns.some(f => f.type === 'shadowCall' && f.method === 'team.projection'));
+  assert.equal(replies('shadow.observe').length, 0);
+  fs.unlinkSync(path.join(server.dir, 'hold-projection'));
+  await until(() => replies('shadow.observe').length === 2);
+  const first = replies('shadow.observe');
+  assert.equal(JSON.stringify(first[0].args), JSON.stringify(first[1].args));
+  assert.equal(first[0].args.bindingGeneration, binding.bindingGeneration);
+  assert.deepEqual(first.map(f => [f.reply.recorded, f.reply.would]), [[true, 'authorize'], [false, 'authorize']]);
+  assert.equal((await request(parent, { ...send, text: 'Conflicting inventory request' })).ok, false);
+  assert.equal((await request(parent, { ...send, type: 'sendWhenIdle', operationId: randomUUID(), text: '' })).ok, false);
+
+  const busy = { ...send, operationId: randomUUID() };
+  assert.equal((await request(parent, busy)).ok, false);
+  await until(() => replies('shadow.observe').length === 3);
+  assert.equal(replies('shadow.observe')[2].reply.wouldCode, 'target_busy');
+  assert.equal(writes(server), 1);
+
+  // A contended evidence store cannot hold up the native terminal event or change the legacy receipt.
+  const db = new DatabaseSync(path.join(server.dir, 'shadow.sqlite'));
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    client.send({ type: 'stop' });
+    await client.wait(f => f.type === 'done' && f.interrupted);
+    await until(() => server.spawns.some(f => f.type === 'shadowLog' && /shadow_local_evidence_failed/.test(f.text)));
+    assert.equal((await request(parent, { ...operation, type: 'getDetachedReceipt' })).receipt.status, 'terminal');
+  } finally { db.close(); }
+  assert.equal(replies('report').length, 0);
+  const lookup = () => request(parent, { ...operation, type: 'getDetachedReceipt' });
+  await lookup();
+  await until(() => replies('report').length >= 1);
+  if (replies('report').length === 1) await lookup();
+  await until(() => replies('report').length >= 2);
+  assert.equal(JSON.stringify(replies('report')[0].args), JSON.stringify(replies('report')[1].args));
+  assert.deepEqual(replies('report').map(f => f.reply.applied), [true, false]);
+  assert.equal(operations.shadowReport(company).open.length, 0);
+
+  const next = { ...send, operationId: randomUUID() };
+  assertLegacyAdmission(await request(parent, next), next);
+  await until(() => replies('shadow.observe').length === 4);
+  assert.equal(replies('shadow.observe')[3].reply.would, 'authorize');
+  assert.equal(writes(server), 2);
+
+  const unbound = await server.connect();
+  const missingGoal = { company, goal: 'unprojected' };
+  const missingId = await registerWorker(unbound, missingGoal);
+  const { snapshot } = await request(parent, { type: 'getAgentGraph' });
+  const missing = { ...send, ...missingGoal, operationId: randomUUID(), sessionId: missingId,
+    expectedRevision: snapshot.scopes.find(s => s.goal === missingGoal.goal).revision,
+    observedGrants: snapshot.edges.filter(e => e.to === missingId).map(e => e.grantId) };
+  assertLegacyAdmission(await request(parent, missing), missing);
+  await until(() => shadowCoverage(server).some(r => r.disposition === 'shadow_no_binding'));
+  const report = operations.shadowReport(company);
+  assert.deepEqual([report.observed, report.matching, report.unexplained], [3, 3, 0]);
+  assert.deepEqual(shadowCoverage(server), [
+    { disposition: 'observed', count: 3 },
+    { disposition: 'shadow_invalid_or_stale_input', count: 1 },
+    { disposition: 'shadow_no_binding', count: 1 },
+    { disposition: 'shadow_queued_outside_cohort', count: 1 },
+    { disposition: 'shadow_unmapped_result', count: 1 },
+  ]);
+  assert.equal(writes(server), 3);
+
+  // A real authenticated Hub refusal still cannot change a new successful legacy send.
+  daemon.ledger.orchestration.setShadow(company, false);
+  const beforeStop = new Set(client.frames);
+  client.send({ type: 'stop' });
+  await client.wait(f => f.type === 'done' && f.interrupted && !beforeStop.has(f));
+  const refusedShadow = { ...next, operationId: randomUUID() };
+  assertLegacyAdmission(await request(parent, refusedShadow), refusedShadow);
+  await until(() => server.spawns.some(f => f.type === 'shadowLog' && f.text.includes('shadow_hub_off:unknown_method')
+    && f.text.includes(refusedShadow.operationId)));
+  assert.equal(writes(server), 4);
+});
 
 for (const [window, expected, count] of [
   ['prepared', 'not-dispatched', 0],

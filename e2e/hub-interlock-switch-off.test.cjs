@@ -51,7 +51,7 @@ const canaryServer = net.createServer(socket => { canary.connections++; socket.d
 });
 const realReadFileSync = fs.readFileSync;
 fs.readFileSync = function (file, ...rest) { if (String(file).startsWith(canaryData)) canary.reads.push(String(file)); return realReadFileSync.call(this, file, ...rest); };
-const HUB_CLIENT_MODULES = ['hubWire', 'hubPeerKeys', 'hubService', 'hubAdapter'];
+const HUB_CLIENT_MODULES = ['hubWire', 'hubPeerKeys', 'hubService', 'hubAdapter', 'hubShadow', 'hubShadowStore'];
 
 const UI_ORIGIN = 'http://localhost:5173';
 const sockets = [], runtimes = [], calls = [], live = [];

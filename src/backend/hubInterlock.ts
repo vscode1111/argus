@@ -21,10 +21,16 @@ export type HubWriteKind = 'start' | 'inject';
 export interface HubAdmissionRequest {
   operationKey: string; digest: string; identityKey: string; launchId?: string; company?: string;
   bindingGeneration?: number; principal: HubPrincipal; kind: 'start';
+  /** The sending agent's own session (M2 admission needs it); absent on the generic interlock path. */
+  callerKey?: string; expectedMode?: string;
 }
 export type HubAdmissionReply =
   | { result: 'authorized'; operationKey: string; windowMs: number; bindingGeneration?: number }
-  | { result: 'refused'; code: string };
+  | { result: 'refused'; code: string }
+  /** The key was already used: the Hub returns its disposition instead of authorizing again. */
+  | { result: 'existing'; operationKey: string; state: string; version?: number; nativeTurn?: string; outcome?: string };
+/** What a transition decision is about: the Hub's import decision names the company and the identity. */
+export interface HubDecisionContext { company: string; identityKey: string; kind: TransitionKind }
 export interface HubDecision {
   transitionId: string; decision: 'commit' | 'abort'; bindingGeneration?: number; selection?: ApprovedSelection; mode?: string;
   node?: NodeBinding;
@@ -37,7 +43,7 @@ export interface HubClient {
   /** Reservation and authorization in one call (send to an idle existing session, or a launch's first send). */
   admit(request: HubAdmissionRequest): Promise<HubAdmissionReply>;
   /** Exactly one durable decision per transition ID: commit fails after abort, abort returns an earlier commit. */
-  decide(transitionId: string, decision: 'commit' | 'abort', expectedGeneration?: number): Promise<HubDecision>;
+  decide(transitionId: string, decision: 'commit' | 'abort', expectedGeneration?: number, context?: HubDecisionContext): Promise<HubDecision>;
   report(fact: HubFact): Promise<void>;
 }
 /** Delegated control grants (design "Holder proof"). No grant exists before the Hub stages. */
@@ -455,6 +461,11 @@ export class HubInterlock {
       this.store.markRefused(operationKey, reply.code);
       refuse(reply.code, `Hub refused the start: ${reply.code}`);
     }
+    if (reply.result === 'existing') {
+      // The Hub already holds this key (its journal outlived ours): that is its answer, never an authorization.
+      this.store.markRefused(operationKey, 'hub_operation_existing');
+      refuse('hub_operation_existing', `The Hub already holds this operation (${reply.state}); nothing was written`);
+    }
     if (reply.operationKey !== operationKey || reply.bindingGeneration !== record.bindingGeneration) {
       this.abandon(operationKey, 'hub_binding_changed');
       refuse('hub_binding_changed', 'The Hub authorized a different binding');
@@ -604,7 +615,7 @@ export class HubInterlock {
     const transitionId = randomUUID();
     const pending = this.store.beginTransition(identityKey, kind, transitionId, company);
     let decision: HubDecision;
-    try { decision = await this.hub.decide(transitionId, 'commit', expectedGeneration); } catch { return pending; }
+    try { decision = await this.hub.decide(transitionId, 'commit', expectedGeneration, { company, identityKey, kind }); } catch { return pending; }
     return this.applyDecision(identityKey, transitionId, decision);
   }
   async reconcile(identityKey: string): Promise<IdentityRecord> {
@@ -612,7 +623,8 @@ export class HubInterlock {
     if (record?.state !== 'pending' || !record.transitionId) throw Error('hub_transition_not_pending');
     let decision: HubDecision;
     // An inspection that finds nothing is never an abort; only decide() resolves (design "Transition decisions").
-    try { decision = await this.hub.decide(record.transitionId, 'abort'); } catch { return record; }
+    try { decision = await this.hub.decide(record.transitionId, 'abort', undefined,
+      { company: record.company!, identityKey, kind: record.transitionKind! }); } catch { return record; }
     // The store settles the launch and its bound session together, in one transaction.
     return this.applyDecision(identityKey, record.transitionId, decision);
   }

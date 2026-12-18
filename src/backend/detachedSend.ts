@@ -11,6 +11,7 @@ import { withAutomaticMarker } from './automaticMarker';
 import { runtime, restoreSelection } from './providers/registry';
 import { sameWorkspace } from './providers/store';
 import { hubInterlockEnabled } from './hubInterlock';
+import { hubShadowEnabled } from './hubShadowSwitch';
 import type { SessionState } from './sessionState';
 
 const hash = (fields: unknown[]) => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
@@ -58,8 +59,68 @@ export function idleQueueStatus(store: AgentGraph, message: Record<string, unkno
 type Init = (s: SessionState) => void;
 type Reserved = (id: string) => boolean;
 
-export async function detachedCommand(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void,
+/**
+ * With the shadow switch off this is the original function, returned as is. With it on, a scub111g `sendDetached` or
+ * receipt lookup is also reported to the Hub as evidence, after its result is known, without waiting for the Hub and
+ * without being able to change the result (see hubShadow.ts).
+ */
+export function detachedCommand(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void,
   reserved: (id: string) => boolean) {
+  if (!hubShadowEnabled() || msg.company !== 'scub111g'
+    || (msg.type !== 'sendDetached' && msg.type !== 'getDetachedReceipt' && msg.type !== 'sendWhenIdle')) {
+    return detachedCommandOriginal(store, msg, init, reserved);
+  }
+  return shadowedDetached(store, msg, init, reserved);
+}
+async function shadowedDetached(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void, reserved: (id: string) => boolean) {
+  const evidence: DetachedShadowEvidence = {};
+  function publish(receipt?: Awaited<ReturnType<typeof detachedCommandOriginal>>, error?: unknown) {
+    if (msg.type === 'getDetachedReceipt' && !receipt) return;
+    const key = typeof msg.operationId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(msg.operationId)
+      ? 'detached:' + msg.operationId : undefined;
+    setImmediate(() => {
+      try {
+        const api = require('./hubShadow') as typeof import('./hubShadow');
+        const observer = api.hubShadow();
+        if (!observer) { console.warn('[hub-shadow] shadow_no_hub_configured', key ?? ''); return; }
+        if (msg.type === 'sendWhenIdle') { observer.skipAttempt('shadow_queued_outside_cohort', key); return; }
+        if (msg.type === 'getDetachedReceipt' && receipt) {
+          observer.afterLookup(receipt.operationId, receipt, evidence.identity);
+          return;
+        }
+        const outcome = receipt ? api.outcomeOfReceipt(receipt) : error instanceof Error ? api.outcomeOfError(error.message) : undefined;
+        if (outcome && evidence.caller && evidence.digest && evidence.identity && (receipt || evidence.claimed)) {
+          const terminal = evidence.terminal && receipt?.turnId === evidence.terminal.turnId ? evidence.terminal.outcome : undefined;
+          observer.observeSend({ operationId: msg.operationId as string, company: 'scub111g', sessionId: msg.sessionId as string,
+            callerKey: evidence.caller, text: msg.text as string, expectedMode: msg.expectedMode as string,
+            binding: evidence.identity, digest: evidence.digest, ...outcome, ...(terminal && { terminalOutcome: terminal }) });
+        } else {
+          const reason = error instanceof Error ? error.message : '';
+          observer.skipAttempt(reason === 'invalid_detached_request' || reason === 'invalid_detached_text' || reason === 'detached_binding_changed'
+            ? 'shadow_invalid_or_stale_input' : outcome ? 'shadow_unproven_refusal' : 'shadow_unmapped_result', key);
+        }
+      } catch {
+        console.warn('[hub-shadow] shadow_observer_unavailable', key ?? '');
+      }
+    });
+  }
+  try {
+    const receipt = await detachedCommandOriginal(store, msg, init, reserved, evidence);
+    publish(receipt);
+    return receipt;
+  } catch (error) {
+    publish(undefined, error);
+    throw error;
+  }
+}
+
+interface DetachedShadowEvidence {
+  identity?: string; caller?: string; digest?: string; claimed?: boolean;
+  terminal?: { turnId: string; outcome: string };
+}
+
+async function detachedCommandOriginal(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void, reserved: (id: string) => boolean,
+  shadow?: DetachedShadowEvidence) {
   const receipts = detachedReceipts(store.file);
   if (!receipts) throw Error('detached_owner_unavailable');
   const lookup = msg.type === 'getDetachedReceipt';
@@ -81,6 +142,7 @@ export async function detachedCommand(store: AgentGraph, msg: Record<string, unk
   }
   const selected = authority();
   const { binding, storeId, grant, revision, identity } = selected;
+  if (shadow) { shadow.identity = identity; shadow.caller = owner; }
   const readReceipt = (digest?: string) => {
     if (authority().identity !== identity) throw Error('agent_forbidden');
     const receipt = receipts.lookup(operationId as string, identity, digest);
@@ -104,6 +166,7 @@ export async function detachedCommand(store: AgentGraph, msg: Record<string, unk
     !msg.observedGrants.includes(grant) || !Number.isSafeInteger(msg.expectedRevision) ||
     !['edit', 'plan', 'full-access'].includes(String(msg.expectedMode))) throw Error('detached_binding_changed');
   const digest = hash([queued ? 'when-idle' : 'send', msg.text, storeId, grant, msg.expectedRevision, msg.expectedMode, binding.model, binding.effort]);
+  if (shadow) shadow.digest = digest;
   if (msg.expectedRevision !== revision || msg.expectedMode !== mode) {
     try { return readReceipt(digest); } catch { throw Error('detached_binding_changed'); }
   }
@@ -121,8 +184,9 @@ export async function detachedCommand(store: AgentGraph, msg: Record<string, unk
     return result;
   }
   if (!receipts.claim(operationId, sessionId, identity, digest, revision)) return readReceipt(digest);
+  if (shadow) shadow.claimed = true;
 
-  await dispatch(receipts, operationId, sessionId, text, mode, caller, init, reserved, selected, authority);
+  await dispatch(receipts, operationId, sessionId, text, mode, caller, init, reserved, selected, authority, undefined, shadow);
   return readReceipt(digest);
 }
 
@@ -137,7 +201,8 @@ function workerReady(state: SessionState, sessionId: string, binding: Authority[
 }
 
 async function dispatch(receipts: DetachedReceipts, operationId: string, sessionId: string, text: string, mode: 'edit' | 'plan' | 'full-access',
-  caller: SessionState, init: Init, reserved: Reserved, selected: Authority, authority: () => Authority, queueStore?: AgentGraph) {
+  caller: SessionState, init: Init, reserved: Reserved, selected: Authority, authority: () => Authority, queueStore?: AgentGraph,
+  shadow?: DetachedShadowEvidence) {
   const { binding, revision, identity } = selected;
   const queued = !!queueStore;
   let prepared = true;
@@ -187,7 +252,11 @@ async function dispatch(receipts: DetachedReceipts, operationId: string, session
       },
       detached: {
         accepted: id => receipts.accepted(operationId, id),
-        terminal: (id, outcome) => receipts.terminal(operationId, id, outcome),
+        terminal: (id, outcome) => {
+          const saved = receipts.terminal(operationId, id, outcome);
+          if (shadow) shadow.terminal = { turnId: id, outcome };
+          return saved;
+        },
       },
     });
   } finally {

@@ -7,7 +7,7 @@ import {
   sealRequest, sendLine, serverMac, sessionKeys, verifyEvent, verifyReply,
   type SessionKeys, type WireContext, type WireEvent, type WireReply,
 } from './hubWire';
-import { HubUnavailable, type HubAdmissionReply, type HubAdmissionRequest, type HubClient, type HubDecision, type HubFact } from './hubInterlock';
+import { HubUnavailable, type HubAdmissionReply, type HubAdmissionRequest, type HubClient, type HubDecision, type HubDecisionContext, type HubFact } from './hubInterlock';
 import type { ServiceKeyProvider } from './hubPeerKeys';
 
 // Argus's client for the Hub daemon, role `argus-service` (design "Channels and authentication", "Failure semantics").
@@ -175,26 +175,99 @@ export class HubServiceClient {
   }
 }
 
-/** What the lookup of an operation returns: the Hub's disposition for a key, used after a lost reply. */
-export interface HubDisposition { operationKey: string; state: 'unknown-key' | 'refused' | 'authorized' | 'abandoned' | 'admitted' | 'terminal'; nativeTurn?: string; outcome?: string }
-/** The calls the adapter needs beyond the interlock's three. */
+/** What the lookup of an operation returns: the Hub's disposition for a key (the Hub never answers `refused`). */
+export interface HubDisposition { operationKey: string; state: 'unknown-key' | 'authorized' | 'abandoned' | 'admitted' | 'terminal'; version?: number; nativeTurn?: string; outcome?: string }
 export interface HubLookup { lookup(operationKey: string): Promise<HubDisposition> }
-export type HubServiceApi = HubClient & HubLookup;
+
+/** `team.projection`: the super and every team's bindings with approved selection (design M2b `getAgentGraph`). */
+export interface ProjectedBinding {
+  sessionId: string; bindingGeneration: number; mode: string;
+  selection: { providerId: string; model: string; effort: string; thinking: boolean };
+  node: { team?: string; nodeKey: string; role: 'super' | 'work' | 'review'; workspace: string; focus?: string; parent?: string };
+}
+export interface HubProjection {
+  company: string; super: ProjectedBinding | null;
+  teams: { obligationId: string; alias: string; state: string; supervisor: string; bindings: ProjectedBinding[] }[]; omitted: string[];
+}
+export interface HubProjectionApi { projection(): Promise<HubProjection> }
+
+/** `shadow.observe`: what Argus did for a detached send. A retry resends these fields byte for byte. */
+export interface ShadowObserveArgs {
+  company: string; operationKey: string; digest: string; identityKey: string; bindingGeneration: number; callerKey: string;
+  expectedMode?: string; argus: { outcome: 'admitted' | 'refused' | 'unknown'; code?: string };
+}
+export interface ShadowObserveReply { recorded: boolean; updated?: boolean; would: string; wouldCode: string | null; difference: string }
+export interface HubShadowApi extends HubProjectionApi {
+  observe(args: ShadowObserveArgs): Promise<ShadowObserveReply>;
+  /** The end of an observed, admitted send: only a terminal or abandoned fact releases the Hub's shadow occupancy. */
+  report(fact: HubFact): Promise<void>;
+}
+export type HubServiceApi = HubClient & HubLookup & HubShadowApi;
+
+// --- request shapes. The Hub validates every request with a strict schema (extra or missing fields are refused as
+// `invalid_arguments`), so each shape is built here, in one place, and a conformance test runs them through the Hub's
+// own schemas. Hub refusal codes carry no `hub_` prefix; local refusals do.
+export const HUB_UNSUPPORTED = 'hub_request_unsupported';
+const bounded = (value: string | undefined, max: number): string | undefined => value === undefined ? undefined : value.slice(0, max) || undefined;
+
+/** Undefined when Argus cannot state this request in the Hub's terms (the generic path has no caller session). */
+export function admitArgs(company: string, request: HubAdmissionRequest): Record<string, unknown> | undefined {
+  if (request.principal !== 'agent' || !request.callerKey || request.bindingGeneration === undefined) return undefined;
+  return { company, operationKey: request.operationKey, digest: request.digest, identityKey: request.identityKey,
+    bindingGeneration: request.bindingGeneration, principal: 'agent', kind: 'start', callerKey: request.callerKey,
+    ...(request.expectedMode !== undefined && { expectedMode: request.expectedMode }),
+    ...(request.launchId !== undefined && { launchId: request.launchId }) };
+}
+export function decideArgs(company: string, transitionId: string, decision: 'commit' | 'abort', expectedGeneration: number | undefined,
+  context: HubDecisionContext): Record<string, unknown> {
+  return { company, transitionId, decision, kind: 'import', identityKey: context.identityKey,
+    ...(expectedGeneration !== undefined && { expectedGeneration }) };
+}
+export function reportArgs(company: string, fact: HubFact): Record<string, unknown> {
+  return { company, operationKey: fact.operationKey, state: fact.state, version: fact.version,
+    ...(fact.nativeTurn !== undefined && { nativeTurn: bounded(fact.nativeTurn, 200) }),
+    ...(fact.outcome !== undefined && { outcome: bounded(fact.outcome, 80) }) };
+}
+export const lookupArgs = (company: string, operationKey: string): Record<string, unknown> => ({ company, operationKey });
+export const projectionArgs = (company: string): Record<string, unknown> => ({ company });
+
+/** Hub refusals that commit nothing and mean the call itself is wrong or switched off: logged apart from decisions. */
+export const DEFINITE_CALL_REFUSALS = ['unknown_method', 'invalid_arguments'];
+export interface ServiceHubOptions {
+  company: string;
+  /** Called for a definite call refusal (`unknown_method`, `invalid_arguments`) with the method that drew it. */
+  onCallRefusal?: (code: string, method: string) => void;
+}
 
 /**
- * The interlock's `HubClient` over the service channel. Method names `admit`, `decide`, `report` and `lookup` are
- * Argus's proposal: the daemon answers `unknown_method` until M2 defines them. A refusal reply on `admit` is a
- * definite refusal; everything else keeps the error classes above.
+ * The interlock's `HubClient` and the shadow and lookup calls over the service channel, in the Hub's M2 contract.
+ * A refusal on `admit` is a definite refusal; everything else keeps the error classes above.
  */
-export function serviceHub(client: Pick<HubServiceClient, 'call'>): HubServiceApi {
+export function serviceHub(client: Pick<HubServiceClient, 'call'>, options: ServiceHubOptions): HubServiceApi {
+  const { company } = options;
+  const call = async (method: string, args: unknown): Promise<unknown> => {
+    try { return await client.call(method, args); }
+    catch (error) {
+      if (error instanceof HubRefusal && DEFINITE_CALL_REFUSALS.includes(error.code)) options.onCallRefusal?.(error.code, method);
+      throw error;
+    }
+  };
   return {
     async admit(request: HubAdmissionRequest): Promise<HubAdmissionReply> {
-      try { return await client.call('admit', request) as HubAdmissionReply; }
+      const args = admitArgs(company, request);
+      // Nothing is sent: the Hub's admission knows only the agent principal with a caller session.
+      if (!args) return { result: 'refused', code: HUB_UNSUPPORTED };
+      try { return await call('admit', args) as HubAdmissionReply; }
       catch (error) { if (error instanceof HubRefusal) return { result: 'refused', code: error.code }; throw error; }
     },
-    decide: async (transitionId, decision, expectedGeneration) =>
-      await client.call('decide', { transitionId, decision, expectedGeneration }) as HubDecision,
-    report: async (fact: HubFact) => { await client.call('report', fact); },
-    lookup: async operationKey => await client.call('lookup', { operationKey }) as HubDisposition,
+    decide: async (transitionId, decision, expectedGeneration, context) => {
+      // The M2 Hub decides imports only; any other transition stays pending, like a lost reply.
+      if (!context || context.kind !== 'import') throw new HubRefusal(HUB_UNSUPPORTED, 'The Hub decides imports only');
+      return await call('decide', decideArgs(company, transitionId, decision, expectedGeneration, context)) as HubDecision;
+    },
+    report: async (fact: HubFact) => { await call('report', reportArgs(company, fact)); },
+    lookup: async operationKey => await call('lookup', lookupArgs(company, operationKey)) as HubDisposition,
+    projection: async () => await call('team.projection', projectionArgs(company)) as HubProjection,
+    observe: async args => await call('shadow.observe', args) as ShadowObserveReply,
   };
 }

@@ -1,0 +1,47 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const { setTimeout: sleep } = require('node:timers/promises');
+require('./detached-rpc.cjs');
+
+const root = path.dirname(process.env.ARGUS_GRAPH_DB);
+const fault = process.env.ARGUS_TEST_SHADOW_FAULT;
+const log = console.warn;
+console.warn = (...args) => {
+  if (String(args[0]).startsWith('[hub-shadow]')) process.send({ type: 'shadowLog', text: args.join(' ') });
+  else log(...args);
+};
+
+const keys = require('../../out/backend/hubPeerKeys');
+const key = Buffer.from(process.env.ARGUS_TEST_SHADOW_KEY, 'hex');
+assert.equal(key.length, 32);
+keys.vaultServiceKey = async () => key;
+const { HubServiceClient, HubOutcomeUnknown } = require('../../out/backend/hubService');
+const call = HubServiceClient.prototype.call;
+const lost = new Set();
+HubServiceClient.prototype.call = async function(method, args, timeout) {
+  process.send({ type: 'shadowCall', method, args });
+  if (method === 'team.projection') {
+    const deadline = Date.now() + 5000;
+    while (fs.existsSync(path.join(root, 'hold-projection'))) {
+      assert.ok(Date.now() < deadline);
+      await sleep(5);
+    }
+  }
+  const reply = await call.call(this, method, args, timeout);
+  process.send({ type: 'shadowReply', method, args, reply });
+  if (fault === 'lost-replies' && ['shadow.observe', 'report'].includes(method) && !lost.has(method)) {
+    lost.add(method);
+    this.close();
+    throw new HubOutcomeUnknown();
+  }
+  return reply;
+};
+if (fault === 'import') {
+  const load = Module._load;
+  Module._load = function(request, parent, ...args) {
+    if (request === './hubShadow' && parent.filename.endsWith(path.join('backend', 'detachedSend.js'))) throw Error('Fixture observer load failure');
+    return load.call(this, request, parent, ...args);
+  };
+}

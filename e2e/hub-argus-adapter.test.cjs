@@ -133,7 +133,7 @@ test('getAgentGraph projects mode, focus, thinking, provider, session and parent
   assert.deepEqual(work, { role: 'work', providerId: 'codex', model: 'm-1', effort: 'medium', mode: 'edit', thinking: true, workspace: 'D:/w/work',
     sessionId: WORK, revision: 1, focus: 'implementation', parent: 'super' });
   const bare = fixture({ workMode: null });
-  const projected = bare.adapter.agentGraph();
+  const projected = await bare.adapter.agentGraph();
   assert.ok(!('work' in (projected.scopes.find(s => s.goal === 'task-1').workers)), 'omitted, not defaulted');
   assert.deepEqual(projected.omitted, [{ key: 'work', reason: 'hub_mode_missing' }]);
   assert.ok(!JSON.stringify(projected).includes('full-access') || projected.supers.length === 1);

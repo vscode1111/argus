@@ -10,9 +10,13 @@ const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: st
 export const DURABLE_LEDGER_PRAGMAS = 'PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL';
 
 /** Opens the file for one action and always closes it, so no handle outlives the call. */
-export function withDurableLedger<T>(file: string, action: (db: Database) => T): T {
+export function withDurableLedger<T>(file: string, action: (db: Database) => T, { failFast = false } = {}): T {
   const db = new DatabaseSync(file);
-  try { db.exec(DURABLE_LEDGER_PRAGMAS); return action(db); } finally { db.close(); }
+  try {
+    db.exec(DURABLE_LEDGER_PRAGMAS);
+    if (failFast) db.exec('PRAGMA busy_timeout=0');
+    return action(db);
+  } finally { db.close(); }
 }
 
 /** BEGIN IMMEDIATE takes the write lock up front: every read in `action` is current. */

@@ -9,11 +9,18 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function privateQuestionServer(options = {}) {
   const root = path.resolve(__dirname, '../..'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-wire-'));
   const discovery = path.join(dir, 'daemon.json'), config = path.join(dir, 'settings.json');
-  fs.writeFileSync(config, JSON.stringify({ defaultProvider: 'claude', watchdogEnabled: false, errorRetryEnabled: false }));
+  fs.writeFileSync(config, JSON.stringify({ defaultProvider: 'claude', watchdogEnabled: false, errorRetryEnabled: false,
+    ...(options.shadow && !options.shadow.off && { hubShadow: true }) }));
   const env = { ...process.env, ARGUS_CONFIG: config, ARGUS_AUTH_FILE: path.join(dir, 'auth.json'),
     ARGUS_STATS_FILE: path.join(dir, 'stats.jsonl'), ARGUS_STATS_DB: path.join(dir, 'stats.sqlite'), ARGUS_GRAPH_DB: options.graphFile || path.join(dir, 'graph.sqlite'), ARGUS_TEST_RUNTIME_HOME: dir,
     ARGUS_DAEMON_FILE: discovery, ARGUS_ORCHESTRATOR_RUNS: path.join(dir, 'runs'), ARGUS_ENTRY_GRACE_MS: String(options.entryGraceMs ?? 100) };
   env.ARGUS_TEST_DETACHED_OWNER = options.detachedOwner ? '1' : '0';
+  if (options.shadow) {
+    env.ARGUS_HUB_DATA = options.shadow.data || path.join(dir, 'absent-hub');
+    env.ARGUS_HUB_SHADOW_DB = path.join(dir, 'shadow.sqlite');
+    env.ARGUS_TEST_SHADOW_KEY = options.shadow.key.toString('hex');
+    env.ARGUS_TEST_SHADOW_FAULT = options.shadow.fault || '';
+  }
   env.ARGUS_MANAGED_APPROVALS = options.managedApprovals ? '1' : '0';
   if (options.approvalCommand) env.ARGUS_TEST_APPROVAL_COMMAND = options.approvalCommand;
   else delete env.ARGUS_TEST_APPROVAL_COMMAND;

@@ -1,3 +1,4 @@
+import { latchHubShadowSwitch } from './hubShadowSwitch';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ARGUS_DIR, LEGACY_ARGUS_DIR, migrateLegacyFile } from './paths';
@@ -151,6 +152,8 @@ export function readConfig(failClosedForVpn = false): ArgusConfig {
     }
     if (cachedConfig) return cachedConfig;
     return { ...DEFAULT_CONFIG };
+  } finally {
+    latchHubShadowSwitch(cachedConfig);
   }
 }
 

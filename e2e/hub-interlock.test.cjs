@@ -382,6 +382,19 @@ test('scheduler: a report refused while the Hub was unavailable is not replayed 
   assert.deepEqual([admits.length, parent.turnStarts(), delivery.stats().reports], [1, 0, 0], 'recovery replayed the refused report');
 });
 
+// M2b: an `existing` admission reply is the Hub's answer for a key it already holds; it never authorizes the start.
+test('scheduler: an existing admission reply refuses the report and is not replayed as authorized', async t => {
+  const admits = [];
+  const client = { admit: async request => { admits.push(request); return { result: 'existing', operationKey: request.operationKey, state: 'terminal', version: 2, outcome: 'success' }; },
+    decide: () => Promise.reject(new HubUnavailable()), report: async () => {} };
+  const env = parentDelivery(t, client), { parent, child, delivery } = env;
+  delivery.observe(child, { type: 'done' });
+  await delivery.flush();
+  assert.equal(admits.length, 1);
+  assert.equal(parent.turnStarts(), 0, 'an existing reply authorized a start');
+  assert.equal(env.store.journal(admits[0].operationKey).outcome, 'refused:hub_operation_existing');
+});
+
 // Round 3 follow-up: the refusal of one report must not take the event that arrived during its send.
 test('scheduler: a refusal retires only its report; an event received during the send is delivered once, alone', async t => {
   const admits = [], replies = [];

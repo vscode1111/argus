@@ -3,7 +3,7 @@ import {
   HubUnavailable, type ControlClient, type ControlDecision, type HubAdmissionReply, type HubAdmissionRequest, type HubFact,
 } from './hubInterlock';
 import type { HubInterlockStore, JournalOwner, JournalRecord, ManagedNode } from './hubInterlockStore';
-import type { HubDisposition, HubLookup } from './hubService';
+import type { HubDisposition, HubLookup, HubProjectionApi, ProjectedBinding } from './hubService';
 
 // M2b adapter for a migrated company, S3a scope (design "Controller and proxy compatibility"). It maps the controller's
 // messages onto identity records and the Hub's admission, and refuses what only S3b may do. It is a module with
@@ -33,7 +33,7 @@ export interface AdapterDeps {
   hub: {
     admit(request: HubAdmissionRequest): Promise<HubAdmissionReply>;
     report(fact: HubFact): Promise<void>;
-  } & HubLookup;
+  } & HubLookup & Partial<HubProjectionApi>;
   /** The caller's session from `agentToken`, or undefined when the token names no live session. */
   resolveCaller: (agentToken: unknown) => string | undefined;
   /** The named pilot supervisor of the company, recorded at cutover (design S3a). */
@@ -65,6 +65,18 @@ export function receiptOf(operationId: string, record: JournalRecord): Receipt {
       : { ...base, status: 'terminal', ...(record.outcome && { outcome: record.outcome }) };
   }
 }
+interface GraphView { storeId: string; company: string; supers: { key: string; sessionId: string }[];
+  scopes: { goal: string; workers: Record<string, Record<string, unknown>> }[]; omitted: { key: string; reason: string }[] }
+/** The Hub's disposition for a key it already holds, in the receipt vocabulary. */
+export function receiptOfDisposition(operationId: string, disposition: { state: string; nativeTurn?: string; outcome?: string }): Receipt {
+  const base = { operationId, ...(disposition.nativeTurn && { turnId: disposition.nativeTurn }) };
+  switch (disposition.state) {
+    case 'admitted': return { ...base, status: 'admitted' };
+    case 'terminal': return { ...base, status: 'terminal', ...(disposition.outcome && { outcome: disposition.outcome }) };
+    case 'abandoned': return { ...base, status: 'refused', outcome: disposition.outcome ?? 'abandoned' };
+    default: return { ...base, status: 'dispatch-unknown' };
+  }
+}
 const operationKeyOf = (operationId: string): string => 'op:' + createHash('sha256').update(`detached:${operationId}`).digest('hex').slice(0, 48);
 const hash = (...parts: unknown[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
@@ -83,12 +95,26 @@ export class HubAdapter {
   }
 
   /**
-   * Projection from identity records, in the snapshot's own terms: team alias as goal, node key, role, provider,
-   * model, effort, mode, focus, thinking, session and workspace. A binding without a stored approved mode, selection
+   * The graph in the snapshot's own terms: team alias as goal, node key, role, provider, model, effort, mode, focus,
+   * thinking, session and workspace. With a Hub `team.projection` available it is the source, so the controller sees
+   * what the Hub holds; otherwise the local identity records are. A binding without a stored approved mode, selection
    * or generation is listed under `omitted` and never defaulted to full access.
    */
-  agentGraph(): { storeId: string; company: string; supers: { key: string; sessionId: string }[];
-    scopes: { goal: string; workers: Record<string, Record<string, unknown>> }[]; omitted: { key: string; reason: string }[] } {
+  async agentGraph(): Promise<GraphView> {
+    if (!this.deps.hub.projection) return this.localGraph();
+    let projection: Awaited<ReturnType<HubProjectionApi['projection']>>;
+    try { projection = await this.withTimeout(this.deps.hub.projection()); }
+    catch { throw new AdapterError('hub_unavailable', 'Hub unavailable: the team graph cannot be read'); }
+    const worker = (b: ProjectedBinding) => ({ role: b.node.role, providerId: b.selection.providerId, model: b.selection.model,
+      effort: b.selection.effort, mode: b.mode, thinking: b.selection.thinking, workspace: b.node.workspace, sessionId: b.sessionId,
+      revision: b.bindingGeneration, ...(b.node.focus && { focus: b.node.focus }), ...(b.node.parent && { parent: b.node.parent }) });
+    return { storeId: this.authorityId(), company: projection.company,
+      supers: projection.super ? [{ key: projection.super.node.nodeKey, sessionId: projection.super.sessionId }] : [],
+      scopes: projection.teams.map(team => ({ goal: team.alias,
+        workers: Object.fromEntries(team.bindings.map(b => [b.node.nodeKey, worker(b)])) })),
+      omitted: projection.omitted.map(key => ({ key, reason: 'hub_omitted' })) };
+  }
+  private localGraph(): GraphView {
     const nodes = this.deps.store.companyNodes(this.deps.company);
     const scopes = new Map<string, Record<string, Record<string, unknown>>>();
     const supers: { key: string; sessionId: string }[] = [];
@@ -133,7 +159,7 @@ export class HubAdapter {
 
   async sendDetached(msg: Record<string, unknown>): Promise<Receipt> {
     const { operationId, sessionId } = this.checkFields(msg, false);
-    const { target } = this.authorize(msg, sessionId);
+    const { caller, target } = this.authorize(msg, sessionId);
     const { identity } = target;
     // The approved mode is stored with the binding or the send is refused: no default exists (design M2b `getAgentGraph`).
     if (!identity.mode) throw new AdapterError('hub_mode_missing', 'This binding has no stored approved mode');
@@ -151,13 +177,13 @@ export class HubAdapter {
     if (msg.expectedStoreId !== this.authorityId() || msg.expectedRevision !== identity.bindingGeneration || msg.expectedMode !== identity.mode) {
       throw new AdapterError('detached_binding_changed');
     }
-    return this.run(operationId, opKey, digest, text, target);
+    return this.run(operationId, opKey, digest, text, target, caller.identity.key);
   }
   private repeat(operationId: string, record: JournalRecord, digest: string): Receipt {
     if (record.digest !== digest) throw new AdapterError('hub_idempotency_conflict', 'This operation ID was used for different input');
     return receiptOf(operationId, record);
   }
-  private async run(operationId: string, opKey: string, digest: string, text: string, target: ManagedNode): Promise<Receipt> {
+  private async run(operationId: string, opKey: string, digest: string, text: string, target: ManagedNode, callerKey: string): Promise<Receipt> {
     const { store, hub } = this.deps;
     const { identity } = target;
     // Captured before the first Hub call (design "Cancellation generation"): a Stop during admission must fence this start.
@@ -170,13 +196,18 @@ export class HubAdapter {
     let reply: HubAdmissionReply | undefined;
     try {
       reply = await this.withTimeout(hub.admit({ operationKey: opKey, digest, identityKey: identity.key, company: this.deps.company,
-        bindingGeneration: identity.bindingGeneration, principal: 'agent', kind: 'start' }));
+        bindingGeneration: identity.bindingGeneration, principal: 'agent', kind: 'start', callerKey, expectedMode: identity.mode }));
     } catch (error) {
       // Never reached the Hub: a definite non-delivery. Anything else may have committed there: unknown, nothing is written.
       if (error instanceof HubUnavailable) store.markRefused(opKey, 'hub_unavailable'); else store.markUnknown(opKey);
       return receiptOf(operationId, store.journal(opKey)!);
     }
     if (reply.result === 'refused') { store.markRefused(opKey, reply.code); return receiptOf(operationId, store.journal(opKey)!); }
+    if (reply.result === 'existing') {
+      // The Hub already holds this key (its journal outlived ours). Its disposition is the answer; nothing is written here.
+      store.markRefused(opKey, 'hub_operation_existing');
+      return receiptOfDisposition(operationId, reply);
+    }
     if (reply.operationKey !== opKey || reply.bindingGeneration !== identity.bindingGeneration) {
       store.markAbandoned(opKey, 'hub_binding_changed'); this.fact({ operationKey: opKey, state: 'abandoned' });
       return receiptOf(operationId, store.journal(opKey)!);
@@ -256,7 +287,7 @@ export class HubAdapter {
     try {
       switch (type) {
         case 'getServerInfo': return { handled: true, reply: { agentGraph: this.serverInfo(baseInfo) } };
-        case 'getAgentGraph': return { handled: true, reply: this.agentGraph() };
+        case 'getAgentGraph': return { handled: true, reply: await this.agentGraph() };
         case 'sendDetached': return { handled: true, reply: await this.sendDetached(msg) };
         case 'getDetachedReceipt': return { handled: true, reply: await this.getDetachedReceipt(msg) };
         case 'stop': return { handled: true, reply: this.stop(msg, client) };
