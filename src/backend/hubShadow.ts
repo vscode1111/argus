@@ -154,7 +154,8 @@ export class HubShadow {
       const { store } = this.options;
       for (const key of [...this.terminalRetries]) this.track(this.persistTerminal(key));
       for (const row of store.due(8)) this.track(this.advance(row.opKey));
-      store.prune(Date.now() - 7 * 86_400_000);
+      // Retain a seven-day comparison and allow three weeks for reconciliation.
+      store.prune(Date.now() - 28 * 86_400_000);
     } catch { this.log({ code: 'shadow_sweep_failed' }); }
   }
 

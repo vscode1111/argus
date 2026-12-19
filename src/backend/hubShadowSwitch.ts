@@ -3,7 +3,9 @@
 // Latch the first ordinary config load. Detached commands only read the in-memory flag.
 let enabled: boolean | undefined;
 export function latchHubShadowSwitch(config: object | null): void {
-  enabled ??= (config as { hubShadow?: unknown } | null)?.hubShadow === true;
+  if (enabled !== undefined) return;
+  enabled = (config as { hubShadow?: unknown } | null)?.hubShadow === true;
+  console.warn(`[hub-shadow] shadow_effective ${enabled ? 'on' : 'off'}`);
 }
 export function hubShadowEnabled(): boolean { return enabled === true; }
 /** Tests only. */

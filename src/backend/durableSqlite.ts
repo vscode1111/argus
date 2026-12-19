@@ -13,8 +13,7 @@ export const DURABLE_LEDGER_PRAGMAS = 'PRAGMA foreign_keys=ON; PRAGMA busy_timeo
 export function withDurableLedger<T>(file: string, action: (db: Database) => T, { failFast = false } = {}): T {
   const db = new DatabaseSync(file);
   try {
-    db.exec(DURABLE_LEDGER_PRAGMAS);
-    if (failFast) db.exec('PRAGMA busy_timeout=0');
+    db.exec(failFast ? 'PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0; PRAGMA synchronous=FULL' : DURABLE_LEDGER_PRAGMAS);
     return action(db);
   } finally { db.close(); }
 }

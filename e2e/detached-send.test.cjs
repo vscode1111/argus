@@ -1053,6 +1053,25 @@ for (const fault of ['off', 'import', 'store', 'down']) {
   });
 }
 
+test('M2b shadow exclusive setup lock keeps detached send and lookup responsive', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { HubShadowStore } = require('../out/backend/hubShadowStore');
+  const { server, parent, request, operation } = await fixture(t, true, undefined, true, 'claude',
+    { key: randomBytes(32), fault: 'down' });
+  const shadowFile = path.join(server.dir, 'shadow.sqlite');
+  new HubShadowStore(shadowFile);
+  const db = new DatabaseSync(shadowFile);
+  try {
+    db.exec('BEGIN EXCLUSIVE');
+    const send = { ...operation, type: 'sendDetached', text: 'Hold inventory' };
+    assertLegacyAdmission(await request(parent, send), operation);
+    const lookup = await request(parent, { ...operation, type: 'getDetachedReceipt' });
+    assert.equal(lookup.receipt.status, 'admitted');
+    assert.equal(writes(server), 1);
+    await until(() => server.spawns.some(f => f.type === 'shadowLog' && f.text.includes('shadow_observer_unavailable')));
+  } finally { db.close(); }
+});
+
 const pinnedHubRelease = '2026-12-18t21-47-16-789z-98af7819';
 test('M2b exact Hub release records real detached sends, replays, occupancy, and skips', {
   skip: !process.env.HUB_RELEASE_DIR && 'Set HUB_RELEASE_DIR to the pinned release dist/src',
@@ -1079,6 +1098,7 @@ test('M2b exact Hub release records real detached sends, replays, occupancy, and
   daemon = await startDaemon({ data, ledgerPath, port: 0, registry: () => ['scub111g'], keys: async () => key });
   const { server, request, parent, client, operation, owner, registerWorker } = await fixture(t, true, undefined, true, 'claude',
     { data, key, fault: 'lost-replies' });
+  assert.equal(server.spawns.filter(f => f.type === 'shadowLog' && f.text.includes('shadow_effective on')).length, 1);
   const company = operation.company;
   const graph = readArgusGraph(path.join(server.dir, 'graph.sqlite'));
   graph.supers.set(company, owner);
@@ -1148,7 +1168,8 @@ test('M2b exact Hub release records real detached sends, replays, occupancy, and
     expectedRevision: snapshot.scopes.find(s => s.goal === missingGoal.goal).revision,
     observedGrants: snapshot.edges.filter(e => e.to === missingId).map(e => e.grantId) };
   assertLegacyAdmission(await request(parent, missing), missing);
-  await until(() => shadowCoverage(server).some(r => r.disposition === 'shadow_no_binding'));
+  await until(() => server.spawns.some(f => f.type === 'shadowSkipCommitted'
+    && f.reason === 'shadow_no_binding' && f.key === 'detached:' + missing.operationId));
   const report = operations.shadowReport(company);
   assert.deepEqual([report.observed, report.matching, report.unexplained], [3, 3, 0]);
   assert.deepEqual(shadowCoverage(server), [
@@ -2140,6 +2161,7 @@ test('A3 review four blocked heads leave a slot for the fifth target', async t =
     assert.equal(response.receipt?.status, 'queued', JSON.stringify(response));
   }
   await until(() => queueState(server, assignments[4].operationId)?.state === 'dispatched');
+  await until(() => writes(server) === 1);
   assert.equal(writes(server), 1);
   for (const assignment of assignments.slice(0, 4)) {
     assert.equal(queueState(server, assignment.operationId).state, 'queued');

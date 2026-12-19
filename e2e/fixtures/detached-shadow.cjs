@@ -18,6 +18,13 @@ const key = Buffer.from(process.env.ARGUS_TEST_SHADOW_KEY, 'hex');
 assert.equal(key.length, 32);
 keys.vaultServiceKey = async () => key;
 const { HubServiceClient, HubOutcomeUnknown } = require('../../out/backend/hubService');
+const { HubShadowStore } = require('../../out/backend/hubShadowStore');
+const recordSkip = HubShadowStore.prototype.recordSkip;
+HubShadowStore.prototype.recordSkip = function(reason, key) {
+  const result = recordSkip.call(this, reason, key);
+  process.send({ type: 'shadowSkipCommitted', reason, key });
+  return result;
+};
 const call = HubServiceClient.prototype.call;
 const lost = new Set();
 HubServiceClient.prototype.call = async function(method, args, timeout) {

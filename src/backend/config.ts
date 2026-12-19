@@ -145,15 +145,16 @@ export function readConfig(failClosedForVpn = false): ArgusConfig {
     };
     cachedConfig = config;
     cachedMtime = mtime;
+    latchHubShadowSwitch(config);
     return config;
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') latchHubShadowSwitch(cachedConfig);
+    else console.warn('[hub-shadow] shadow_config_read_failed', (error as NodeJS.ErrnoException).code ?? 'invalid_config');
     if (failClosedForVpn && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
       return { ...(cachedConfig || DEFAULT_CONFIG), claudeVpnMode: 'unavailable', codexVpnMode: 'unavailable' };
     }
     if (cachedConfig) return cachedConfig;
     return { ...DEFAULT_CONFIG };
-  } finally {
-    latchHubShadowSwitch(cachedConfig);
   }
 }
 
