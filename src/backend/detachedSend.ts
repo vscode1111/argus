@@ -1,4 +1,5 @@
 import { detachedReceipts } from './detachedOwner';
+import { duringGraphAdmission, graphDraining } from './graphDrain';
 import { onAgentGraphChange, onNativeTerminal } from './agentGraphLive';
 import type { DetachedReceipts, IdleRow } from './detachedReceipt';
 import { createHash, randomUUID } from 'node:crypto';
@@ -429,6 +430,7 @@ class IdleQueue {
   }
 
   private drain(): void {
+    if (graphDraining()) return;
     try {
       const ledger = this.ledger();
       if (!ledger) return;
@@ -466,8 +468,8 @@ class IdleQueue {
           || live && (!workerReady(live, row.session, selected.binding, this.reserved)
             || live.runtime?.active || live.currentProc && !live.cliDone)) continue;
         this.dispatching.add(row.session);
-        void dispatch(ledger, row.operation, row.session, row.text, selected.binding.mode ?? 'full-access',
-          caller, this.init, this.reserved, selected, authority, this.store)
+        void duringGraphAdmission(() => dispatch(ledger, row.operation, row.session, row.text, selected.binding.mode ?? 'full-access',
+          caller, this.init, this.reserved, selected, authority, this.store))
           .catch(() => { /* The ledger determines whether another pre-write attempt is safe. */ })
           .finally(() => { this.dispatching.delete(row.session); });
       }

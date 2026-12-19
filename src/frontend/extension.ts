@@ -61,6 +61,7 @@ function logDaemon(msg: string): void {
 let lastDaemonSpawn = 0;
 let consecutiveFailures = 0;
 let warnedUser = false;
+let reportedGraphRefusal: string | undefined;
 
 function spawnDaemon(extensionPath: string, force: boolean): void {
   const daemonJs = path.join(extensionPath, 'out', 'backend', 'daemon.js');
@@ -80,15 +81,27 @@ function spawnDaemon(extensionPath: string, force: boolean): void {
       cwd: extensionPath,
       detached: true,
       windowsHide: true,
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
       env,
     });
-    // If the daemon exits within 2s it failed to bind (port in use). Reset the
-    // debounce so ensureDaemon() can try again on the next needWsUrl cycle.
+    let startup = '';
+    child.stderr?.setEncoding('utf8').on('data', chunk => { startup = (startup + chunk).slice(-4096); });
+    // 'close' follows stderr consumption, including fast startup refusals.
     const spawnedAt = Date.now();
-    child.once('exit', (code) => {
+    child.once('close', (code) => {
+      const refusal = /^ARGUS_GRAPH_STARTUP_REFUSAL ([a-z_]+)$/m.exec(startup)?.[1];
+      if (refusal) {
+        clearTimeout(verification);
+        logDaemon(`daemon refused graph startup (${refusal})`);
+        if (reportedGraphRefusal !== refusal) {
+          reportedGraphRefusal = refusal;
+          void vscode.window.showErrorMessage(`Argus graph startup refused: ${refusal}. Restore detached mode or restore the former graph family.`);
+        }
+        lastDaemonSpawn = 0;
+        return;
+      }
       if (Date.now() - spawnedAt < 2000) {
-        logDaemon(`daemon exited immediately (code ${code}) - port likely in use; resetting debounce`);
+        logDaemon(`daemon exited immediately (code ${code}); resetting debounce`);
         lastDaemonSpawn = 0;
       }
     });
@@ -98,7 +111,7 @@ function spawnDaemon(extensionPath: string, force: boolean): void {
     // than just trusting the discovery file it (should have) written - closes the
     // gap where isProcessAlive's pid heuristics misjudge staleness for any reason
     // and the extension retries forever with zero visible signal.
-    setTimeout(() => { void verifyDaemonUp(extensionPath); }, 4000);
+    const verification = setTimeout(() => { void verifyDaemonUp(extensionPath); }, 4000);
   } catch (err) {
     logDaemon(`failed to launch daemon process: ${err}`);
     onSpawnOutcome(extensionPath, false);
@@ -122,6 +135,7 @@ function onSpawnOutcome(extensionPath: string, success: boolean): void {
   if (success) {
     consecutiveFailures = 0;
     warnedUser = false;
+    reportedGraphRefusal = undefined;
     return;
   }
   consecutiveFailures++;

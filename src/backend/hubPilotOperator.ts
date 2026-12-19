@@ -6,6 +6,11 @@ import { graphEvidence, hubInterlock, hubInterlockEnabled, hubPilotService } fro
 import { hubShadowEnabled } from './hubShadowSwitch';
 import type { HubInterlockStore } from './hubInterlockStore';
 import type { ProjectedBinding } from './hubService';
+import { admissionsInFlight, fenceGraph, graphDraining, resumeGraph } from './graphDrain';
+import { graphFamilyOutstanding } from './graphFamily';
+import { pendingGraphDelivery, resumeGraphDelivery, scheduledRetry } from './agentDelivery';
+import { dirname, join } from 'node:path';
+import { CONFIG_PATH } from './config';
 
 const company = 'scub111g';
 const keyPattern = /^[0-9a-f]{64}$/;
@@ -14,6 +19,24 @@ const keyPattern = /^[0-9a-f]{64}$/;
 // key when starting the daemon. Consume it before the server can spawn a provider or helper.
 const ownerKey = process.env.ARGUS_S3A_OWNER_KEY;
 delete process.env.ARGUS_S3A_OWNER_KEY;
+
+export function runGraphDrainStatus() {
+  const states = listAgentStates();
+  const live = states.filter(state => state.pendingInputs || state.runtime?.active || state.currentProc && !state.cliDone
+    || state.pendingBgTasks.size || scheduledRetry(state) || state.pendingFollowUp || state.pendingFollowUpScheduled).length;
+  const approvals = states.filter(state => state.interaction).length;
+  const admitting = admissionsInFlight();
+  const notifications = pendingGraphDelivery();
+  try {
+    const home = dirname(CONFIG_PATH);
+    const outstanding = graphFamilyOutstanding(agentGraphPath(), process.env.ARGUS_HUB_INTERLOCK_DB || join(home, 'hub-interlock.sqlite'),
+      process.env.ARGUS_HUB_SHADOW_DB || join(home, 'hub-shadow.sqlite'));
+    return { fenced: graphDraining(), live, approvals, admitting, notifications, outstanding,
+      ready: graphDraining() && !live && !approvals && !admitting && !notifications && !Object.values(outstanding).some(Boolean) };
+  } catch {
+    return { fenced: graphDraining(), live, approvals, admitting, notifications, ready: false, error: 'graph_family_unreadable' };
+  }
+}
 
 function status(store?: HubInterlockStore) {
   return {
@@ -52,6 +75,15 @@ export function createHubPilotOperator() {
       return fail('hub_pilot_owner_required');
     }
     const { action, sessionId, bindingGeneration } = request;
+    if (action === 'drain' || action === 'resume-graph') {
+      if (mutating) return fail('hub_pilot_operator_busy');
+      try {
+        if (action === 'resume-graph') { resumeGraph(); resumeGraphDelivery(); return { ok: true }; }
+        fenceGraph();
+        const graphDrain = runGraphDrainStatus();
+        return graphDrain.ready ? { ok: true, graphDrain } : fail('graph_window_outstanding', { graphDrain });
+      } catch { return fail('graph_window_marker_unavailable'); }
+    }
     if (action !== 'status' && action !== 'freeze' && action !== 'hub' && action !== 'legacy'
       && action !== 'import' && action !== 'release') return fail('hub_pilot_invalid_request');
     if ((action === 'import' || action === 'release')
@@ -60,6 +92,7 @@ export function createHubPilotOperator() {
       return fail('hub_pilot_invalid_request');
     }
     if (mutating && action !== 'status') return fail('hub_pilot_operator_busy');
+    if (action !== 'status' && graphDraining()) return fail('graph_window_draining');
     if (action !== 'status') mutating = true;
     try {
       const store = hubInterlockEnabled() ? hubInterlock().store : undefined;

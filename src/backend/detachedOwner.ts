@@ -31,6 +31,12 @@ export function bindDetachedOwner(lease: GraphRuntimeLease): { release: () => vo
   let graphNotEmpty = false;
   lease.protect((graph, lockFile) => {
     const sealed = graph.prepare("SELECT 1 FROM sqlite_schema WHERE name='detached_owner'").get();
+    if (sealed) {
+      const metadata = graph.prepare("SELECT 1 FROM sqlite_schema WHERE name='graph_meta'").get();
+      if (!metadata || !graph.prepare('SELECT 1 FROM graph_meta WHERE singleton=1 AND schema_version>=2').get()) {
+        throw Error('graph_schema_unsupported');
+      }
+    }
     if (!sealed && graph.prepare("SELECT 1 FROM sqlite_schema WHERE name <> 'graph_runtime_mode'").get()) {
       graphNotEmpty = true;
       return false;

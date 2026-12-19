@@ -1,4 +1,5 @@
 import type { AgentProvider, AgentSession, SendAdmission, TurnInput } from './types';
+import { duringGraphAdmission } from '../graphDrain';
 import { AdmissionCancelled, checkAdmission } from './types';
 import { handleSend, handleStop, handleToolAnswer } from './claudeExecution';
 import { clearClaudeQuestions } from './claudeQuestions';
@@ -51,7 +52,7 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
     get reconnectNeeded() { return !!ownership && disposed; },
     get active() { return !!state.currentProc && !state.cliDone; },
     get pid() { return state.currentProc?.pid; },
-    async send(input, admission) {
+    send(input, admission) { return duringGraphAdmission(async () => {
       if (ownership && disposed) throw new Error('Claude session is closed');
       // Off, the send runs exactly as before. On, a plain, legacy or fresh conversation runs it the
       // same way: routing is synchronous and so is the whole Claude write, so no identity check is
@@ -64,7 +65,7 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
         if (ownership && disposed) throw new Error('Claude session is closed');
         sendNow(route.input, admission, gate);
       } finally { gate.close(); }
-    },
+    }); },
     async stop() { handleStop(state, ownership); },
     respond(id, answers) { handleToolAnswer(state, { type: 'toolAnswer', id, answers }, ownership); },
     dispose() {

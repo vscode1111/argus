@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { duringGraphAdmission } from '../graphDrain';
 import { checkAdmission, AdmissionCancelled, type SendAdmission } from './types';
 import type { AgentProvider, AgentSession, AgentEvent, TurnInput, DeferredConfigurationRequest, DeferredConfigurationStatus, SessionControl } from './types';
 import type { SessionState } from '../sessionState';
@@ -470,7 +471,11 @@ export class CodexSession implements AgentSession {
     if (!this.closed) this.state.broadcast(JSON.stringify(event));
   }
 
-  async send(input: TurnInput, admission?: SendAdmission, hubGate?: HubWriteGate, handoff?: ConfigurationOperation): Promise<void> {
+  send(input: TurnInput, admission?: SendAdmission, hubGate?: HubWriteGate, handoff?: ConfigurationOperation): Promise<void> {
+    return duringGraphAdmission(() => this.sendTurn(input, admission, hubGate, handoff));
+  }
+
+  private async sendTurn(input: TurnInput, admission?: SendAdmission, hubGate?: HubWriteGate, handoff?: ConfigurationOperation): Promise<void> {
     // Off, the body below runs exactly as before. On, a plain, legacy or fresh conversation runs it
     // too, with one identity veto at the native frame; managed work runs it once admitted.
     let localVeto: (() => void) | undefined;

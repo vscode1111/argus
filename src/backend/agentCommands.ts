@@ -1,4 +1,5 @@
 import { detachedCommand, idleQueueStatus } from './detachedSend';
+import { duringGraphAdmission, requireGraphAdmission } from './graphDrain';
 import { hasApprovalHost, lookupManagedApproval } from './managedApproval';
 import { liveRelay } from './liveRelay';
 import { canonicalSessionId } from '../shared/sessionId';
@@ -288,6 +289,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
   try {
     if (typeof msg.requestId !== 'string' || !msg.requestId || msg.requestId.length > 128) throw Error('graph_invalid_request');
     if (relay) {
+      if (type !== 'cancelRelay') requireGraphAdmission();
       const service = liveRelay(store);
       if (strictTarget || !service) throw Error('graph_relay_unavailable');
       reply({ ok: true, relay: service.request(
@@ -305,8 +307,8 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         reply({ ok: true, entries: idleQueueStatus(store, msg) });
         return true;
       }
-      const receipt = await detachedCommand(store, msg, init,
-        isAgentTurnReserved);
+      const command = () => detachedCommand(store, msg, init, isAgentTurnReserved);
+      const receipt = await (type === 'sendDetached' || type === 'sendWhenIdle' ? duringGraphAdmission(command) : command());
       reply({ ok: true, receipt });
       return true;
     }

@@ -9,6 +9,7 @@ import { projectAgentState, agentRetryPending } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
 import { managedApprovalWakeups } from './managedApproval';
 import { randomUUID } from 'crypto';
+import { graphDraining } from './graphDrain';
 import { hubApprovedMode, hubInterlockEnabled, HubStartRefused, HubWriteRefused } from './hubInterlock';
 
 interface Dependencies {
@@ -38,6 +39,8 @@ export function installAgentDelivery(value: AgentDelivery | undefined) { active 
 export function deliveryMetadata(state: SessionState, event: Record<string, unknown>) { return active?.metadata(state, event) ?? event; }
 export function stopAgentDelivery(state: SessionState) { active?.stop(state); }
 export function hasQueuedAgentPush(ids: ReadonlySet<string>) { return active?.hasQueuedPush(ids) ?? false; }
+export function pendingGraphDelivery() { return active?.pendingCount() ?? 0; }
+export function resumeGraphDelivery() { if (active) void active.flush(); }
 export function hasAgentDeliveryFor(store: AgentGraph) { return !!active && active.store === store && !active.isClosed(); }
 export function manualAgentInput(state: SessionState) { origins.delete(state); active?.manual(state); }
 export function scheduledRetry(state: SessionState) { return !!(agentRetryPending(state) || state.errorRetry?.pending || state.watchdog?.state.retrying); }
@@ -69,6 +72,7 @@ export class AgentDelivery {
   private readonly now: () => number;
   private readonly limits;
   isClosed() { return this.closed; }
+  pendingCount() { return this.superPushes.length + this.reports.size + this.approvals.size + this.busy.size; }
   constructor(readonly store: AgentGraph, private deps: Dependencies, limits: Partial<typeof DELIVERY_LIMITS> = {},
     private readonly dispatchSuper = false, intakeSuper = false) {
     this.limits = { ...DELIVERY_LIMITS, ...limits }; this.now = deps.now ?? Date.now;
@@ -206,7 +210,7 @@ export class AgentDelivery {
   }
   private schedule() {
     const states = this.deps.states();
-    const due = this.closed || (!this.reports.size && !this.superPushes.length && !this.approvals.size) || this.busy.size >= this.limits.concurrent ? Infinity
+    const due = this.closed || graphDraining() || (!this.reports.size && !this.superPushes.length && !this.approvals.size) || this.busy.size >= this.limits.concurrent ? Infinity
       : Math.min(...this.superPushes.filter(push => !this.superInFlight.has(push.id) && this.readySuper(this.superTargets.get(push.company), states))
         .map(push => this.superRetryAt.get(push.id) ?? 0), ...this.graph.edges.filter(e => this.reports.has(e.id) && this.readyParent(e.from, states))
       .map(e => Math.max(this.reports.get(e.id)!.due, (this.lastAttempt.get(e.id) ?? -Infinity) + this.limits.interval)),
@@ -313,7 +317,7 @@ export class AgentDelivery {
       this.graph.edges.some(edge => this.reports.has(edge.id) && (ids.has(edge.from) || ids.has(edge.to)));
   }
   async flush(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || graphDraining()) return;
     const states = this.deps.states();
     const supers: Promise<void>[] = [];
     for (const push of this.superPushes) {

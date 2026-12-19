@@ -1,6 +1,6 @@
 import { spawn } from 'child_process';
 import { createPublicKey } from 'crypto';
-import { readFileSync } from 'fs';
+import { readFileSync, writeSync } from 'fs';
 import { isAbsolute } from 'path';
 import { startServer } from './index';
 import { verifyPasswordAsync } from './auth';
@@ -263,6 +263,9 @@ async function listen(attempt = 0): Promise<void> {
       }
       console.error(`[argus-daemon] port ${PORT} already in use; ${hint} Exiting.`);
     } else {
+      if (/^(?:graph_runtime_(?!busy$)|graph_schema_|detached_)[a-z_]+$/.test(e.message)) {
+        try { writeSync(2, `ARGUS_GRAPH_STARTUP_REFUSAL ${e.message}\n`); } catch { /* stderr may be closed */ }
+      }
       console.error('[argus-daemon] failed to start:', e);
     }
     process.exit(1);

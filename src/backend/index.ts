@@ -1,4 +1,5 @@
 import { canonicalSessionId } from '../shared/sessionId';
+import { duringGraphAdmission, graphDraining } from './graphDrain';
 import { sessionRecord, sameWorkspace, selectionFor } from './providers/store';
 import { createServer } from 'http';
 import { createServer as createHttpsServer } from 'https';
@@ -16,7 +17,7 @@ import { logAccess, pruneAccessLog, type AccessEvent } from './accessLog';
 import { checkRateLimit, createSession, hasPassword, isValidSession, noteLoginFailure, noteLoginSuccess, verifyPassword } from './auth';
 import { findWorkspaceForSession } from './sessions';
 import { hubInterlockEnabled, isHubHidden } from './hubInterlock';
-import { createHubPilotOperator } from './hubPilotOperator';
+import { createHubPilotOperator, runGraphDrainStatus } from './hubPilotOperator';
 import { lookupGrant, serveMedia } from './media';
 import { readConfig, CONFIG_PATH } from './config';
 import { startUsagePoller } from './usagePoller';
@@ -172,7 +173,11 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
     if (!runtimeReady) { res.writeHead(503, { 'Cache-Control': 'no-store' }); res.end(); return; }
     const urlPath = (req.url ?? '').split('?')[0];
     if (urlPath.startsWith('/operator/transfer/')) {
-      if (transferHttp) void transferHttp.handle(req, res);
+      const operator = transferHttp;
+      if (operator) void duringGraphAdmission(() => operator.handle(req, res)).catch(() => {
+        if (!res.headersSent) res.writeHead(503);
+        res.end();
+      });
       else { res.writeHead(404, { 'Cache-Control': 'no-store' }); res.end(); }
       return;
     }
@@ -186,7 +191,13 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       return;
     }
     if (urlPath === '/agent/scope') { serveAgentScope(req, res); return; }
-    if (urlPath === '/hub/super-notify') { void superNotify(req, res); return; }
+    if (urlPath === '/hub/super-notify') {
+      void duringGraphAdmission(() => superNotify(req, res)).catch(() => {
+        if (!res.headersSent) res.writeHead(503);
+        res.end();
+      });
+      return;
+    }
     const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
     // Peer address, not the Origin header: Origin is client-supplied, and a request that
     // omits it was treated as local from anywhere (measured - see auth.ts).
@@ -216,6 +227,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       const local = addr === '::1' || addr === '127.0.0.1' || addr === '::ffff:127.0.0.1';
       res.writeHead(local ? 200 : 403, { 'Content-Type': 'application/json' });
       res.end(local ? JSON.stringify({ configPath: CONFIG_PATH, pid: process.pid, https: httpsStatus,
+        ...(graphDraining() && { graphDrain: runGraphDrainStatus() }),
         ...(options.detachedOwner && { detached: detachedHealth() }) }) : '');
       return;
     }
@@ -462,10 +474,10 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   function scheduleIdleShutdown(): void {
     if (options.idleTimeoutMs === undefined) return;
     clearIdleTimer();
-    if (clientCount() > 0 || hasDispatchOwnership()) return;
+    if (clientCount() > 0 || hasDispatchOwnership() || graphDraining()) return;
     idleTimer = setTimeout(() => {
       idleTimer = undefined;
-      if (clientCount() > 0 || hasDispatchOwnership()) return; // a client or owned turn appeared
+      if (clientCount() > 0 || hasDispatchOwnership() || graphDraining()) return;
       console.log('[argus-server] idle timeout reached, shutting down');
       shutdown();
     }, options.idleTimeoutMs);

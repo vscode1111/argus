@@ -160,6 +160,178 @@ async function connect(f, sockets, panel) {
   return { send, request, wait, turn, frames };
 }
 
+const ownerCli = path.join(__dirname, '../scripts/hub-pilot.js');
+
+async function ownerCommand(f, key, action) {
+  const child = spawn(process.execPath, [ownerCli, action], { env: f.env, windowsHide: true });
+  child.stdin.end(key + '\n');
+  let stdout = '', stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const code = await new Promise(resolve => child.once('close', resolve));
+  assert.ok(stdout, stderr);
+  return { ...JSON.parse(stdout), exitCode: code };
+}
+
+test('graph window refuses four held turns then fences a late start and guarded stop', async t => {
+  const f = await fixture(t);
+  const sockets = new Set();
+  f.cleanup.push(() => { for (const socket of sockets) socket.terminate(); });
+  const key = randomBytes(32).toString('hex');
+  f.settings({ defaultProvider: 'claude' });
+  const entry = path.join(f.root, 'test-daemon.cjs');
+  const providerFixture = path.resolve(out, '../e2e/fixtures/delivery-spawn.cjs');
+  fs.writeFileSync(entry, `require(${JSON.stringify(providerFixture)}); require(${JSON.stringify(daemon)});`);
+  let child = f.launch({ ARGUS_S3A_OWNER_KEY: key }, entry);
+  await f.health(child.pid);
+  const turns = [];
+  for (const company of ['GMTrade', 'Sonar', 'CCS', 'scub111g']) {
+    const panel = await connect(f, sockets, company);
+    panel.send({ type: 'send', text: 'Test provider watchdog hold', mode: 'edit' });
+    await panel.wait(frame => frame.type === 'sessionId');
+    turns.push(panel);
+  }
+  const hold = await ownerCommand(f, key, 'drain');
+  assert.equal(hold.exitCode, 1);
+  assert.equal(hold.code, 'graph_window_outstanding');
+  assert.equal(hold.graphDrain.live, 4);
+  const helper = process.env.ARGUS_RESTART_HELPER || path.resolve(__dirname, '../!notes/common/scripts/restart-daemon-detached.js');
+  const stop = () => promisify(execFile)(process.execPath, [helper, '--stop-only', '--require-drained', '--expected-pid', String(child.pid)],
+    { env: f.env, windowsHide: true, timeout: 9000 });
+  await assert.rejects(stop, /drain has not cleared/);
+  for (const panel of turns) panel.send({ type: 'stop' });
+  await until(async () => (await f.health(child.pid)).graphDrain.ready);
+  const late = await connect(f, sockets, 'late');
+  late.send({ type: 'send', text: 'Start after drain', mode: 'edit' });
+  await late.wait(frame => JSON.stringify(frame).includes('graph_window_draining'));
+  assert.equal(late.frames.some(frame => frame.type === 'sessionId'), false);
+  await stop();
+  child = f.launch({ ARGUS_S3A_OWNER_KEY: key }, entry);
+  assert.equal((await f.health(child.pid)).graphDrain.fenced, true);
+  assert.equal((await ownerCommand(f, key, 'resume-graph')).exitCode, 0);
+});
+
+test('a retained graph family refuses unknown detached and Hub rows even with a clean active graph', async t => {
+  const f = await fixture(t);
+  f.settings({ detachedMode: true });
+  const child = f.launch();
+  await f.health(child.pid);
+  await f.stop(child);
+  const receipt = new DatabaseSync(f.graph + '.detached.sqlite');
+  receipt.exec("INSERT INTO detached_send_v1 VALUES ('prior','worker','binding','digest',1,'boot','dispatch-unknown',NULL,NULL)");
+  receipt.close();
+  const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore.js'));
+  const interlock = new HubInterlockStore(path.join(f.root, 'hub-interlock.sqlite'));
+  interlock.recordFirst('codex:outstanding-worker', 'unknown', 'scub111g');
+  interlock.reserve('prior', 'codex:outstanding-worker', 'inventory', { pid: process.pid, instance: 'fixture' });
+  interlock.markUnknown('prior');
+  const retained = path.join(f.root, 'retained');
+  moveStore(f.root, retained);
+  const replacement = f.launch();
+  assert.equal((await f.health(replacement.pid)).detached.state, 'ready');
+  const command = promisify(execFile);
+  await assert.rejects(command(process.execPath, [path.join(out, 'backend/graphFamily.js'), retained], { env: f.env }),
+    error => {
+      const { outstanding } = JSON.parse(error.stdout);
+      assert.equal(outstanding.sends, 1);
+      assert.equal(outstanding.journal, 1);
+      return error.code === 1;
+    });
+});
+
+test('partial existing seal refuses startup without synthesizing metadata', async t => {
+  const f = await fixture(t);
+  f.settings({ detachedMode: true });
+  const child = f.launch();
+  await f.health(child.pid);
+  await f.stop(child);
+  const graph = new DatabaseSync(f.graph);
+  graph.exec('DROP TABLE graph_meta');
+  graph.close();
+  const before = fs.readFileSync(f.graph);
+  const refusal = f.launch();
+  await until(() => refusal.exitCode !== null);
+  assert.equal(refusal.exitCode, 1);
+  assert.match(refusal.diagnostics, /graph_schema_unsupported/);
+  assert.deepEqual(fs.readFileSync(f.graph), before);
+});
+
+test('stopped family manifest preserves a completed WAL-only row during move and restore', async t => {
+  const f = await fixture(t);
+  f.settings({ detachedMode: true });
+  const child = f.launch();
+  await f.health(child.pid);
+  await f.stop(child);
+  const exec = promisify(execFile);
+  await exec(process.execPath, ['-e', `
+    const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+    db.prepare('INSERT INTO graph_scopes VALUES (?,?,?)').run('scub111g','wal-completed',
+      JSON.stringify({data:{goal:{status:'done'}}}));
+    process.exit(0);
+  `, f.graph], { env: f.env });
+  assert.ok(fs.statSync(f.graph + '-wal').size);
+  async function proof(directory) {
+    const reply = await exec(process.execPath, [path.join(out, 'backend/graphFamily.js'), directory], { env: f.env });
+    return JSON.parse(reply.stdout);
+  }
+  const before = await proof(f.root);
+  assert.equal(before.evidence.rows.graph_scopes, 1);
+  assert.equal(before.evidence.completed, 1);
+  assert.ok(before.files['agent-graph.sqlite-wal']);
+  const backup = path.join(f.root, 'retained');
+  moveStore(f.root, backup);
+  assert.deepEqual(await proof(backup), before);
+  moveStore(backup, f.root);
+  assert.deepEqual(await proof(f.root), before);
+  fs.renameSync(f.graph + '-wal', path.join(backup, 'lost-wal'));
+  const incomplete = await proof(f.root);
+  assert.equal(incomplete.evidence.rows.graph_scopes, 0);
+  assert.notDeepEqual(incomplete, before);
+});
+
+test('compiled extension names a sealed graph refusal and both recovery options', async t => {
+  const f = await fixture(t);
+  f.settings({ detachedMode: true });
+  const child = f.launch();
+  await f.health(child.pid);
+  await f.stop(child);
+  fs.rmSync(f.registration, { force: true });
+  f.settings({ detachedMode: false });
+  const modules = require('node:module');
+  const cp = require('node:child_process');
+  const load = modules._load, originalSpawn = cp.spawn;
+  const extension = path.join(out, 'frontend/extension.js');
+  const notices = [];
+  const spawned = [];
+  const originalDiscovery = process.env.ARGUS_DAEMON_FILE;
+  process.env.ARGUS_DAEMON_FILE = f.registration;
+  modules._load = function(name, parent, ...rest) {
+    if (name === 'vscode') return { window: {
+      createOutputChannel: () => ({ appendLine() {} }),
+      showErrorMessage: message => { notices.push(message); return Promise.resolve(); },
+    } };
+    if (parent?.filename === extension && (name.startsWith('./providers/') || name === './chat/ChatPanel')) return {};
+    return load.call(this, name, parent, ...rest);
+  };
+  cp.spawn = (command, args, options) => {
+    const proc = originalSpawn(command, ['--require', privateHome, ...args], { ...options, env: f.env });
+    spawned.push(proc);
+    return proc;
+  };
+  f.cleanup.push(async () => {
+    modules._load = load;
+    cp.spawn = originalSpawn;
+    if (originalDiscovery === undefined) delete process.env.ARGUS_DAEMON_FILE;
+    else process.env.ARGUS_DAEMON_FILE = originalDiscovery;
+    for (const process of spawned) await f.stop(process);
+  });
+  await require(extension).ensureDaemon(path.dirname(out));
+  await until(() => spawned[0]?.exitCode === 1);
+  const reported = await until(() => notices[0], 1000).catch(() => '(no startup reason surfaced by VS Code)');
+  assert.match(reported, /graph_runtime_protected.*Restore detached mode.*restore the former graph family/);
+});
+
 const rehearsal = process.env.ARGUS_GRAPH_SNAPSHOT && process.env.HUB_S3A_BUILD_DIR && process.env.ARGUS_RESTART_HELPER;
 test('two sealed cutovers and rollbacks restore the same copied graph and observe private detached sends', {
   skip: !rehearsal && 'Requires a copied graph, private Hub build and restart helper',
@@ -220,6 +392,8 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   const { readArgusGraph } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'argus-graph.js'));
   const company = 'scub111g';
   const bare = { defaultProvider: 'claude' };
+  const operatorKey = randomBytes(32).toString('hex');
+  f.env.ARGUS_S3A_OWNER_KEY = operatorKey;
   assert.ok(fs.existsSync(path.join(process.env.ARGUS_GRAPH_SNAPSHOT, 'agent-graph.sqlite')),
     'ARGUS_GRAPH_SNAPSHOT must point to a directory containing the private graph copy');
   for (const suffix of ['', '-wal', '-shm']) {
@@ -234,7 +408,7 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   async function stop(pid) {
     for (const socket of sockets) socket.terminate();
     sockets.clear();
-    await run(process.execPath, [helper, '--stop-only', '--expected-pid', String(pid)],
+    await run(process.execPath, [helper, '--stop-only', '--require-drained', '--expected-pid', String(pid)],
       { cwd: f.root, env: f.env, windowsHide: true, timeout: 10000 });
     f.adoptedPids.delete(pid);
   }
@@ -252,18 +426,25 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   const controller = process.env.ARGUS_TEST_CONTROLLER;
   assert.ok(controller, 'The pinned controller is required for the rehearsal');
   for (const cycle of [1, 2]) {
-    await stop(child.pid);
-    const backup = path.join(f.root, 'backup-' + cycle);
-    moveStore(f.root, backup);
     const data = path.join(f.root, 'hub-' + cycle);
     fs.mkdirSync(data);
     const ledgerPath = path.join(data, 'private.sqlite');
     new Ledger(ledgerPath, false, { create: true }).close();
     hub = await startDaemon({ data, ledgerPath, port: 0, registry: () => [company], keys: async () => key });
+    assert.equal(hub.ledger.orchestration.graphWindow('pause', company, owner).paused, true);
+    assert.equal((await ownerCommand(f, operatorKey, 'drain')).exitCode, 0);
+    await stop(child.pid);
+    const backup = path.join(f.root, 'backup-' + cycle);
+    const { inspectGraphFamily } = require(path.join(out, 'backend/graphFamily.js'));
+    const former = inspectGraphFamily(f.root);
+    moveStore(f.root, backup);
+    assert.deepEqual(inspectGraphFamily(backup), former);
     f.env.ARGUS_HUB_DATA = data;
     f.settings({ ...bare, detachedMode: true, hubShadow: true });
     child = f.launch({}, entry);
     assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready' });
+    assert.equal((await ownerCommand(f, operatorKey, 'resume-graph')).exitCode, 0);
+    assert.equal(hub.ledger.orchestration.graphWindow('resume', company, owner).paused, false);
     assert.deepEqual(storedGoals(), []);
     for (const team of ['GMTrade', 'Sonar', 'CCS', company]) {
       const plain = await connect(f, sockets, 'plain-' + team);
@@ -322,17 +503,24 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
     assert.notEqual(current.pid, firstPid);
     f.adoptedPids.add(current.pid);
     assert.deepEqual(current.detached, { state: 'ready' });
+    assert.equal((await ownerCommand(f, operatorKey, 'drain')).exitCode, 0);
     await stop(current.pid);
     child = f.launch({}, entry);
     assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready' });
+    orchestration.setShadow(company, false, owner);
+    assert.equal(orchestration.graphWindow('pause', company, owner).paused, true);
     await stop(child.pid);
+    const seal = inspectGraphFamily(f.root);
     moveStore(f.root, path.join(f.root, 'sealed-' + cycle));
+    assert.deepEqual(inspectGraphFamily(path.join(f.root, 'sealed-' + cycle)), seal);
     moveStore(backup, f.root);
+    assert.deepEqual(inspectGraphFamily(f.root), former);
     delete f.env.ARGUS_HUB_DATA;
     f.settings(bare);
     child = f.launch({}, entry);
     await f.health(child.pid);
     assert.deepEqual(storedGoals(), originalGoals);
+    assert.equal((await ownerCommand(f, operatorKey, 'resume-graph')).exitCode, 0);
     await hub.close();
     hub = undefined;
   }
