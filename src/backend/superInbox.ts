@@ -29,6 +29,8 @@ export class SuperInbox {
       CREATE INDEX IF NOT EXISTS super_receipt_expiry ON super_receipts(expiresAt) WHERE expiresAt IS NOT NULL;
       CREATE INDEX IF NOT EXISTS super_receipt_pending ON super_receipts(pendingId) WHERE pendingId IS NOT NULL;
       CREATE TABLE IF NOT EXISTS super_cooldowns (company TEXT PRIMARY KEY, admittedAt INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS super_receipt_clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1), observedAt INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS super_pending_deadlines (id TEXT PRIMARY KEY, deadline INTEGER NOT NULL);
     `));
   }
   // A separate lock database keeps the writer lease independent of inbox transactions.
@@ -71,10 +73,24 @@ export class SuperInbox {
     return this.db(db => db.prepare('SELECT company, id, text FROM super_pending ORDER BY rowid').all() as unknown as SuperNotice[]);
   }
 
-  accept<T extends { id: string }>(batch: Batch & { items: T[] }, target: () => Receipt | undefined, format: (items: T[]) => string) {
+  private receiptClock(db: Database, now: number): number {
+    const row = db.prepare(`INSERT INTO super_receipt_clock VALUES (1,?) ON CONFLICT(singleton) DO UPDATE
+      SET observedAt=max(super_receipt_clock.observedAt,excluded.observedAt) RETURNING observedAt`).get(now) as { observedAt: number };
+    return row.observedAt;
+  }
+
+  private pinDeadline(db: Database, pendingId: string, deadline: number) {
+    db.prepare(`INSERT INTO super_pending_deadlines VALUES (?,?) ON CONFLICT(id) DO UPDATE
+      SET deadline=max(super_pending_deadlines.deadline,excluded.deadline)`).run(pendingId, deadline);
+  }
+
+  accept<T extends { id: string }>(batch: Batch & { items: T[] }, target: () => Receipt | undefined, format: (items: T[]) => string,
+    receiptDeadline?: number) {
     return this.transaction(db => {
       const now = this.now(), { company, batchId } = batch;
-      db.prepare('DELETE FROM super_receipts WHERE expiresAt <= ?').run(now);
+      const receiptNow = this.receiptClock(db, now);
+      if (receiptDeadline !== undefined && receiptNow >= receiptDeadline) return { error: 'receipt_window_expired', status: 409 };
+      db.prepare('DELETE FROM super_receipts WHERE expiresAt <= ?').run(receiptNow);
       db.prepare('DELETE FROM super_cooldowns WHERE admittedAt <= ?').run(now - INTERVAL_MS);
       const lookup = db.prepare('SELECT result, pendingId FROM super_receipts WHERE company=? AND kind=? AND id=?');
       const save = db.prepare('INSERT INTO super_receipts VALUES (?, ?, ?, ?, ?, ?)');
@@ -90,7 +106,9 @@ export class SuperInbox {
         if (saved) { duplicate ??= saved; pendingId ??= saved.pendingId; items.delete(id); }
       }
       if (!items.size && duplicate) {
-        save.run(company, 'batch', batchId, duplicate.result, pendingId, pendingId ? null : now + RECEIPT_TTL_MS);
+        if (pendingId && receiptDeadline !== undefined) this.pinDeadline(db, pendingId, receiptDeadline);
+        save.run(company, 'batch', batchId, duplicate.result, pendingId,
+          pendingId ? null : Math.max(receiptNow + RECEIPT_TTL_MS, receiptDeadline ?? 0));
         return { receipt: JSON.parse(duplicate.result) as Receipt };
       }
       const receipt = target();
@@ -102,6 +120,7 @@ export class SuperInbox {
       const id = randomUUID(), result = JSON.stringify(receipt);
       const added = { company, id, text: format([...items.values()]) };
       db.prepare('INSERT INTO super_pending VALUES (?, ?, ?)').run(company, id, added.text);
+      if (receiptDeadline !== undefined) this.pinDeadline(db, id, receiptDeadline);
       save.run(company, 'batch', batchId, result, id, null);
       for (const itemId of items.keys()) save.run(company, 'item', itemId, result, id, null);
       return { receipt, added };
@@ -119,7 +138,9 @@ export class SuperInbox {
       const removed = db.prepare('DELETE FROM super_pending WHERE company=? AND id=?').run(notice.company, notice.id) as { changes: number };
       if (!removed.changes) return false;
       const now = this.now();
-      db.prepare('UPDATE super_receipts SET pendingId=NULL, expiresAt=? WHERE pendingId=?').run(now + RECEIPT_TTL_MS, notice.id);
+      const { deadline } = (db.prepare('DELETE FROM super_pending_deadlines WHERE id=? RETURNING deadline').get(notice.id) as { deadline: number } | undefined) ?? { deadline: 0 };
+      const expiry = Math.max(this.receiptClock(db, now) + RECEIPT_TTL_MS, deadline);
+      db.prepare('UPDATE super_receipts SET pendingId=NULL, expiresAt=? WHERE pendingId=?').run(expiry, notice.id);
       db.prepare('INSERT INTO super_cooldowns VALUES (?, ?) ON CONFLICT(company) DO UPDATE SET admittedAt=excluded.admittedAt')
         .run(notice.company, now);
       return true;

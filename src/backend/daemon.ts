@@ -1,6 +1,7 @@
+import './daemonOutput';
 import { spawn } from 'child_process';
 import { createPublicKey } from 'crypto';
-import { readFileSync, writeSync } from 'fs';
+import { readFileSync } from 'fs';
 import { isAbsolute } from 'path';
 import { startServer } from './index';
 import { verifyPasswordAsync } from './auth';
@@ -15,6 +16,7 @@ import {
   DEFAULT_DAEMON_PORT,
   readDaemonInfo,
   writeDaemonInfo,
+  writeDaemonStartupRefusal,
   clearDaemonInfo,
   isDaemonUp,
   probeDaemon,
@@ -68,6 +70,8 @@ const FORCE_START = process.env.ARGUS_DAEMON_FORCE_START === '1';
 // the value is already captured above, and respawn() sets it explicitly on its child
 // rather than relying on inheritance.
 delete process.env.ARGUS_DAEMON_FORCE_START;
+const startupAttempt = process.env.ARGUS_DAEMON_STARTUP_ATTEMPT;
+delete process.env.ARGUS_DAEMON_STARTUP_ATTEMPT;
 
 
 // One client's bad message must not take the whole machine's Argus down with it. This
@@ -90,19 +94,19 @@ delete process.env.ARGUS_DAEMON_FORCE_START;
 // that threw.
 let reportingCrash = false;
 function reportCrash(kind: string, err: unknown): void {
-  const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
-  console.error(`[argus-daemon] ${kind}:`, detail);
   if (reportingCrash) return;
   reportingCrash = true;
   try {
+    const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    try { process.stderr.write(`[argus-daemon] ${kind}: ${detail}\n`); } catch { /* The launcher may have gone away. */ }
     broadcastToAllChannels(JSON.stringify({
       type: 'log',
       level: 'error',
       text: `Daemon ${kind} (survived, but this is a bug): ${detail.slice(0, 2000)}`,
       timestamp: new Date().toISOString(),
     }));
-  } catch { /* the reporting path itself is broken; console.error above is all there is */ }
-  reportingCrash = false;
+  } catch { /* The report is best effort. */ }
+  finally { reportingCrash = false; }
 }
 process.on('uncaughtException', (err) => reportCrash('uncaughtException', err));
 process.on('unhandledRejection', (reason) => reportCrash('unhandledRejection', reason));
@@ -263,9 +267,7 @@ async function listen(attempt = 0): Promise<void> {
       }
       console.error(`[argus-daemon] port ${PORT} already in use; ${hint} Exiting.`);
     } else {
-      if (/^(?:graph_runtime_(?!busy$)|graph_schema_|detached_)[a-z_]+$/.test(e.message)) {
-        try { writeSync(2, `ARGUS_GRAPH_STARTUP_REFUSAL ${e.message}\n`); } catch { /* stderr may be closed */ }
-      }
+      writeDaemonStartupRefusal(startupAttempt, e.message);
       console.error('[argus-daemon] failed to start:', e);
     }
     process.exit(1);

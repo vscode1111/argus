@@ -54,12 +54,14 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
     get pid() { return state.currentProc?.pid; },
     send(input, admission) { return duringGraphAdmission(async () => {
       if (ownership && disposed) throw new Error('Claude session is closed');
-      // Off, the send runs exactly as before. On, a plain, legacy or fresh conversation runs it the
-      // same way: routing is synchronous and so is the whole Claude write, so no identity check is
-      // needed later. Managed work runs once the interlock has admitted it.
+      // Claude's local path writes synchronously, so check the veto before calling it.
+      // Managed work still checks its admission at the native frame.
       if (!hubInterlockEnabled()) return sendNow(input, admission);
       const route = routeHubSend(state, input, { admission, active: !!state.currentProc && !state.cliDone, activeTurn: () => state.currentProc });
-      if (route.local) return sendNow(input, admission);
+      if (route.local) {
+        route.veto();
+        return sendNow(input, admission);
+      }
       const gate = await route.admit();
       try {
         if (ownership && disposed) throw new Error('Claude session is closed');

@@ -56,7 +56,11 @@ async function fixture(t) {
       try { process.kill(pid); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     }
     for (const close of cleanup) await close();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    try { await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
+    catch (error) {
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code)) throw error;
+      t.diagnostic('Windows retained the stopped disposable daemon fixture: ' + root);
+    }
   });
   function settings(values) { fs.writeFileSync(config, JSON.stringify({ daemonPort: port, ...values })); }
   function launch(overrides = {}, entry = daemon) {
@@ -162,8 +166,8 @@ async function connect(f, sockets, panel) {
 
 const ownerCli = path.join(__dirname, '../scripts/hub-pilot.js');
 
-async function ownerCommand(f, key, action) {
-  const child = spawn(process.execPath, [ownerCli, action], { env: f.env, windowsHide: true });
+async function ownerCommand(f, key, ...args) {
+  const child = spawn(process.execPath, [ownerCli, ...args], { env: f.env, windowsHide: true });
   child.stdin.end(key + '\n');
   let stdout = '', stderr = '';
   child.stdout.on('data', chunk => { stdout += chunk; });
@@ -172,6 +176,111 @@ async function ownerCommand(f, key, action) {
   assert.ok(stdout, stderr);
   return { ...JSON.parse(stdout), exitCode: code };
 }
+
+test('graph window readiness excludes a registered stopped super and checks abort identity', async t => {
+  const f = await fixture(t);
+  f.settings({});
+  const { AgentGraph } = require(path.join(out, 'backend/agentGraph.js'));
+  const graph = new AgentGraph(f.graph);
+  const id = 'claude:inventory-super';
+  graph.putNodes([{ id, company: 'Sonar', role: 'coordinator', providerId: 'claude',
+    workspace: f.root, goal: 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 }]);
+  graph.registerSuper('Sonar', id, 'claude', f.root);
+  graph.setUserStopped(id, true);
+  const key = randomBytes(32).toString('hex');
+  const child = f.launch({ ARGUS_S3A_OWNER_KEY: key });
+  await f.health(child.pid);
+  const held = await ownerCommand(f, key, 'graph-window-status');
+  assert.equal(held.exitCode, 0);
+  assert.equal(held.supervisors.Sonar, undefined);
+  assert.equal((await ownerCommand(f, key, 'drain')).ok, true);
+  assert.equal((await ownerCommand(f, key, 'abort-graph', 'different-store')).code, 'graph_window_identity_changed');
+  assert.equal((await f.health(child.pid)).graphDrain.fenced, true);
+  assert.equal((await ownerCommand(f, key, 'abort-graph', held.storeId)).fenced, false);
+  graph.setUserStopped(id, false);
+  assert.equal((await ownerCommand(f, key, 'graph-window-status')).supervisors.Sonar, id);
+});
+
+test('the compiled extension host exits after startup and its detached daemon stays healthy', async t => {
+  const f = await fixture(t);
+  f.settings({});
+  const host = path.join(f.root, 'extension-host.cjs');
+  fs.writeFileSync(host, `
+    const Module = require('node:module');
+    const load = Module._load;
+    const extension = ${JSON.stringify(path.join(out, 'frontend/extension.js'))};
+    Module._load = function(name, parent, ...args) {
+      if (name === 'vscode') return { window: { createOutputChannel: () => ({ appendLine() {} }), showErrorMessage() {} } };
+      if (parent?.filename === extension && (name.startsWith('./providers/') || name === './chat/ChatPanel')) return {};
+      return load.call(this, name, parent, ...args);
+    };
+    require(extension).ensureDaemon(${JSON.stringify(path.dirname(out))});
+  `);
+  const hostProcess = f.launch({ NODE_OPTIONS: '--require=' + privateHome }, host);
+  const daemonHealth = await f.health();
+  f.cleanup.push(async () => {
+    try { process.kill(daemonHealth.pid); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    await until(() => {
+      try { process.kill(daemonHealth.pid, 0); return false; }
+      catch (error) { if (error.code === 'ESRCH') return true; throw error; }
+    });
+  });
+  await until(() => hostProcess.exitCode === 0, 7000);
+  assert.equal((await f.health(daemonHealth.pid)).pid, daemonHealth.pid);
+});
+
+test('detached daemon survives both output pipes closing and reports an unrelated crash once', async t => {
+  const f = await fixture(t);
+  const sockets = new Set();
+  f.settings({ defaultProvider: 'claude' });
+  const trigger = path.join(f.root, 'exercise-output');
+  const result = path.join(f.root, 'output-result.json');
+  const entry = path.join(f.root, 'detached-daemon.cjs');
+  fs.writeFileSync(entry, `
+    require(${JSON.stringify(path.resolve(out, '../e2e/fixtures/delivery-spawn.cjs'))});
+    require(${JSON.stringify(daemon)});
+    const fs = require('node:fs');
+    let broken = 0;
+    process.on('uncaughtExceptionMonitor', error => { if (error.code === 'EPIPE') broken++; });
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(trigger)})) return;
+      clearInterval(timer);
+      const before = process.cpuUsage();
+      for (let i = 0; i < 8; i++) {
+        console.log('fixture stdout', i);
+        console.error('fixture stderr', i);
+      }
+      setTimeout(() => { throw Error('fixture unrelated exception'); }, 30);
+      setTimeout(() => {
+        const usage = process.cpuUsage(before);
+        fs.writeFileSync(${JSON.stringify(result)}, JSON.stringify({ broken, cpu: usage.user + usage.system }));
+      }, 700);
+    }, 15);
+  `);
+  const child = spawn(process.execPath, ['--require', privateHome, entry], {
+    cwd: f.root, env: f.env, windowsHide: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.resume();
+  child.stderr.resume();
+  f.cleanup.push(async () => {
+    for (const socket of sockets) socket.terminate();
+    await f.stop(child);
+  });
+  await f.health(child.pid);
+  const panel = await connect(f, sockets, 'closed-stdio');
+  child.stdout.destroy();
+  child.stderr.destroy();
+  fs.writeFileSync(trigger, '');
+  const measured = await until(() => {
+    try { return JSON.parse(fs.readFileSync(result, 'utf8')); } catch { return undefined; }
+  }, 2500);
+  assert.equal(measured.broken, 0, JSON.stringify(measured));
+  assert.ok(measured.cpu < 400_000, JSON.stringify(measured));
+  await panel.wait(frame => JSON.stringify(frame).includes('fixture unrelated exception'));
+  assert.equal(panel.frames.filter(frame => frame.type === 'log' && JSON.stringify(frame).includes('uncaughtException')).length, 1);
+  assert.ok(await panel.turn('Check ordinary inventory after the host closed'));
+  assert.equal((await f.health(child.pid)).pid, child.pid);
+});
 
 test('graph window refuses four held turns then fences a late start and guarded stop', async t => {
   const f = await fixture(t);
@@ -315,7 +424,9 @@ test('compiled extension names a sealed graph refusal and both recovery options'
     return load.call(this, name, parent, ...rest);
   };
   cp.spawn = (command, args, options) => {
-    const proc = originalSpawn(command, ['--require', privateHome, ...args], { ...options, env: f.env });
+    const proc = originalSpawn(command, ['--require', privateHome, ...args], { ...options, env: {
+      ...f.env, ARGUS_DAEMON_STARTUP_ATTEMPT: options.env.ARGUS_DAEMON_STARTUP_ATTEMPT,
+    } });
     spawned.push(proc);
     return proc;
   };
@@ -369,7 +480,10 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   });
   const helper = path.join(f.root, 'restart-daemon-detached.js');
   fs.copyFileSync(process.env.ARGUS_RESTART_HELPER, helper);
-  const entry = path.join(f.root, 'private-daemon.cjs');
+  const { version } = require('../package.json');
+  const installed = path.join(f.root, 'local.argus-' + version, 'out', 'backend');
+  fs.mkdirSync(installed, { recursive: true });
+  const entry = path.join(installed, 'daemon.js');
   fs.writeFileSync(entry, `
     require(${JSON.stringify(privateHome)});
     const socket = require('node:net').connect(${bridgePort}, '127.0.0.1');
@@ -389,6 +503,7 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   const run = promisify(execFile);
   const { Ledger } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'ledger.js'));
   const { startDaemon } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'daemon.js'));
+  const { hubCommands } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'hub-commands.js'));
   const { readArgusGraph } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'argus-graph.js'));
   const company = 'scub111g';
   const bare = { defaultProvider: 'claude' };
@@ -425,12 +540,65 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
     profileRevision: 1, createdAt: 1, updatedAt: 1 }, workers: {}, reviewCycles: [] };
   const controller = process.env.ARGUS_TEST_CONTROLLER;
   assert.ok(controller, 'The pinned controller is required for the rehearsal');
+  async function declineGraphSwap(data, pid) {
+    const runbook = process.env.ARGUS_S3A_RUNBOOK;
+    if (!runbook) return;
+    const book = fs.readFileSync(runbook, 'utf8');
+    const start = book.indexOf('function Stop-ForGraphSwap {');
+    const end = book.indexOf('function Resume-HubPublisher {', start);
+    assert.ok(start >= 0 && end > start);
+    const launcher = path.join(f.root, 'hub-cli.cjs');
+    fs.writeFileSync(launcher, `
+      const { HubClient } = require(${JSON.stringify(path.join(process.env.HUB_S3A_BUILD_DIR, 'hub-client.js'))});
+      const client = new HubClient({ data: process.env.FIXTURE_HUB_DATA, scope: 'scub111g', role: 'mcp-proxy', surface: 'cli',
+        keys: async () => Buffer.from(process.env.FIXTURE_HUB_KEY, 'hex') });
+      client.call('cli.run', { argv: process.argv.slice(2) }).then(reply => {
+        if (reply.stdout) console.log(reply.stdout);
+        if (reply.stderr) console.error(reply.stderr);
+        process.exitCode = reply.code;
+      }).finally(() => client.close());
+    `);
+    const script = [
+      "$ErrorActionPreference='Stop'",
+      '$PilotWorkspace=$env:FIXTURE_ROOT',
+      'function Invoke-S3aArgus { $env:ARGUS_S3A_OWNER_KEY | node $env:FIXTURE_OPERATOR @args; if ($LASTEXITCODE) { throw "Argus refused" } }',
+      'function Invoke-S3aHub { node $env:FIXTURE_HUB @args; if ($LASTEXITCODE) { throw "Hub refused" } }',
+      'function Assert-HubGraphWindow { if (!(Invoke-S3aHub team graph-window status | ConvertFrom-Json).paused) { throw "Hub not fenced" } }',
+      'function Stop-RecordedArgus { throw "Declined swap tried to stop" }',
+      'function Read-Host($prompt) {',
+      ' if ($prompt -like "*type CLOSED") {',
+      '  $a = Invoke-S3aArgus graph-window-status | ConvertFrom-Json',
+      '  $h = Invoke-S3aHub team graph-window status | ConvertFrom-Json',
+      '  if (!$a.fenced -or !$h.paused) { throw "Expected both fences" }',
+      '  Write-Host "Before abort: Argus fenced=$($a.fenced), Hub paused=$($h.paused)"',
+      '  return "KEEP"',
+      ' }',
+      ' if ($prompt -like "*approval date*") { return "2026-12-19" }',
+      ' return "Approve the fixture pause and abort."',
+      '}',
+      book.slice(start, end),
+      'if ((Stop-ForGraphSwap)) { throw "Declined swap proceeded" }',
+    ].join('\n');
+    const before = fs.readFileSync(f.graph);
+    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+      Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout: 20000, env: { ...f.env,
+      FIXTURE_ROOT: f.root, FIXTURE_OPERATOR: ownerCli, FIXTURE_HUB: launcher, FIXTURE_HUB_DATA: data, FIXTURE_HUB_KEY: key.toString('hex'),
+    } });
+    assert.match(stdout, /Before abort: Argus fenced=True, Hub paused=True/);
+    assert.match(stdout, /Admission and publishing restored/);
+    assert.equal((await f.health(pid)).graphDrain, undefined);
+    assert.equal(hub.ledger.orchestration.graphWindow('status', company, owner).paused, false);
+    assert.deepEqual(fs.readFileSync(f.graph), before);
+    const panel = await connect(f, sockets, 'after-declined-swap');
+    assert.ok(await panel.turn('Check ordinary inventory on the unchanged graph'));
+  }
   for (const cycle of [1, 2]) {
     const data = path.join(f.root, 'hub-' + cycle);
     fs.mkdirSync(data);
     const ledgerPath = path.join(data, 'private.sqlite');
     new Ledger(ledgerPath, false, { create: true }).close();
-    hub = await startDaemon({ data, ledgerPath, port: 0, registry: () => [company], keys: async () => key });
+    hub = await startDaemon({ data, ledgerPath, port: 0, registry: () => [company], keys: async () => key, commands: hubCommands });
+    await declineGraphSwap(data, child.pid);
     assert.equal(hub.ledger.orchestration.graphWindow('pause', company, owner).paused, true);
     assert.equal((await ownerCommand(f, operatorKey, 'drain')).exitCode, 0);
     await stop(child.pid);

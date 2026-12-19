@@ -97,7 +97,12 @@ export function createSuperNotify(nonce: string, getDelivery: () => AgentDeliver
     try {
       const delivery = getDelivery();
       if (!delivery) return reply(503, { error: 'delivery_unavailable' });
-      const result = delivery.acceptSuper(batch, items => formatNotice(batch.company, items));
+      const deadlineHeader = req.headers['x-argus-receipt-deadline'];
+      const deadline = deadlineHeader === undefined ? undefined : Number(deadlineHeader);
+      if (deadline !== undefined && (!Number.isSafeInteger(deadline) || deadline <= 0)) {
+        return reply(400, { error: 'invalid_receipt_deadline' });
+      }
+      const result = delivery.acceptSuper(batch, items => formatNotice(batch.company, items), deadline);
       if ('receipt' in result && result.receipt) return reply(202, result.receipt);
       const headers: Record<string, string> = {};
       if ('retryAfter' in result && result.retryAfter) headers['Retry-After'] = String(result.retryAfter);

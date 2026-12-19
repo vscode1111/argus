@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { agentGraphPath } from './agentGraphRequests';
+import { agentGraphPath, agentGraphService } from './agentGraphRequests';
 import { listAgentStates } from './channel';
 import { detachedReceipts } from './detachedOwner';
 import { graphEvidence, hubInterlock, hubInterlockEnabled, hubPilotService } from './hubInterlock';
@@ -75,9 +75,20 @@ export function createHubPilotOperator() {
       return fail('hub_pilot_owner_required');
     }
     const { action, sessionId, bindingGeneration } = request;
-    if (action === 'drain' || action === 'resume-graph') {
+    if (action === 'graph-window-status' || action === 'abort-graph' || action === 'drain' || action === 'resume-graph') {
       if (mutating) return fail('hub_pilot_operator_busy');
       try {
+        if (action === 'graph-window-status' || action === 'abort-graph') {
+          const graph = agentGraphService().store;
+          const { storeId } = graph.snapshot();
+          if (action === 'abort-graph') {
+            if (request.sessionId !== storeId) return fail('graph_window_identity_changed');
+            resumeGraph();
+            resumeGraphDelivery();
+          }
+          return { ok: true, pid: process.pid, storeId, fenced: graphDraining(),
+            supervisors: Object.fromEntries([...graph.superTargets()].map(([company, target]) => [company, target.id])) };
+        }
         if (action === 'resume-graph') { resumeGraph(); resumeGraphDelivery(); return { ok: true }; }
         fenceGraph();
         const graphDrain = runGraphDrainStatus();

@@ -295,6 +295,8 @@ export class HubInterlock {
     const evidence = this.evidenceOf(sessionId);
     if (this.companyIsLegacy(evidence) && !record?.hidden) return 'legacy';
     const company = evidence.kind === 'company' ? evidence.company : undefined;
+    if (record?.state === 'plain' && !record.hidden && company && company === this.pilotCompany
+      && this.store.companyMode(company).mode === 'frozen') return record;
     const plainEvidence = evidence.kind === 'none' && !this.store.lostState;
     if (!record) return this.store.recordFirst(sessionId, plainEvidence ? 'plain' : 'unknown', company);
     if (record.state === 'plain' && evidence.kind !== 'none') return this.store.reclassify(sessionId, record.version, 'unknown', company);

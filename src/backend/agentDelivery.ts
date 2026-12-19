@@ -239,14 +239,15 @@ export class AgentDelivery {
   private refreshSuperTargets() {
     this.superTargets = this.superPushes.length ? this.store.superTargets() : new Map();
   }
-  acceptSuper<T extends { id: string }>(batch: { company: string; batchId: string; items: T[] }, format: (items: T[]) => string) {
+  acceptSuper<T extends { id: string }>(batch: { company: string; batchId: string; items: T[] }, format: (items: T[]) => string,
+    receiptDeadline?: number) {
     if (!this.superInbox || this.closed) return { error: 'delivery_unavailable', status: 503 };
     const result = this.superInbox.accept(batch, () => {
       const node = this.store.superTargets().get(batch.company);
       if (!node) return;
       // A durable receipt acknowledges intake before the provider admits the turn.
       return { sessionId: node.id, queued: true };
-    }, format);
+    }, format, receiptDeadline);
     if (result.added) {
       this.superPushes.push(result.added);
       this.refreshSuperTargets();

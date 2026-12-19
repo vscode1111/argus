@@ -253,9 +253,9 @@ test('S3a cutover owner commands freeze, import, activate, report release blocke
   assert.deepEqual(store.companyNodes(company), []);
 });
 
-async function cutoverFixture(t) {
+async function cutoverFixture(t, options = {}) {
   const ownerKey = randomBytes(32).toString('hex');
-  const pilot = await pilotFixture(t, { pilotOwnerKey: ownerKey });
+  const pilot = await pilotFixture(t, { ...options, pilotOwnerKey: ownerKey });
   const { server, data, key, company, obligation } = pilot;
   const { HubClient } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'hub-client.js'));
   const hub = new HubClient({ data, scope: company, role: 'mcp-proxy', surface: 'cli', keys: async () => key });
@@ -303,8 +303,139 @@ async function cutoverFixture(t) {
       assert.equal(result.identity.state, 'managed');
     }
   }
-  return { ...pilot, op, success, prepare, hubMode, work, reviewBinding: review, superBinding: view.super };
+  return { ...pilot, op, success, prepare, hubMode, team, work, reviewBinding: review, superBinding: view.super };
 }
+
+test('R2 graph window restores both settled pilot receipts with their legacy fences', pilotBuild, async t => {
+  const pilot = await cutoverFixture(t);
+  const { server, company, operations, store, work, reviewBinding, superBinding } = pilot;
+  for (const { sessionId } of [work, reviewBinding]) {
+    const { snapshot } = await pilot.request(pilot.parent, { type: 'getAgentGraph' });
+    const edge = snapshot.edges.find(edge => edge.from === pilot.owner && edge.to === sessionId);
+    const result = await pilot.request(pilot.parent, { type: 'setAgentEdgePush',
+      parent: edge.from, child: edge.to, kind: edge.kind, agentToken: pilot.operation.agentToken,
+      expectedStoreRevision: snapshot.storeRevision, push: { questions: false, errors: false, turnEnd: false, milestones: [] } });
+    assert.equal(result.ok, true, JSON.stringify(result));
+  }
+  await pilot.prepare();
+  await pilot.success('hub');
+  const settled = [];
+  for (const binding of [work, reviewBinding]) {
+    const id = randomUUID();
+    const opKey = 'op:' + createHash('sha256').update('detached:' + id).digest('hex').slice(0, 48);
+    const { receipt } = await pilot.control('send', binding.node.nodeKey, id, 'Check the completed inventory');
+    assert.equal(receipt.status, 'admitted');
+    const deadline = Date.now() + 8000;
+    while (store.journal(opKey)?.state !== 'acknowledged') {
+      assert.ok(Date.now() < deadline, 'pilot journal acknowledged');
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.equal(operations.lookup(company, opKey).state, 'terminal');
+    settled.push(opKey);
+  }
+  await pilot.success('freeze');
+  for (const binding of [work, reviewBinding, superBinding]) await pilot.success('release', binding.sessionId);
+  await pilot.hubMode('off', 'shadow');
+  await pilot.success('legacy');
+  const quote = ['--quote', 'Approve the fixture graph restore.', '--quote-date', '2026-12-19'];
+  await pilot.team('shadow', 'off', ...quote);
+  assert.equal((await pilot.team('graph-window', 'pause', ...quote)).paused, true);
+  const readFences = () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(store.file, { readOnly: true });
+    try {
+      return settled.map(key => ({ ...db.prepare(`SELECT j.state,j.units,f.confirmed,
+        EXISTS(SELECT 1 FROM hub_existing_disposition e WHERE e.op_key=j.op_key) AS copied
+        FROM hub_dispatch_journal j JOIN hub_legacy_fence f USING(op_key) WHERE j.op_key=?`).get(key) }));
+    } finally { db.close(); }
+  };
+  const expected = settled.map(() => ({ state: 'acknowledged', units: 0, confirmed: 0, copied: 0 }));
+  assert.deepEqual(readFences(), expected);
+  let drain;
+  const deadline = Date.now() + 8000;
+  do {
+    drain = await pilot.op('drain');
+    if (drain.ok || !drain.graphDrain?.live && !drain.graphDrain?.admitting && !drain.graphDrain?.notifications) break;
+    assert.ok(Date.now() < deadline, JSON.stringify(drain));
+    await new Promise(resolve => setTimeout(resolve, 25));
+  } while (true);
+  assert.equal(drain.ok, true, JSON.stringify(drain));
+  assert.equal(drain.graphDrain.outstanding.copies, 0);
+  await server.stop();
+  const retained = fs.mkdtempSync(path.join(server.dir, 'retained-'));
+  const members = fs.readdirSync(server.dir).filter(name => /^(graph|interlock)\.sqlite($|[.-])/.test(name));
+  for (const name of members) fs.renameSync(path.join(server.dir, name), path.join(retained, name));
+  const { graphFamilyOutstanding } = require('../out/backend/graphFamily.js');
+  assert.equal(graphFamilyOutstanding(path.join(retained, 'graph.sqlite'), path.join(retained, 'interlock.sqlite'),
+    path.join(retained, 'shadow.sqlite')).copies, 0);
+  for (const name of members) fs.renameSync(path.join(retained, name), path.join(server.dir, name));
+  await server.restart();
+  assert.equal((await pilot.success('drain')).graphDrain.ready, true);
+  assert.deepEqual(readFences(), expected);
+  await pilot.success('resume-graph');
+});
+
+test('R2 graph window preserves a released worker during frozen input and admits it in legacy', pilotBuild, async t => {
+  const pilot = await cutoverFixture(t);
+  const { server, store, client, work, reviewBinding, superBinding } = pilot;
+  await pilot.prepare();
+  await pilot.success('hub');
+  await pilot.success('freeze');
+  await pilot.success('release', work.sessionId);
+  const blocked = 'Check inventory while frozen';
+  const offset = client.frames.length;
+  client.send({ type: 'send', text: blocked, mode: 'edit' });
+  await client.wait(frame => client.frames.indexOf(frame) >= offset && ['error', 'providerNotice'].includes(frame.type));
+  assert.equal(store.identity(work.sessionId).state, 'plain');
+  assert.equal(server.spawns.filter(event => event.type === 'nativeStart' && event.payload === blocked).length, 0);
+  for (const binding of [reviewBinding, superBinding]) await pilot.success('release', binding.sessionId);
+  await pilot.hubMode('off', 'shadow');
+  await pilot.success('legacy');
+  const allowed = 'Check inventory in legacy';
+  const plain = client.frames.length;
+  client.send({ type: 'send', text: allowed, mode: 'edit' });
+  await client.wait(frame => client.frames.indexOf(frame) >= plain && frame.type === 'done');
+  assert.equal(server.spawns.filter(event => event.type === 'nativeStart' && event.payload === allowed).length, 1);
+});
+
+test('R3 graph window freezes released Claude and Codex while another company stays plain', pilotBuild, async t => {
+  const pilot = await cutoverFixture(t, { provider: 'claude' });
+  const { server, parent, client, store, work, reviewBinding, superBinding } = pilot;
+  const other = await server.connect(path.join(server.dir, 'ordinary-other-company'));
+  other.send({ type: 'send', text: 'Prepare the stock ledger', mode: 'edit' });
+  const otherId = (await other.wait(frame => frame.type === 'sessionId')).id;
+  await other.wait(frame => frame.type === 'done');
+  const { DatabaseSync } = require('node:sqlite');
+  const graph = new DatabaseSync(path.join(server.dir, 'graph.sqlite'));
+  try {
+    const node = { id: otherId, company: 'Sonar', role: 'orchestrator', providerId: 'claude',
+      workspace: path.join(server.dir, 'ordinary-other-company'), title: 'Other company',
+      goal: 'ordinary-stock', createdAt: 1, updatedAt: 1 };
+    graph.prepare('INSERT INTO graph_nodes VALUES (?,?)').run(node.id, JSON.stringify(node));
+  } finally { graph.close(); }
+  await pilot.prepare();
+  await pilot.success('hub');
+  await pilot.success('freeze');
+  for (const binding of [superBinding, work, reviewBinding]) await pilot.success('release', binding.sessionId);
+  async function send(panel, text, shouldWrite) {
+    const offset = panel.frames.length;
+    panel.send({ type: 'send', text, mode: 'edit' });
+    const reply = await panel.wait(frame => panel.frames.indexOf(frame) >= offset && ['done', 'error', 'providerNotice'].includes(frame.type));
+    const writes = server.spawns.filter(frame => ['nativeClaudeStart', 'nativeStart'].includes(frame.type) && frame.payload === text);
+    assert.equal(writes.length, shouldWrite ? 1 : 0, JSON.stringify(reply));
+    if (shouldWrite) assert.equal(reply.type, 'done');
+    else assert.match(JSON.stringify(reply), /hub_company_frozen/);
+  }
+  await send(parent, 'Frozen inventory supervisor input', false);
+  await send(client, 'Frozen inventory worker input', false);
+  await send(other, 'Verify unrelated stock company', true);
+  assert.equal(store.identity(superBinding.sessionId).state, 'plain');
+  assert.equal(store.identity(work.sessionId).state, 'plain');
+  await pilot.hubMode('off', 'shadow');
+  await pilot.success('legacy');
+  await send(parent, 'Legacy supervisor inventory input', true);
+  await send(client, 'Legacy worker inventory input', true);
+});
 
 test('S3a R1-1 and R1-6: two complete pilot windows preserve receipts on unchanged bindings', pilotBuild, async t => {
   const pilot = await cutoverFixture(t);

@@ -10,6 +10,25 @@ import { ARGUS_DIR, LEGACY_ARGUS_DIR } from './paths';
 export const DAEMON_FILE = process.env.ARGUS_DAEMON_FILE
   || path.join(ARGUS_DIR, 'daemon.json');
 const LEGACY_DAEMON_FILE = path.join(LEGACY_ARGUS_DIR, 'argus-daemon.json');
+const startupFile = DAEMON_FILE + '.startup-error';
+const startupReason = /^(?:graph_runtime_(?!busy$)|graph_schema_|detached_)[a-z_]+$/;
+
+export function writeDaemonStartupRefusal(attempt: string | undefined, reason: string): void {
+  if (!attempt || !/^[a-f0-9-]{36}$/.test(attempt) || !startupReason.test(reason)) return;
+  try {
+    fs.mkdirSync(path.dirname(startupFile), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(startupFile, JSON.stringify({ attempt, pid: process.pid, reason }), { mode: 0o600 });
+  } catch { /* Startup must still refuse if the diagnostic file is unavailable. */ }
+}
+
+export function readDaemonStartupRefusal(attempt: string, pid: number | undefined): string | undefined {
+  try {
+    const record = JSON.parse(fs.readFileSync(startupFile, 'utf8'));
+    if (record.attempt === attempt && record.pid === pid && typeof record.reason === 'string' && startupReason.test(record.reason)) {
+      return record.reason;
+    }
+  } catch { /* An older daemon, or a different startup attempt. */ }
+}
 
 /** Path the registration is read from right now (current file, else the legacy one). */
 export function discoveryFile(): string {

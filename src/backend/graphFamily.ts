@@ -33,7 +33,7 @@ export function graphFamilyOutstanding(graph: string, interlock: string, shadow:
   }));
   const hub = from(interlock, db => ({
     journal: count(db, 'hub_dispatch_journal', "state NOT IN ('acknowledged','abandoned') OR units<>0"),
-    copies: count(db, 'hub_legacy_fence', 'confirmed=0'),
+    copies: count(db, 'hub_existing_disposition', "json_extract(disposition,'$.state')<>'abandoned' AND NOT EXISTS (SELECT 1 FROM hub_legacy_fence f WHERE f.op_key=hub_existing_disposition.op_key AND f.confirmed=1)"),
     authority: count(db, 'hub_company_authority', "mode<>'legacy'"),
     transitions: count(db, 'hub_identity', "state IN ('pending','unknown','managed')"),
   }));

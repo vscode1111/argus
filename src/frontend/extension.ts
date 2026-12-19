@@ -1,13 +1,14 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import { randomUUID } from 'crypto';
 import { execFile, spawn } from 'child_process';
 import { ChatPanel } from './chat/ChatPanel';
 import { ArgusCodeLensProvider } from './providers/CodeLensProvider';
 import { InlineSuggestProvider } from './providers/InlineSuggestProvider';
 import { getSelection } from './utils/workspace';
 import { isInlineCompletionsEnabled, isCodeLensEnabled } from './utils/config';
-import { readDaemonInfo, clearDaemonInfo, isProcessAlive, isDaemonUp, discoveryFile, type DaemonInfo } from '../backend/daemonInfo';
+import { readDaemonInfo, clearDaemonInfo, isProcessAlive, isDaemonUp, discoveryFile, readDaemonStartupRefusal, type DaemonInfo } from '../backend/daemonInfo';
 import { decideUpdateRestart } from './updateRestart';
 
 let extensionId = 'local.argus';
@@ -75,21 +76,19 @@ function spawnDaemon(extensionPath: string, force: boolean): void {
     // it behave as plain Node so we need no separate node install on PATH. force adds
     // ARGUS_DAEMON_FORCE_START so a restart's replacement skips the single-instance
     // guard and retries the port while the old one releases it.
-    const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+    const attempt = randomUUID();
+    const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1', ARGUS_DAEMON_STARTUP_ATTEMPT: attempt };
     if (force) env.ARGUS_DAEMON_FORCE_START = '1';
     const child = spawn(process.execPath, [daemonJs], {
       cwd: extensionPath,
       detached: true,
       windowsHide: true,
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: 'ignore',
       env,
     });
-    let startup = '';
-    child.stderr?.setEncoding('utf8').on('data', chunk => { startup = (startup + chunk).slice(-4096); });
-    // 'close' follows stderr consumption, including fast startup refusals.
     const spawnedAt = Date.now();
-    child.once('close', (code) => {
-      const refusal = /^ARGUS_GRAPH_STARTUP_REFUSAL ([a-z_]+)$/m.exec(startup)?.[1];
+    child.once('exit', (code) => {
+      const refusal = readDaemonStartupRefusal(attempt, child.pid);
       if (refusal) {
         clearTimeout(verification);
         logDaemon(`daemon refused graph startup (${refusal})`);
