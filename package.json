@@ -1,6 +1,6 @@
 {
   "name": "argus",
-  "version": "0.0.171",
+  "version": "0.0.172",
   "displayName": "Argus",
   "description": "AI coding assistant with Claude Code and Codex providers",
   "license": "UNLICENSED",
