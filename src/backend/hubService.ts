@@ -9,6 +9,7 @@ import {
 } from './hubWire';
 import { HubUnavailable, type HubAdmissionReply, type HubAdmissionRequest, type HubClient, type HubDecision, type HubDecisionContext, type HubFact } from './hubInterlock';
 import type { ServiceKeyProvider } from './hubPeerKeys';
+import { selectHubData } from './config';
 
 // Argus's client for the Hub daemon, role `argus-service` (design "Channels and authentication", "Failure semantics").
 // Nothing here runs unless a caller builds it: the interlock's default client still rejects every call.
@@ -24,8 +25,8 @@ export class HubOutcomeUnknown extends Error { constructor() { super('hub_outcom
 /** The daemon answered `ok: false`: its transaction did not commit. */
 export class HubRefusal extends Error { constructor(readonly code: string, message: string) { super(message); } }
 
-/** The Hub's data folder, named by the environment; unset means no Hub is configured and nothing may read discovery. */
-export function hubDataDir(): string | undefined { return process.env.ARGUS_HUB_DATA || undefined; }
+/** The selected discovery folder. No selection means there is no Hub to contact. */
+export function hubDataDir(): string | undefined { return selectHubData().directory; }
 
 /** Non-secret discovery: port, instance, protocols, pid, start time. Anything else is treated as no daemon. */
 export function readDiscovery(dataDir: string): HubDiscovery | undefined {

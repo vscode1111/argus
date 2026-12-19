@@ -7,7 +7,7 @@ import { startServer } from './index';
 import { verifyPasswordAsync } from './auth';
 import type { TransferOperatorOptions } from './agentTransferHttp';
 import { broadcastToAllChannels } from './channel';
-import { readConfig } from './config';
+import { readConfig, selectHubData, selectHubVaultLib } from './config';
 import { hubInterlock, hubInterlockEnabled } from './hubInterlock';
 import { loadTlsSettings } from './tls';
 import { scheduleModelDataRefresh } from './modelData';
@@ -29,6 +29,8 @@ import {
 // `yarn daemon`); the extension is connect-only and never spawns its own server.
 
 const cfg = readConfig();
+selectHubData(cfg);
+selectHubVaultLib(cfg);
 const detachedMode = cfg.detachedMode === true;
 const detachedOwner = (process.env.ARGUS_DETACHED_OWNER ?? (detachedMode ? '1' : '0')) === '1';
 const exclusiveGraphLease = (process.env.ARGUS_TRANSFER_EXCLUSIVE ?? (detachedMode ? '1' : '0')) === '1';

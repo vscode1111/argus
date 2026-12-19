@@ -1956,6 +1956,8 @@ test('M2b exact Hub release records real detached sends, replays, occupancy, and
     && f.reason === 'shadow_no_binding' && f.key === 'detached:' + missing.operationId));
   const report = operations.shadowReport(company);
   assert.deepEqual([report.observed, report.matching, report.unexplained], [3, 3, 0]);
+  // The Hub reply precedes the local shadow store update.
+  await until(() => shadowCoverage(server).some(row => row.disposition === 'observed' && row.count === 3));
   assert.deepEqual(shadowCoverage(server), [
     { disposition: 'observed', count: 3 },
     { disposition: 'shadow_invalid_or_stale_input', count: 1 },

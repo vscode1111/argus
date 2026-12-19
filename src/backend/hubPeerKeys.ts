@@ -1,5 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
+import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { selectHubVaultLib } from './config';
 
 // The `argus-service` key for the Hub channel (design "Channels and authentication"): one record in a sealed
 // credentials file, read through the vault library at the moment of each handshake. Nothing is cached, logged,
@@ -19,17 +21,29 @@ export function parseKey(hex: string | undefined): Buffer {
 }
 
 interface VaultLibrary { getKey(): Buffer; showFile(file: string, key: Buffer): string }
-/** The vault library is a separate tool tree: its entry point is named by ARGUS_VAULT_LIB, or resolved as `vault`. */
-function loadVault(): VaultLibrary {
-  return require(process.env.ARGUS_VAULT_LIB || 'vault') as VaultLibrary;
-}
-
-export const vaultServiceKey: ServiceKeyProvider = async () => {
+function readVaultServiceKey(entry = selectHubVaultLib().entry): Buffer {
   let text: string;
-  try { const vault = loadVault(); text = vault.showFile(peerCredentialsFile(), vault.getKey()); } catch { throw new PeerKeyError(); }
+  try {
+    if (!entry) throw new PeerKeyError();
+    const vault = require(entry) as VaultLibrary;
+    text = vault.showFile(peerCredentialsFile(), vault.getKey());
+  } catch { throw new PeerKeyError(); }
   for (const line of text.split(/\r?\n/)) {
     const field = /^([A-Z][A-Z0-9_]*)\s*=\s*(.+)$/.exec(line);
     if (field?.[1] === SERVICE_KEY_FIELD) return parseKey(field[2].trim().replace(/^(['"])(.*)\1$/, '$2'));
   }
   throw new PeerKeyError();
-};
+}
+
+export const vaultServiceKey: ServiceKeyProvider = async () => readVaultServiceKey();
+
+function canReadVaultServiceKey(entry: string): boolean {
+  try {
+    readVaultServiceKey(entry).fill(0);
+    return true;
+  } catch { return false; }
+}
+
+if (!isMainThread && require.main === module && typeof workerData === 'string') {
+  parentPort?.postMessage(canReadVaultServiceKey(workerData));
+}

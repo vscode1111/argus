@@ -317,7 +317,7 @@ export class HubShadow {
 // --- the production instance ----------------------------------------------------------
 let instance: HubShadow | undefined;
 let override: HubShadow | undefined;
-/** The process's shadow, or undefined when no Hub is configured (`ARGUS_HUB_DATA`). Callers check the switch first. */
+/** The process's shadow, or undefined when no Hub directory is configured. Callers check the switch first. */
 export function hubShadow(): HubShadow | undefined {
   if (override) return override;
   if (instance) return instance;

@@ -8,6 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { DatabaseSync } = require('node:sqlite');
 const { randomBytes, randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
+const { once } = require('node:events');
 const { WebSocket } = require('ws');
 const { test } = require('node:test');
 
@@ -72,7 +73,7 @@ async function fixture(t) {
     children.push(child);
     return child;
   }
-  async function health(expectedPid) {
+  async function health(expectedPid, raw = false) {
     return until(async () => {
       if (!fs.existsSync(registration)) return;
       const info = JSON.parse(fs.readFileSync(registration, 'utf8'));
@@ -82,9 +83,10 @@ async function fixture(t) {
       try { response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) }); }
       catch { return; }
       if (!response.ok) return;
-      const value = await response.json();
+      const body = await response.text();
+      const value = JSON.parse(body);
       assert.equal(value.pid, info.pid);
-      return value;
+      return raw ? body : value;
     });
   }
   return { root, graph, registration, config, port, env, settings, launch, stop, health, adoptedPids, cleanup };
@@ -177,6 +179,248 @@ async function ownerCommand(f, key, ...args) {
   return { ...JSON.parse(stdout), exitCode: code };
 }
 
+test('personal config supplies Hub discovery and owner status with no environment override', async t => {
+  const f = await fixture(t);
+  const data = path.join(f.root, 'hub');
+  fs.mkdirSync(data);
+  f.settings({ hubData: data });
+  const key = randomBytes(32).toString('hex');
+  const child = f.launch({ ARGUS_S3A_OWNER_KEY: key });
+  const expected = { source: 'config', state: 'ready' };
+  assert.deepEqual((await f.health(child.pid)).hubDataDir, expected);
+  const status = await ownerCommand(f, key, 'status');
+  assert.equal(status.exitCode, 0);
+  assert.deepEqual(status.status.hubDataDir, expected);
+  f.settings({});
+  assert.deepEqual((await f.health(child.pid)).hubDataDir, expected);
+});
+
+test('the Hub data environment override wins over personal config', async t => {
+  const f = await fixture(t);
+  const data = path.join(f.root, 'override');
+  fs.mkdirSync(data);
+  f.settings({ hubData: path.join(f.root, 'missing') });
+  const child = f.launch({ ARGUS_HUB_DATA: data });
+  assert.deepEqual((await f.health(child.pid)).hubDataDir, { source: 'env', state: 'ready' });
+});
+
+test('invalid Hub data is reported without exposing the path or blocking plain sessions', async t => {
+  const f = await fixture(t);
+  const sockets = new Set();
+  f.cleanup.push(() => { for (const socket of sockets) socket.terminate(); });
+  const data = path.join(f.root, 'not-a-directory');
+  f.settings({ hubData: data, defaultProvider: 'claude' });
+  const child = f.launch({ NODE_OPTIONS: '--require=' + path.join(__dirname, 'fixtures/delivery-spawn.cjs') });
+  assert.deepEqual((await f.health(child.pid)).hubDataDir, { source: 'config', state: 'invalid_directory' });
+  fs.writeFileSync(data, '');
+  assert.deepEqual((await f.health(child.pid)).hubDataDir, { source: 'config', state: 'invalid_directory' });
+  const plain = await connect(f, sockets, 'plain-inventory');
+  assert.ok(await plain.turn('Check ordinary inventory'));
+});
+
+test('absent Hub data leaves the daemon and owner status unconfigured', async t => {
+  const f = await fixture(t);
+  f.settings({});
+  const key = randomBytes(32).toString('hex');
+  const child = f.launch({ ARGUS_S3A_OWNER_KEY: key });
+  assert.equal(Object.hasOwn(await f.health(child.pid), 'hubDataDir'), false);
+  const status = await ownerCommand(f, key, 'status');
+  assert.equal(status.exitCode, 0);
+  assert.equal(Object.hasOwn(status.status, 'hubDataDir'), false);
+  assert.equal(status.status.shadowEffective, false);
+  assert.equal(status.status.interlock, false);
+  assert.equal(fs.existsSync(path.join(f.root, 'hub-shadow.sqlite')), false);
+  assert.equal(fs.existsSync(path.join(f.root, 'hub-interlock.sqlite')), false);
+});
+
+function fixtureVault(f, location = path.join(f.root, 'private-vault.cjs')) {
+  fs.mkdirSync(path.dirname(location), { recursive: true });
+  fs.writeFileSync(location, `
+    const path = require('node:path');
+    exports.getKey = () => Buffer.alloc(0);
+    exports.showFile = file => {
+      const expected = path.join(require('node:os').homedir(), '.agents', 'companies', 'scub111g', 'credentials', '.hub-peers');
+      if (file !== expected) throw Error('Wrong peer file');
+      return 'HUB_ARGUS_SERVICE_KEY=' + process.env.ARGUS_TEST_HUB_KEY;
+    };
+  `);
+  f.env.ARGUS_TEST_HUB_KEY = randomBytes(32).toString('hex');
+  return location;
+}
+
+test('personal config supplies a usable Hub vault module and owner status', async t => {
+  const f = await fixture(t);
+  f.settings({ hubVaultLib: fixtureVault(f) });
+  const ownerKey = randomBytes(32).toString('hex');
+  const child = f.launch({ ARGUS_S3A_OWNER_KEY: ownerKey });
+  const expected = { source: 'config', keyLoaded: true };
+  await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true);
+  const status = await ownerCommand(f, ownerKey, 'status');
+  assert.equal(status.exitCode, 0);
+  assert.deepEqual(status.status.hubVaultLib, expected);
+  f.settings({ hubVaultLib: path.join(f.root, 'missing.cjs') });
+  assert.deepEqual((await f.health(child.pid)).hubVaultLib, expected);
+});
+
+test('the Hub vault environment override wins over personal config', async t => {
+  const f = await fixture(t);
+  f.settings({ hubVaultLib: path.join(f.root, 'missing.cjs') });
+  const child = f.launch({ ARGUS_VAULT_LIB: fixtureVault(f) });
+  await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true);
+  assert.deepEqual((await f.health(child.pid)).hubVaultLib, { source: 'env', keyLoaded: true });
+});
+
+test('an unloadable Hub vault location is reported without blocking plain sessions', async t => {
+  const f = await fixture(t);
+  const sockets = new Set();
+  f.cleanup.push(() => { for (const socket of sockets) socket.terminate(); });
+  const ownerKey = randomBytes(32).toString('hex');
+  f.settings({ hubVaultLib: path.join(f.root, 'missing.cjs'), defaultProvider: 'claude' });
+  const child = f.launch({ ARGUS_S3A_OWNER_KEY: ownerKey,
+    NODE_OPTIONS: '--require=' + path.join(__dirname, 'fixtures/delivery-spawn.cjs') });
+  const expected = { source: 'config', keyLoaded: false };
+  assert.deepEqual((await f.health(child.pid)).hubVaultLib, expected);
+  const status = await ownerCommand(f, ownerKey, 'status');
+  assert.equal(status.exitCode, 0);
+  assert.deepEqual(status.status.hubVaultLib, expected);
+  const plain = await connect(f, sockets, 'plain-without-vault');
+  assert.ok(await plain.turn('Check ordinary inventory'));
+});
+
+test('absent Hub vault configuration leaves bare module resolution available on demand', async t => {
+  const f = await fixture(t);
+  const modules = path.join(f.root, 'modules');
+  fixtureVault(f, path.join(modules, 'vault', 'index.js'));
+  f.settings({});
+  const marker = path.join(f.root, 'vault-requested');
+  fs.appendFileSync(path.join(modules, 'vault', 'index.js'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '');`);
+  const child = f.launch({ NODE_PATH: modules });
+  assert.equal(Object.hasOwn(await f.health(child.pid), 'hubVaultLib'), false);
+  assert.equal(fs.existsSync(marker), false);
+  const probe = path.join(f.root, 'fallback.cjs');
+  fs.writeFileSync(probe, `
+    require(${JSON.stringify(path.join(out, 'backend/hubPeerKeys.js'))}).vaultServiceKey().then(key => {
+      if (key.length !== 32) process.exitCode = 1;
+      key.fill(0);
+    }, () => { process.exitCode = 1; });
+  `);
+  const fallback = f.launch({ NODE_PATH: modules }, probe);
+  await until(() => fallback.exitCode !== null);
+  assert.equal(fallback.exitCode, 0);
+  assert.equal(fs.existsSync(marker), true);
+});
+
+test('default health and owner replies match the complete baseline payload', async t => {
+  async function capture(entry) {
+    const f = await fixture(t);
+    f.settings({});
+    const ownerKey = randomBytes(32).toString('hex');
+    const child = f.launch({ ARGUS_S3A_OWNER_KEY: ownerKey }, entry);
+    const body = await f.health(child.pid, true);
+    const health = body.replace(JSON.stringify(f.config), '"<config>"').replace(`"pid":${child.pid},`, '"pid":0,');
+    const { nonce } = JSON.parse(fs.readFileSync(f.registration, 'utf8'));
+    const query = new URLSearchParams({ nonce, purpose: 's3a-pilot' });
+    const ws = new WebSocket(`ws://127.0.0.1:${f.port}/agent?${query}`);
+    try {
+      await once(ws, 'open', { signal: AbortSignal.timeout(3000) });
+      const reply = once(ws, 'message', { signal: AbortSignal.timeout(3000) });
+      ws.send(JSON.stringify({ type: 's3aPilot', action: 'status', ownerKey }));
+      const [owner] = await reply;
+      assert.equal(JSON.parse(owner).ok, true);
+      return { health, owner: String(owner) };
+    } finally { ws.terminate(); }
+  }
+  const baseline = process.env.ARGUS_BASE_OUT
+    ? await capture(path.join(process.env.ARGUS_BASE_OUT, 'backend/daemon.js'))
+    : {
+        health: '{"configPath":"<config>","pid":0,"https":{"state":"off"}}',
+        owner: '{"type":"s3aPilot","ok":true,"status":{"company":"scub111g","mode":"legacy","generation":0,"interlock":false,"shadowEffective":false,"detachedOwner":false,"outstanding":[],"bindings":[]}}',
+      };
+  assert.deepEqual(await capture(daemon), baseline);
+});
+
+test('repeated health polls stay live during one delayed startup vault probe', async t => {
+  const f = await fixture(t);
+  const vault = fixtureVault(f);
+  const marker = path.join(f.root, 'vault-probe-count');
+  const release = path.join(f.root, 'release-probe');
+  fs.appendFileSync(vault, `
+    const fs = require('node:fs');
+    const read = exports.showFile;
+    exports.showFile = file => {
+      fs.appendFileSync(${JSON.stringify(marker)}, 'read\\n');
+      const end = Date.now() + 3000;
+      while (!fs.existsSync(${JSON.stringify(release)}) && Date.now() < end) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      return read(file);
+    };
+  `);
+  f.settings({ hubVaultLib: vault });
+  const child = f.launch();
+  await until(() => fs.existsSync(marker));
+  for (let count = 0; count < 3; count++) {
+    assert.deepEqual((await f.health(child.pid)).hubVaultLib, { source: 'config', keyLoaded: false });
+  }
+  fs.writeFileSync(release, '');
+  await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'read\n');
+});
+
+test('Windows current-drive-rooted personal paths are refused', { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t);
+  const data = path.join(f.root, 'hub');
+  fs.mkdirSync(data);
+  const vault = fixtureVault(f);
+  f.settings({ hubData: data.slice(2), hubVaultLib: vault.slice(2) });
+  const child = f.launch();
+  const health = await f.health(child.pid);
+  assert.deepEqual(health.hubDataDir, { source: 'config', state: 'invalid_directory' });
+  assert.deepEqual(health.hubVaultLib, { source: 'config', keyLoaded: false });
+  await f.stop(child);
+  f.settings({ hubData: data, hubVaultLib: vault });
+  const qualified = f.launch();
+  await until(async () => (await f.health(qualified.pid)).hubVaultLib?.keyLoaded === true);
+  assert.deepEqual((await f.health(qualified.pid)).hubDataDir, { source: 'config', state: 'ready' });
+});
+
+test('plain settings replies keep Hub paths private on read, update and save failure', async t => {
+  const f = await fixture(t);
+  const sockets = new Set();
+  f.cleanup.push(() => { for (const socket of sockets) socket.terminate(); });
+  const data = path.join(f.root, 'hub');
+  const vault = path.join(f.root, 'vault.cjs');
+  const fail = path.join(f.root, 'fail-save');
+  const preload = path.join(f.root, 'settings-preload.cjs');
+  fs.writeFileSync(preload, `
+    const fs = require('node:fs');
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (file, ...args) => {
+      if (file === process.env.ARGUS_CONFIG && fs.existsSync(${JSON.stringify(fail)})) throw Error('Fixture blocked config write');
+      return write(file, ...args);
+    };
+  `);
+  f.settings({ hubData: data, hubVaultLib: vault });
+  const child = f.launch({ NODE_OPTIONS: '--require=' + preload });
+  await f.health(child.pid);
+  const panel = await connect(f, sockets, 'settings');
+  async function read(message, expectedVerbose) {
+    const offset = panel.frames.length;
+    panel.send(message);
+    const frame = await until(() => panel.frames.slice(offset).find(frame => frame.type === 'settings'));
+    assert.equal(Object.hasOwn(frame.settings, 'hubData'), false);
+    assert.equal(Object.hasOwn(frame.settings, 'hubVaultLib'), false);
+    assert.equal(frame.settings.verboseTools, expectedVerbose);
+  }
+  await read({ type: 'getSettings' }, false);
+  await read({ type: 'updateSettings', settings: { verboseTools: true, hubData: 'ignored', hubVaultLib: 'ignored' } }, true);
+  fs.writeFileSync(fail, '');
+  await read({ type: 'updateSettings', settings: { verboseTools: false } }, true);
+  await panel.wait(frame => frame.type === 'providerNotice' && frame.error);
+  const config = JSON.parse(fs.readFileSync(f.config, 'utf8'));
+  assert.deepEqual([config.hubData, config.hubVaultLib, config.verboseTools], [data, vault, true]);
+});
+
 test('graph window readiness excludes a registered stopped super and checks abort identity', async t => {
   const f = await fixture(t);
   f.settings({});
@@ -203,7 +447,9 @@ test('graph window readiness excludes a registered stopped super and checks abor
 
 test('the compiled extension host exits after startup and its detached daemon stays healthy', async t => {
   const f = await fixture(t);
-  f.settings({});
+  const data = path.join(f.root, 'hub');
+  fs.mkdirSync(data);
+  f.settings({ hubData: data, hubVaultLib: fixtureVault(f) });
   const host = path.join(f.root, 'extension-host.cjs');
   fs.writeFileSync(host, `
     const Module = require('node:module');
@@ -226,7 +472,9 @@ test('the compiled extension host exits after startup and its detached daemon st
     });
   });
   await until(() => hostProcess.exitCode === 0, 7000);
-  assert.equal((await f.health(daemonHealth.pid)).pid, daemonHealth.pid);
+  const healthy = await f.health(daemonHealth.pid);
+  assert.deepEqual(healthy.hubDataDir, { source: 'config', state: 'ready' });
+  await until(async () => (await f.health(daemonHealth.pid)).hubVaultLib?.keyLoaded === true);
 });
 
 test('detached daemon survives both output pipes closing and reports an unrelated crash once', async t => {
@@ -443,20 +691,52 @@ test('compiled extension names a sealed graph refusal and both recovery options'
   assert.match(reported, /graph_runtime_protected.*Restore detached mode.*restore the former graph family/);
 });
 
-const rehearsal = process.env.ARGUS_GRAPH_SNAPSHOT && process.env.HUB_S3A_BUILD_DIR && process.env.ARGUS_RESTART_HELPER;
+const rehearsal = process.platform === 'win32' && process.env.ARGUS_GRAPH_SNAPSHOT && process.env.HUB_S3A_BUILD_DIR &&
+  process.env.ARGUS_RESTART_HELPER && process.env.ARGUS_TEST_VAULT_BUILD;
 test('two sealed cutovers and rollbacks restore the same copied graph and observe private detached sends', {
-  skip: !rehearsal && 'Requires a copied graph, private Hub build and restart helper',
+  skip: !rehearsal && 'Requires a copied graph, private Hub build, restart helper and vault build',
 }, async t => {
   const f = await fixture(t);
   const sockets = new Set();
   const streams = new Set();
   const frames = [];
+  const vault = path.join(f.root, 'vault-lib');
+  const installVault = path.resolve(__dirname, '../!notes/common/scripts/install-owner-vault.ps1');
+  const run = promisify(execFile);
+  const install = [
+    "$ErrorActionPreference='Stop'",
+    '$owner=[Security.Principal.WindowsIdentity]::GetCurrent().User',
+    '$acl=New-Object Security.AccessControl.DirectorySecurity',
+    '$acl.SetOwner($owner); $acl.SetAccessRuleProtection($true,$false)',
+    "$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))",
+    'Set-Acl -LiteralPath $env:ARGUS_TEST_RUNTIME_HOME -AclObject $acl',
+    '& $env:FIX_VAULT_INSTALLER -Source $env:FIX_VAULT_SOURCE -Destination $env:FIX_VAULT_DEST -OwnerHome $env:ARGUS_TEST_RUNTIME_HOME',
+  ].join('\n');
+  await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-EncodedCommand', Buffer.from(install, 'utf16le').toString('base64')],
+    { env: { ...f.env, FIX_VAULT_INSTALLER: installVault, FIX_VAULT_SOURCE: process.env.ARGUS_TEST_VAULT_BUILD, FIX_VAULT_DEST: vault },
+      windowsHide: true, timeout: 12000 });
+  const cached = new Set(Object.keys(require.cache));
+  const { sealContent, ENV_KEY_NAME } = require(vault);
+  const loaded = Object.keys(require.cache).filter(file => !cached.has(file));
+  assert.ok(loaded.length > 1 && loaded.every(file => file.startsWith(vault + path.sep)));
   const key = randomBytes(32);
+  const sealingKey = randomBytes(32);
+  f.env[ENV_KEY_NAME] = sealingKey.toString('hex');
+  f.env.ARGUS_TEST_SEALED_PEERS = sealContent('HUB_ARGUS_SERVICE_KEY=' + key.toString('hex'), sealingKey);
+  sealingKey.fill(0);
+  const vaultFixture = path.join(f.root, 'vault-fixture-preload.cjs');
+  fs.writeFileSync(vaultFixture, `
+    const fs = require('node:fs');
+    const peerPath = require('node:path').join(process.env.ARGUS_TEST_RUNTIME_HOME, '.agents', 'companies', 'scub111g', 'credentials', '.hub-peers');
+    const sealedPeers = process.env.ARGUS_TEST_SEALED_PEERS;
+    const readFile = fs.readFileSync;
+    fs.readFileSync = (file, ...args) => file === peerPath ? sealedPeers : readFile(file, ...args);
+  `);
+  f.env.NODE_OPTIONS = '--require="' + vaultFixture.replaceAll('\\', '/') + '"';
   const bridge = net.createServer(socket => {
     streams.add(socket);
     socket.on('error', error => { if (error.code !== 'ECONNRESET') throw error; });
     socket.once('close', () => streams.delete(socket));
-    socket.write(key.toString('hex') + '\n');
     let buffer = '';
     socket.on('data', chunk => {
       buffer += chunk;
@@ -486,21 +766,17 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   const entry = path.join(installed, 'daemon.js');
   fs.writeFileSync(entry, `
     require(${JSON.stringify(privateHome)});
+    for (const name of ['ARGUS_HUB_DATA', 'ARGUS_VAULT_LIB', 'ARGUS_HUB_PEERS_FILE']) {
+      if (process.env[name] !== undefined) throw Error('Private launch unexpectedly inherited ' + name);
+    }
     const socket = require('node:net').connect(${bridgePort}, '127.0.0.1');
     process.send = frame => socket.write(JSON.stringify(frame) + '\\n');
-    let text = '';
-    const key = new Promise(resolve => socket.on('data', chunk => {
-      text += chunk;
-      if (text.includes('\\n')) resolve(Buffer.from(text.trim(), 'hex'));
-    }));
     process.env.ARGUS_TEST_CAPTURE_IDENTITY = '1';
     process.env.ARGUS_TEST_DETACHED_OWNER = '1';
-    require(${JSON.stringify(path.join(out, 'backend/hubPeerKeys'))}).vaultServiceKey = () => key;
     require(${JSON.stringify(path.join(__dirname, 'fixtures/detached-rpc.cjs'))});
     require(${JSON.stringify(path.join(__dirname, 'fixtures/delivery-spawn.cjs'))});
     require(${JSON.stringify(daemon)});
   `);
-  const run = promisify(execFile);
   const { Ledger } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'ledger.js'));
   const { startDaemon } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'daemon.js'));
   const { hubCommands } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'hub-commands.js'));
@@ -529,7 +805,7 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   }
   f.settings(bare);
   let child = f.launch({}, entry);
-  await f.health(child.pid);
+  await f.health(child.pid).catch(error => { throw Error(child.diagnostics || error.message); });
   const originalGoals = storedGoals();
   assert.ok(originalGoals.length);
   console.log('Copied graph goal count', originalGoals.length);
@@ -607,8 +883,8 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
     const former = inspectGraphFamily(f.root);
     moveStore(f.root, backup);
     assert.deepEqual(inspectGraphFamily(backup), former);
-    f.env.ARGUS_HUB_DATA = data;
-    f.settings({ ...bare, detachedMode: true, hubShadow: true });
+    assert.equal(f.env.ARGUS_HUB_DATA, undefined);
+    f.settings({ ...bare, detachedMode: true, hubShadow: true, hubData: data, hubVaultLib: vault });
     child = f.launch({}, entry);
     assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready' });
     assert.equal((await ownerCommand(f, operatorKey, 'resume-graph')).exitCode, 0);
@@ -665,25 +941,52 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
 
     // Same-port target-first handover through the existing helper, then a bare launch as the extension does.
     const firstPid = child.pid;
-    await run(process.execPath, [helper, '--force', '--daemon-js', entry],
+    const handover = await run(process.execPath, [helper, '--force', '--daemon-js', entry, '--require-replacement', '--expected-pid', String(firstPid)],
       { cwd: f.root, env: f.env, windowsHide: true, timeout: 20000 });
     const current = await f.health();
     assert.notEqual(current.pid, firstPid);
     f.adoptedPids.add(current.pid);
+    assert.deepEqual(JSON.parse(handover.stdout), { restarted: true, pid: current.pid });
     assert.deepEqual(current.detached, { state: 'ready' });
+    assert.deepEqual(current.hubDataDir, { source: 'config', state: 'ready' });
+    assert.deepEqual(current.hubVaultLib, { source: 'config', keyLoaded: true });
     assert.equal((await ownerCommand(f, operatorKey, 'drain')).exitCode, 0);
     await stop(current.pid);
     child = f.launch({}, entry);
-    assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready' });
+    const restarted = await f.health(child.pid);
+    assert.deepEqual(restarted.detached, { state: 'ready' });
+    assert.deepEqual(restarted.hubDataDir, { source: 'config', state: 'ready' });
+    await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true);
+    assert.equal((await ownerCommand(f, operatorKey, 'resume-graph')).exitCode, 0);
+    const reattached = await connect(f, sockets, 'super-after-restart');
+    const offset = frames.length;
+    reattached.send({ type: 'resumeSession', id: superId });
+    await reattached.turn('Resume inventory supervision');
+    const currentIdentity = await until(() => frames.slice(offset).find(frame => frame.type === 'identity' && frame.id === superId));
+    assert.ok(currentIdentity.agentToken && currentIdentity.agentToken !== identity.agentToken, 'Expected a fresh supervisor credential');
+    const resumedEnv = { ...cliEnv, ARGUS_AGENT_TOKEN: currentIdentity.agentToken, ARGUS_AGENT_SCOPE_TOKEN: currentIdentity.scopeToken };
+    const afterRestartId = randomUUID();
+    await cli('send', ['--key', 'work', '--detach', '--operation-id', afterRestartId, '--text', 'Recount stock after restart'], scope.goal, resumedEnv);
+    await until(() => orchestration.operations.shadowReport(company).observed === 2 && !orchestration.operations.shadowReport(company).open.length);
+    assert.equal(JSON.parse((await cli('receipt', ['--key', 'work', '--operation-id', afterRestartId], scope.goal, resumedEnv)).stdout).status, 'terminal');
+    const shadow = new DatabaseSync(path.join(f.root, 'hub-shadow.sqlite'), { readOnly: true });
+    try {
+      const row = shadow.prepare('SELECT state, failure, ended FROM shadow_ops WHERE op_key = ?').get('detached:' + afterRestartId);
+      assert.deepEqual({ ...row }, { state: 'observed', failure: null, ended: 1 });
+    } finally { shadow.close(); }
+    // Let the real graph deliver the worker's end report before fencing delivery.
+    await reattached.wait(frame => frame.type === 'done' && frame.notificationOrigin === 'graph');
     orchestration.setShadow(company, false, owner);
     assert.equal(orchestration.graphWindow('pause', company, owner).paused, true);
+    const drained = await ownerCommand(f, operatorKey, 'drain');
+    await until(async () => (await f.health(child.pid)).graphDrain?.ready)
+      .catch(() => assert.fail('Post-restart graph did not drain: ' + JSON.stringify(drained.graphDrain)));
     await stop(child.pid);
     const seal = inspectGraphFamily(f.root);
     moveStore(f.root, path.join(f.root, 'sealed-' + cycle));
     assert.deepEqual(inspectGraphFamily(path.join(f.root, 'sealed-' + cycle)), seal);
     moveStore(backup, f.root);
     assert.deepEqual(inspectGraphFamily(f.root), former);
-    delete f.env.ARGUS_HUB_DATA;
     f.settings(bare);
     child = f.launch({}, entry);
     await f.health(child.pid);

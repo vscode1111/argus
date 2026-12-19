@@ -19,7 +19,7 @@ import { findWorkspaceForSession } from './sessions';
 import { hubInterlockEnabled, isHubHidden } from './hubInterlock';
 import { createHubPilotOperator, runGraphDrainStatus } from './hubPilotOperator';
 import { lookupGrant, serveMedia } from './media';
-import { readConfig, CONFIG_PATH } from './config';
+import { readConfig, CONFIG_PATH, hubDiagnostics, startHubVaultProbe } from './config';
 import { startUsagePoller } from './usagePoller';
 import { serveAgentScope } from './agentIdentity';
 import { createSuperNotify } from './superNotify';
@@ -122,6 +122,7 @@ const TLS_RETRY_SLOW_MS = 2000;
 const protectedGraphLeases = new Set<{ close(): void }>();
 
 export function startServer(options: StartServerOptions = {}): Promise<ArgusServer> {
+  startHubVaultProbe();
   const workerAuthority = loadHostWorkerAuthority();
   const hubGoals = workerAuthority && options.workdayHubMcpConfig ? new WorkdayHubGoals(options.workdayHubMcpConfig) : undefined;
   const closeHubGoals = () => {
@@ -227,6 +228,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       const local = addr === '::1' || addr === '127.0.0.1' || addr === '::ffff:127.0.0.1';
       res.writeHead(local ? 200 : 403, { 'Content-Type': 'application/json' });
       res.end(local ? JSON.stringify({ configPath: CONFIG_PATH, pid: process.pid, https: httpsStatus,
+        ...hubDiagnostics(),
         ...(graphDraining() && { graphDrain: runGraphDrainStatus() }),
         ...(options.detachedOwner && { detached: detachedHealth() }) }) : '');
       return;

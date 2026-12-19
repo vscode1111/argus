@@ -1,6 +1,7 @@
 import { latchHubShadowSwitch } from './hubShadowSwitch';
 import * as fs from 'fs';
 import * as path from 'path';
+import { Worker } from 'node:worker_threads';
 import { ARGUS_DIR, LEGACY_ARGUS_DIR, migrateLegacyFile } from './paths';
 import type { ProviderVpnMode } from '../shared/providerVpn';
 
@@ -13,6 +14,10 @@ function migrateConfig(): void {
 export interface ArgusConfig {
   /** Personal config only. An absent value leaves existing graph startup unchanged. */
   detachedMode?: boolean;
+  /** Personal config only. Absolute directory containing Workday Hub discovery. */
+  hubData?: string;
+  /** Personal config only. Absolute path to the local vault module. */
+  hubVaultLib?: string;
   claudeVpnMode: ProviderVpnMode;
   codexVpnMode: ProviderVpnMode;
   defaultProvider: string;
@@ -131,6 +136,82 @@ export const DEFAULT_CONFIG: ArgusConfig = {
 
 let cachedConfig: ArgusConfig | null = null;
 let cachedMtime = 0;
+
+type HubDataSelection = { source: 'config' | 'env' | 'none'; directory?: string };
+let selectedHubData: HubDataSelection | undefined;
+
+function fullyQualified(value: unknown): value is string {
+  return typeof value === 'string' && path.isAbsolute(value)
+    && (process.platform !== 'win32' || path.win32.parse(value).root.length > 1);
+}
+
+/** Keep discovery and diagnostics on the same selection until restart. */
+export function selectHubData(config?: ArgusConfig): HubDataSelection {
+  if (selectedHubData) return selectedHubData;
+  const override = process.env.ARGUS_HUB_DATA;
+  if (override) return selectedHubData = { source: 'env', directory: override };
+  const hubData = (config ?? readConfig()).hubData;
+  if (hubData === undefined) return selectedHubData = { source: 'none' };
+  const directory = fullyQualified(hubData) ? hubData : undefined;
+  return selectedHubData = { source: 'config', directory };
+}
+
+/** Local diagnostics report directory availability without disclosing its path. */
+export function hubDataStatus() {
+  const { source, directory } = selectHubData();
+  if (source === 'none') return { source, state: 'off' };
+  try {
+    if (directory && fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return { source, state: 'ready' };
+  } catch { /* Permission errors and malformed paths are also unavailable. */ }
+  return { source, state: 'invalid_directory' };
+}
+
+type HubVaultSelection = { source: 'config' | 'env' | 'default'; entry?: string };
+let selectedHubVaultLib: HubVaultSelection | undefined;
+let vaultProbeStarted = false;
+let vaultKeyLoaded = false;
+
+export function selectHubVaultLib(config?: ArgusConfig): HubVaultSelection {
+  if (selectedHubVaultLib) return selectedHubVaultLib;
+  const override = process.env.ARGUS_VAULT_LIB;
+  const configured = override ? undefined : (config ?? readConfig()).hubVaultLib;
+  let selection: HubVaultSelection;
+  if (override) selection = { source: 'env', entry: override };
+  else if (configured === undefined) selection = { source: 'default', entry: 'vault' };
+  else selection = { source: 'config', entry: fullyQualified(configured) ? configured : undefined };
+  if (config) selectedHubVaultLib = selection;
+  return selection;
+}
+
+export function startHubVaultProbe(): void {
+  if (vaultProbeStarted) return;
+  vaultProbeStarted = true;
+  const { source, entry } = selectHubVaultLib();
+  if (source === 'default' || !entry) return;
+  try {
+    const worker = new Worker(require.resolve('./hubPeerKeys'), { workerData: entry });
+    const timeout = setTimeout(() => { void worker.terminate(); }, 5000);
+    timeout.unref();
+    worker.once('message', (result: unknown) => { vaultKeyLoaded = result === true; });
+    worker.once('error', () => { vaultKeyLoaded = false; });
+    worker.once('exit', () => clearTimeout(timeout));
+    worker.unref();
+  } catch { /* A failed probe leaves the cached boolean false. */ }
+}
+
+export function hubDiagnostics() {
+  const data = hubDataStatus();
+  const { source } = selectHubVaultLib();
+  return {
+    ...(data.source !== 'none' && { hubDataDir: data }),
+    ...(source !== 'default' && { hubVaultLib: { source, keyLoaded: vaultKeyLoaded } }),
+  };
+}
+
+export function publicSettings(config: ArgusConfig) {
+  const { hubData, hubVaultLib, ...settings } = config;
+  return settings;
+}
 
 export function readConfig(failClosedForVpn = false): ArgusConfig {
   try {

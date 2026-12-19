@@ -20,7 +20,7 @@ import * as path from 'path';
 import type { WebSocket } from 'ws';
 
 import { killProc, killAllCliProcesses, plural, classifyError, API_ERROR_RE } from './cli';
-import { readConfig, writeConfig, DEFAULT_CONFIG, type ArgusConfig } from './config';
+import { readConfig, writeConfig, DEFAULT_CONFIG, publicSettings, type ArgusConfig } from './config';
 import { checkProviderVpn, isProviderVpnMode, listProviderVpnProfiles } from './providerVpn';
 import { providerVpnSetting } from '../shared/providerVpn';
 import { readFilePreview } from './filePreview';
@@ -559,7 +559,7 @@ export function attachClientHandlers(
         }
       }
     } else if (msg.type === 'getSettings') {
-      ws.send(JSON.stringify({ type: 'settings', settings: readConfig(true) }));
+      ws.send(JSON.stringify({ type: 'settings', settings: publicSettings(readConfig(true)) }));
     } else if (msg.type === 'restartDaemon') {
       hooks.onRestartRequest?.();
     } else if (msg.type === 'stopDaemon') {
@@ -685,11 +685,11 @@ export function attachClientHandlers(
         }
         const config = { ...readConfig(true), ...filtered };
         if (!writeConfig(config)) {
-          ws.send(JSON.stringify({ type: 'settings', settings: readConfig(true) }));
+          ws.send(JSON.stringify({ type: 'settings', settings: publicSettings(readConfig(true)) }));
           ws.send(JSON.stringify({ type: 'providerNotice', error: true, message: 'Could not save settings.' }));
           return;
         }
-        ws.send(JSON.stringify({ type: 'settings', settings: config }));
+        ws.send(JSON.stringify({ type: 'settings', settings: publicSettings(config) }));
         hooks.onSettingsChange?.();
       }
     } else if (msg.type === 'getInfo') {

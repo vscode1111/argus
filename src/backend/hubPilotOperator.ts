@@ -10,7 +10,7 @@ import { admissionsInFlight, fenceGraph, graphDraining, resumeGraph } from './gr
 import { graphFamilyOutstanding } from './graphFamily';
 import { pendingGraphDelivery, resumeGraphDelivery, scheduledRetry } from './agentDelivery';
 import { dirname, join } from 'node:path';
-import { CONFIG_PATH } from './config';
+import { CONFIG_PATH, hubDiagnostics } from './config';
 
 const company = 'scub111g';
 const keyPattern = /^[0-9a-f]{64}$/;
@@ -44,6 +44,7 @@ function status(store?: HubInterlockStore) {
     ...(store?.companyMode(company) ?? { mode: 'legacy', generation: 0 }),
     interlock: store !== undefined,
     shadowEffective: hubShadowEnabled(),
+    ...hubDiagnostics(),
     detachedOwner: !!detachedReceipts(agentGraphPath()),
     outstanding: store?.outstandingOperations(company) ?? [],
     bindings: store?.companyTransitions(company).map(({ key, state, bindingGeneration, transitionId }) =>
