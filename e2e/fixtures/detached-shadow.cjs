@@ -53,6 +53,13 @@ HubServiceClient.prototype.call = async function(method, args, timeout) {
     }
   }
   const reply = await call.call(this, method, args, timeout);
+  const dropTerminal = path.join(root, 'drop-terminal-ack');
+  if (method === 'report' && args.state === 'terminal' && fs.existsSync(dropTerminal)) {
+    fs.unlinkSync(dropTerminal);
+    process.send({ type: 'droppedTerminalAck', args });
+    this.close();
+    throw new HubOutcomeUnknown();
+  }
   process.send({ type: 'shadowReply', method, args, reply });
   if (method === 'admit' && process.env.ARGUS_HUB_INTERLOCK_DB) {
     const hold = path.join(root, 'pilot-hold-admission');

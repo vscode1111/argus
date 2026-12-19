@@ -28,10 +28,10 @@ function status(store?: HubInterlockStore) {
   };
 }
 
-async function projectedBindings(): Promise<ProjectedBinding[]> {
+async function projectedBindings(requirePilot = false): Promise<ProjectedBinding[]> {
   const hub = hubPilotService();
   if (!hub) throw Error('hub_unavailable');
-  const view = await hub.projection();
+  const view = await (requirePilot ? hub.pilotProjection() : hub.projection());
   if (view.company !== company || !view.super) throw Error('hub_pilot_bindings_incomplete');
   const supervisor = view.super;
   return [supervisor, ...view.teams.filter(team => ['staged', 'open'].includes(team.state))
@@ -121,7 +121,7 @@ export function createHubPilotOperator() {
             || work.node.parent !== superNode.node.nodeKey || review.node.parent !== superNode.node.nodeKey) {
             return fail('hub_pilot_bindings_incomplete');
           }
-          const projected = await projectedBindings();
+          const projected = await projectedBindings(true);
           if (nodes.some(({ identity }) => !projected.some(binding => binding.sessionId === identity.key
             && binding.bindingGeneration === identity.bindingGeneration))) return fail('hub_binding_changed');
         }

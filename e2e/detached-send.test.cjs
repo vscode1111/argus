@@ -91,7 +91,8 @@ async function pilotFixture(t, options = {}) {
   if (!options.workOnly) await registerWorker(review, { company, goal }, 'review', { ...worker, role: 'review', mode: 'plan' }, operation.expectedRevision);
   const file = path.join(data, 'pilot-ledger.sqlite');
   new Ledger(file, false, { create: true }).close();
-  const args = { data, ledgerPath: file, port: 0, registry: () => [company], keys: async () => key };
+  const args = { data, ledgerPath: file, port: 0, registry: () => [company], keys: async () => key,
+    commands: require(path.join(build, 'hub-commands.js')).hubCommands };
   daemon = await startDaemon(args);
   const confirmation = { quote: 'Use the isolated pilot inventory team.', quoteDate: '2026-12-18' };
   const orchestration = daemon.ledger.orchestration;
@@ -147,7 +148,7 @@ async function pilotFixture(t, options = {}) {
     store.setCompanyMode(company, 'legacy', 3);
   }
   return { ...setup, review, company, goal, control, runController, controllerEnv, projection,
-    store, adopt, closeHub, reopenHub, rollback, operations: orchestration.operations,
+    data, key, obligation, store, adopt, closeHub, reopenHub, rollback, operations: orchestration.operations,
     enterHubPilot: () => orchestration.setPilot(company, true, confirmation),
     leaveHubPilot: () => orchestration.setPilot(company, false, confirmation) };
 }
@@ -250,6 +251,178 @@ test('S3a cutover owner commands freeze, import, activate, report release blocke
   });
   assert.deepEqual([output.status.mode, output.status.generation, output.status.outstanding], ['legacy', 4, []]);
   assert.deepEqual(store.companyNodes(company), []);
+});
+
+async function cutoverFixture(t) {
+  const ownerKey = randomBytes(32).toString('hex');
+  const pilot = await pilotFixture(t, { pilotOwnerKey: ownerKey });
+  const { server, data, key, company, obligation } = pilot;
+  const { HubClient } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'hub-client.js'));
+  const hub = new HubClient({ data, scope: company, role: 'mcp-proxy', surface: 'cli', keys: async () => key });
+  t.after(() => hub.close());
+  async function team(...argv) {
+    const reply = await hub.call('cli.run', { argv: ['team', ...argv] });
+    assert.equal(reply.code, 0, reply.stderr);
+    return JSON.parse(reply.stdout);
+  }
+  async function hubMode(action, mode) {
+    const approval = ['--quote', 'Approve the inventory trial transition.', '--quote-date', '2026-12-19'];
+    assert.deepEqual(await team('pilot', action, ...approval), { company, mode });
+  }
+  function op(...args) {
+    return new Promise((resolve, reject) => {
+      const env = { ...process.env, ARGUS_DAEMON_FILE: path.join(server.dir, 'daemon.json') };
+      delete env.ARGUS_AGENT_TOKEN;
+      delete env.ARGUS_AGENT_SCOPE_TOKEN;
+      const child = spawn(process.execPath, [path.join(__dirname, '../scripts/hub-pilot.js'), ...args],
+        { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.on('error', reject);
+      child.on('close', exit => {
+        try { resolve({ exit, ...JSON.parse(stdout) }); } catch { reject(Error(stderr || 'Missing owner CLI response')); }
+      });
+      child.stdin.end(ownerKey + '\n');
+    });
+  }
+  async function success(...args) {
+    const reply = await op(...args);
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply;
+  }
+  const view = await team('show', obligation);
+  const work = view.teams[0].bindings.find(binding => binding.node.role === 'work');
+  const review = view.teams[0].bindings.find(binding => binding.node.role === 'review');
+  const bindings = [view.super, work, review];
+  async function prepare() {
+    await success('freeze');
+    await hubMode('on', 'pilot');
+    for (const item of bindings) {
+      const result = await success('import', item.sessionId, String(item.bindingGeneration));
+      assert.equal(result.identity.state, 'managed');
+    }
+  }
+  return { ...pilot, op, success, prepare, hubMode, work, reviewBinding: review, superBinding: view.super };
+}
+
+test('S3a R1-1 and R1-6: two complete pilot windows preserve receipts on unchanged bindings', pilotBuild, async t => {
+  const pilot = await cutoverFixture(t);
+  const { server, company, owner, operations, store, work, reviewBinding, superBinding } = pilot;
+  let parent = pilot.parent;
+  let controllerEnv = pilot.controllerEnv;
+  const old = [];
+  async function control(action, binding, id, label) {
+    const { stdout } = await pilot.runController([action, '--company', company, '--goal', pilot.goal,
+      '--key', binding.node.nodeKey, '--operation-id', id, ...(action === 'send' ? ['--detach', '--text', label] : [])], controllerEnv);
+    return JSON.parse(stdout);
+  }
+  for (const cycle of [1, 2]) {
+    await pilot.prepare();
+    assert.equal((await pilot.success('hub')).status.generation, (cycle - 1) * 4 + 2);
+    parent.send({ type: 'send', mode: 'edit', text: 'Hold inventory' });
+    const admission = () => server.spawns.find(frame => frame.type === 'shadowReply' && frame.method === 'admit'
+      && frame.args.principal === 'owner-ui');
+    await until(() => admission() && operations.lookup(company, admission().args.operationKey).state === 'admitted');
+    assert.equal(matchingStarts(server, owner, 'Hold inventory'), 1);
+    for (const binding of [work, reviewBinding]) {
+      const id = `window-${cycle}-${binding.node.role}`;
+      const label = `Check ${binding.node.role} inventory in window ${cycle}`;
+      const sent = await control('send', binding, id, label);
+      assert.equal(sent.status, 'admitted');
+      await until(() => server.spawns.some(frame => frame.type === 'shadowReply' && frame.method === 'report'
+        && frame.args.state === 'terminal' && frame.args.nativeTurn === sent.turnId));
+      const receipt = await control('receipt', binding, id);
+      assert.deepEqual([receipt.status, receipt.turnId, matchingStarts(server, binding.sessionId, label)],
+        ['terminal', sent.turnId, 1]);
+      old.push({ binding, id, label, turnId: sent.turnId });
+    }
+    assert.equal((await pilot.request(parent, { type: 'stop' })).type, 'sessionStopAccepted');
+    const ownerOp = admission().args.operationKey;
+    await until(() => operations.lookup(company, ownerOp).state === 'terminal');
+    assert.deepEqual([store.journal(ownerOp).state, store.journal(ownerOp).units], ['terminal', 3]);
+    await pilot.success('freeze');
+    const blocked = await pilot.op('release', owner);
+    assert.equal(blocked.code, 'hub_transition_outstanding');
+    assert.ok(blocked.outstanding.some(row => row.operationKey === ownerOp && row.state === 'terminal'));
+    await server.restart();
+    await until(() => store.journal(ownerOp).state === 'acknowledged');
+    assert.equal(store.journal(ownerOp).units, 0);
+    for (const binding of [work, reviewBinding, superBinding]) await pilot.success('release', binding.sessionId);
+    await pilot.hubMode('off', 'shadow');
+    assert.equal((await pilot.success('legacy')).status.generation, cycle * 4);
+
+    parent = await server.connect(server.dir, owner);
+    parent.send({ type: 'send', mode: 'edit', text: 'Check resumed inventory' });
+    await parent.wait(frame => frame.type === 'done', 5000);
+    await until(() => server.spawns.some(frame => frame.type === 'identity' && frame.id === owner));
+    const caller = server.spawns.find(frame => frame.type === 'identity' && frame.id === owner);
+    controllerEnv = { ...controllerEnv, ARGUS_AGENT_TOKEN: caller.agentToken };
+    for (const { binding, id, label, turnId } of old) {
+      const receipt = await control('receipt', binding, id);
+      const replay = await control('send', binding, id, label);
+      assert.deepEqual([receipt.status, receipt.turnId, replay.status, replay.turnId, matchingStarts(server, binding.sessionId, label)],
+        ['terminal', turnId, 'terminal', turnId, 0]);
+    }
+    const fresh = `Check fresh legacy inventory after window ${cycle}`;
+    const legacyId = `legacy-window-${cycle}`;
+    const accepted = await control('send', work, legacyId, fresh);
+    assert.ok(accepted.turnId);
+    assert.equal(matchingStarts(server, work.sessionId, fresh), 1);
+    const deadline = Date.now() + 5000;
+    while ((await control('receipt', work, legacyId)).status !== 'terminal') {
+      assert.ok(Date.now() < deadline, 'legacy send settled before the next cutover');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const plain = await server.connect(path.join(server.dir, 'ordinary'), undefined, `plain-${cycle}`);
+    plain.send({ type: 'configureSession', providerId: 'codex', model: 'inventory-model', effort: 'low' });
+    await plain.wait(frame => frame.type === 'sessionConfigured');
+    const label = `Check ordinary shipping after window ${cycle}`;
+    plain.send({ type: 'send', mode: 'edit', text: label });
+    const plainId = (await plain.wait(frame => frame.type === 'sessionId')).id;
+    await plain.wait(frame => frame.type === 'done', 5000);
+    assert.equal(matchingStarts(server, plainId, label), 1);
+  }
+});
+
+test('S3a R1-4: a pinned receipt lookup acknowledges a matching terminal fact before release', pilotBuild, async t => {
+  const pilot = await cutoverFixture(t);
+  const { server, reviewBinding: review, store, operations, company } = pilot;
+  await pilot.prepare();
+  await pilot.success('hub');
+  fs.writeFileSync(path.join(server.dir, 'drop-terminal-ack'), '');
+  const id = 'receiving-ack';
+  const label = 'Check receiving acknowledgment';
+  const sent = await pilot.control('send', review.node.nodeKey, id, label);
+  assert.equal(sent.receipt?.status, 'admitted');
+  const dropped = () => server.spawns.find(frame => frame.type === 'droppedTerminalAck' && frame.args.nativeTurn === sent.receipt.turnId);
+  await until(dropped);
+  const opKey = dropped().args.operationKey;
+  assert.equal(operations.lookup(company, opKey).state, 'terminal');
+  await pilot.success('freeze');
+  assert.equal((await pilot.op('release', review.sessionId)).code, 'hub_transition_outstanding');
+  const receipt = (await pilot.control('receipt', review.node.nodeKey, id)).receipt;
+  assert.deepEqual([receipt.status, receipt.turnId], ['terminal', sent.receipt.turnId]);
+  const replay = (await pilot.control('send', review.node.nodeKey, id, label)).receipt;
+  assert.deepEqual([replay.status, replay.turnId], ['terminal', sent.receipt.turnId]);
+  assert.equal(matchingStarts(server, review.sessionId, label), 1);
+  assert.equal((await pilot.success('release', review.sessionId)).identity.state, 'plain');
+  assert.deepEqual([store.journal(opKey).state, store.journal(opKey).units], ['acknowledged', 0]);
+  assert.equal(store.journal(opKey).version, dropped().args.version + 1);
+});
+
+test('S3a R1-5: leaving Hub pilot after import keeps Argus frozen at activation', pilotBuild, async t => {
+  const pilot = await cutoverFixture(t);
+  await pilot.prepare();
+  await pilot.hubMode('off', 'shadow');
+  const reply = await pilot.op('hub');
+  assert.equal(reply.code, 'pilot_mode_off', JSON.stringify(reply));
+  const { status } = await pilot.success('status');
+  assert.deepEqual([status.mode, status.generation], ['frozen', 1]);
+  const label = 'Check shipment activation guard';
+  assert.notEqual((await pilot.control('send', pilot.work.node.nodeKey, 'shadow-activation', label)).exit, 0);
+  assert.equal(matchingStarts(pilot.server, pilot.work.sessionId, label), 0);
+  assert.equal(pilot.server.spawns.filter(frame => frame.type === 'shadowCall' && frame.method === 'admit').length, 0);
 });
 
 test('S3a pinned controller admits Work and Review, refuses a cold outage and replays after rollback', pilotBuild, async t => {

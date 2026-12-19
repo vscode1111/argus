@@ -470,6 +470,16 @@ export class HubAdapter {
       } catch { /* Keep the last proof when a lookup cannot advance it. */ }
       return this.preserve(opKey, operationId, preserve);
     }
+    if (record.state === 'terminal') {
+      // The receipt is already durable locally. A matching Hub terminal fact also proves
+      // that the report was accepted even if its acknowledgement was lost.
+      try {
+        const remote = await this.withTimeout(this.deps.hub.lookup(opKey));
+        if (remote.operationKey === opKey && remote.state === 'terminal' && remote.nativeTurn === record.nativeTurn
+          && remote.outcome === record.outcome && (remote.version ?? 0) >= record.version) this.deps.store.acknowledge(opKey);
+      } catch { /* Release stays fenced unless another caller has already settled it. */ }
+      return receiptOf(operationId, record);
+    }
     if (record.state !== 'unknown') return receiptOf(operationId, record);
     let disposition: HubDisposition;
     try { disposition = await this.withTimeout(this.deps.hub.lookup(opKey)); } catch { return receiptOf(operationId, record); }

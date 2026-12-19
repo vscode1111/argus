@@ -226,7 +226,7 @@ export interface HubShadowApi extends HubProjectionApi {
   /** The end of an observed, admitted send: only a terminal or abandoned fact releases the Hub's shadow occupancy. */
   report(fact: HubFact): Promise<void>;
 }
-export type HubServiceApi = HubClient & HubLookup & HubShadowApi;
+export type HubServiceApi = HubClient & HubLookup & HubShadowApi & { pilotProjection(): Promise<HubProjection> };
 
 // --- request shapes. The Hub validates every request with a strict schema (extra or missing fields are refused as
 // `invalid_arguments`), so each shape is built here, in one place, and a conformance test runs them through the Hub's
@@ -328,6 +328,7 @@ export function serviceHub(client: Pick<HubServiceClient, 'call'>, options: Serv
     },
     lookup: async operationKey => dispositionReply(replyRecord(await call('lookup', lookupArgs(company, operationKey))), operationKey),
     projection: async () => await call('team.projection', projectionArgs(company)) as HubProjection,
+    pilotProjection: async () => await call('team.pilot-projection', projectionArgs(company)) as HubProjection,
     observe: async args => await call('shadow.observe', args) as ShadowObserveReply,
   };
 }
