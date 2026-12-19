@@ -367,20 +367,22 @@ test('repeated health polls stay live during one delayed startup vault probe', a
   assert.equal(fs.readFileSync(marker, 'utf8'), 'read\n');
 });
 
-test('Vault probe timeout stops its recorded process and blocked native child', async t => {
+for (const stopDaemon of [false, true]) test(stopDaemon
+  ? 'hard daemon stop reaps the Vault probe and native child within 1.5 seconds'
+  : 'Vault probe timeout stops its recorded process and blocked native child', async t => {
   const f = await fixture(t);
   const receipt = path.join(f.root, 'probe-pids.json');
   const native = path.join(f.root, 'registry-runner.cjs');
   fs.writeFileSync(native, `
     require('node:fs').writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({
-      native: process.pid, probe: Number(process.env.FIXTURE_PROBE_PID),
+      native: process.pid, probe: Number(process.env.FIXTURE_PROBE_PID), guardian: Number(process.env.FIXTURE_GUARDIAN_PID),
     }));
     setTimeout(() => {}, 9500);
   `);
   const vault = fixtureVault(f);
   fs.appendFileSync(vault, `
     exports.getKey = () => require('node:child_process').execFileSync(process.execPath, [${JSON.stringify(native)}], {
-      env: { ...process.env, FIXTURE_PROBE_PID: String(process.pid) }, windowsHide: true,
+      env: { ...process.env, FIXTURE_PROBE_PID: String(process.pid), FIXTURE_GUARDIAN_PID: String(process.ppid) }, windowsHide: true,
     });
   `);
   if (process.env.ARGUS_TEST_VAULT_BUILD) {
@@ -407,9 +409,74 @@ test('Vault probe timeout stops its recorded process and blocked native child', 
   };
   f.cleanup.push(() => { if (alive(pids.native)) process.kill(pids.native); });
   assert.equal((await f.health(child.pid)).hubVaultLib.keyLoaded, false);
-  await until(() => !alive(pids.native) && !alive(pids.probe), 6100);
+  if (stopDaemon) {
+    const deadline = Date.now() + 1500;
+    await f.stop(child);
+    await until(() => !alive(pids.native) && !alive(pids.probe) && !alive(pids.guardian), Math.max(1, deadline - Date.now()));
+    assert.ok(Date.now() <= deadline);
+    assert.notEqual(pids.guardian, child.pid, 'the probe needs an independent IPC guardian');
+  } else {
+    await until(() => !alive(pids.native) && !alive(pids.probe), 6100);
+    assert.equal((await f.health(child.pid)).hubVaultLib.keyLoaded, false);
+  }
   assert.notEqual(pids.probe, child.pid);
-  assert.equal((await f.health(child.pid)).hubVaultLib.keyLoaded, false);
+});
+
+test('Vault probe receives a late IPC boolean before close', async () => {
+  const { EventEmitter } = require('node:events');
+  const { runInNewContext } = require('node:vm');
+  const child = Object.assign(new EventEmitter(), { pid: 123, connected: true });
+  const exports = {};
+  const modules = {
+    'node:child_process': { spawn: () => child },
+    'node:os': { homedir: () => 'fixture' },
+    'node:path': path,
+  };
+  const load = name => modules[name];
+  load.resolve = name => name;
+  const source = path.join(out, 'backend/hubVaultProbe.js');
+  runInNewContext(fs.readFileSync(source, 'utf8'), {
+    require: load, exports, module: { exports }, __filename: source,
+    process: { platform: 'win32', env: {}, execPath: process.execPath, execArgv: [] },
+    setTimeout: () => 1, clearTimeout() {},
+  });
+  const result = exports.probeHubVault('fixture');
+  child.emit('exit', 0);
+  child.emit('message', true);
+  child.emit('close', 0);
+  assert.equal(await result, true);
+});
+
+test('Vault probe skips cwd and PATH reg canaries and strips loader variables', { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t);
+  const windows = process.env.SystemRoot || 'C:\\Windows';
+  const system32 = path.join(windows, 'System32');
+  const vault = fixtureVault(f);
+  const marker = path.join(f.root, 'canary-ran');
+  const first = path.join(f.root, 'path-first');
+  fs.mkdirSync(first);
+  for (const dir of [f.root, first]) {
+    fs.writeFileSync(path.join(dir, 'reg.cmd'), `@echo canary>"${marker}"\r\n@exit /b 49\r\n`);
+  }
+  const preload = path.join(f.root, 'loader.cjs');
+  fs.writeFileSync(preload, `
+    if (/hub(?:PeerKeys|VaultProbe)\\.js$/.test(process.argv[1] || '')) {
+      require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'loader');
+    }
+  `);
+  fs.appendFileSync(vault, `
+    const { execFileSync, execSync } = require('node:child_process');
+    const where = execFileSync(${JSON.stringify(path.join(system32, 'where.exe'))}, ['reg.exe'], { encoding: 'utf8' });
+    if (where.trim().toLowerCase() !== ${JSON.stringify(path.join(system32, 'reg.exe').toLowerCase())} ||
+        process.env.NODE_OPTIONS || process.env.NODE_PATH || process.env.NoDefaultCurrentDirectoryInExePath !== '1') throw Error('Unsafe probe environment');
+    execSync('reg /?', { stdio: 'pipe' });
+  `);
+  f.settings({ hubVaultLib: vault });
+  const envPath = Object.keys(f.env).find(name => name.toLowerCase() === 'path') || 'Path';
+  const child = f.launch({ [envPath]: first + ';' + system32,
+    NODE_OPTIONS: '--require="' + preload.replaceAll('\\', '/') + '"', NODE_PATH: first });
+  await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true);
+  assert.equal(fs.existsSync(marker), false);
 });
 
 test('tsx daemon launcher loads the explicitly configured Vault', async t => {
@@ -819,7 +886,6 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
     const readFile = fs.readFileSync;
     fs.readFileSync = (file, ...args) => file === peerPath ? sealedPeers : readFile(file, ...args);
   `);
-  f.env.NODE_OPTIONS = '--require="' + vaultFixture.replaceAll('\\', '/') + '"';
   const bridge = net.createServer(socket => {
     streams.add(socket);
     socket.on('error', error => { if (error.code !== 'ECONNRESET') throw error; });
@@ -853,6 +919,8 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   const entry = path.join(installed, 'daemon.js');
   fs.writeFileSync(entry, `
     require(${JSON.stringify(privateHome)});
+    require(${JSON.stringify(vaultFixture)});
+    process.execArgv.push('--require', ${JSON.stringify(vaultFixture)});
     for (const name of ['ARGUS_HUB_DATA', 'ARGUS_VAULT_LIB', 'ARGUS_HUB_PEERS_FILE']) {
       if (process.env[name] !== undefined) throw Error('Private launch unexpectedly inherited ' + name);
     }

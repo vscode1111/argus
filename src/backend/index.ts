@@ -20,6 +20,7 @@ import { hubInterlockEnabled, isHubHidden } from './hubInterlock';
 import { createHubPilotOperator, runGraphDrainStatus } from './hubPilotOperator';
 import { lookupGrant, serveMedia } from './media';
 import { readConfig, CONFIG_PATH, hubDiagnostics, startHubVaultProbe } from './config';
+import { stopHubVaultProbes } from './hubVaultProbe';
 import { startUsagePoller } from './usagePoller';
 import { serveAgentScope } from './agentIdentity';
 import { createSuperNotify } from './superNotify';
@@ -491,6 +492,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   // and the extension pass nothing and stay alive).
   function shutdown(): void {
     runtimeReady = false;
+    stopHubVaultProbes();
     closeHubGoals();
     transferHttp?.close(); transferHttp = undefined;
     graphDelivery?.stop(); graphDelivery = undefined; removeDispatchListener();

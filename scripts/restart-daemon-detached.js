@@ -46,6 +46,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const system32 = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
 
 const CURRENT_FILE = path.join(os.homedir(), '.argus', 'daemon.json');
 const LEGACY_FILE = path.join(os.homedir(), '.claude', 'argus-daemon.json');
@@ -114,6 +115,7 @@ const CALLER_SCOPED = [
   /^VSCODE_/i,
   /^ARGUS_DAEMON_FORCE_START$/i,
 ];
+const NODE_LOADER = /^NODE_(?:OPTIONS|PATH|COMPILE_CACHE|PRESERVE_SYMLINKS|ICU_DATA|V8_COVERAGE|REDIRECT_WARNINGS|REPL_EXTERNAL_MODULE)$/i;
 
 // Persistent Windows environment (machine, then user, which wins), so a variable the
 // user deliberately configured - a corporate HTTPS_PROXY, an ANTHROPIC_BASE_URL -
@@ -128,7 +130,8 @@ function persistentEnv() {
   ];
   for (const key of keys) {
     let text = '';
-    try { text = execFileSync('reg', ['query', key], { encoding: 'utf8', windowsHide: true }); } catch { continue; }
+    const reg = path.win32.join(system32, 'reg.exe');
+    try { text = execFileSync(reg, ['query', key], { encoding: 'utf8', windowsHide: true }); } catch { continue; }
     for (const line of text.split(/\r?\n/)) {
       const m = line.match(/^\s{4}(\S(?:.*?\S)?)\s{4}(REG_SZ|REG_EXPAND_SZ)\s{4}(.*)$/);
       if (!m) continue;
@@ -147,6 +150,7 @@ function buildDaemonEnv(base = process.env) {
   const stripped = [];
   const restored = [];
   for (const [name, value] of Object.entries(base)) {
+    if (NODE_LOADER.test(name)) { stripped.push(name); continue; }
     if (!CALLER_SCOPED.some((re) => re.test(name))) { env[name] = value; continue; }
     const p = persistent.get(name.toLowerCase());
     if (p) { env[name] = p.value; restored.push(name); } else stripped.push(name);
@@ -241,8 +245,15 @@ function attempt(n) {
     return;
   }
   const { env, stripped, restored } = buildDaemonEnv();
+  if (process.platform === 'win32') {
+    for (const name of Object.keys(env)) {
+      if (/^(comspec|NoDefaultCurrentDirectoryInExePath)$/i.test(name)) delete env[name];
+    }
+    env.ComSpec = path.win32.join(system32, 'cmd.exe');
+    env.NoDefaultCurrentDirectoryInExePath = '1';
+  }
   const child = spawn(process.execPath, [daemonJs], {
-    ...(requireReplacement && { cwd: path.dirname(daemonJs) }),
+    cwd: os.homedir(),
     detached: true,
     stdio: 'ignore',
     windowsHide: true,

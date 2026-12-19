@@ -8,6 +8,7 @@ import { verifyPasswordAsync } from './auth';
 import type { TransferOperatorOptions } from './agentTransferHttp';
 import { broadcastToAllChannels } from './channel';
 import { readConfig, selectHubData, selectHubVaultLib } from './config';
+import { stopHubVaultProbes } from './hubVaultProbe';
 import { hubInterlock, hubInterlockEnabled } from './hubInterlock';
 import { loadTlsSettings } from './tls';
 import { scheduleModelDataRefresh } from './modelData';
@@ -143,6 +144,7 @@ let shuttingDown = false;
 function cleanup(): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  stopHubVaultProbes();
   // Only clear our own registration: a daemon that failed to bind (port owned by a
   // live daemon) must not delete the owner's file on its way out.
   if (!handingOff) clearDaemonInfo(process.pid);
