@@ -94,7 +94,7 @@ export interface HubWriteGate {
   /** Optional final check after all provider and receipt bookkeeping. */
   beforeNativeWrite?(): void;
   /** Correlated evidence that the native turn exists (a reply naming it). */
-  admitted(nativeTurn?: string): void;
+  admitted(nativeTurn?: string, liveProof?: () => boolean): void;
   /** Correlated evidence that the native turn ended. UI completion is not evidence. */
   ended(outcome: string, nativeTurn?: string): void;
   /** Every exit. Before commit: one durable abandoned fact and one report. After commit: no change. */
@@ -242,6 +242,9 @@ export class HubInterlock {
   }
 
   tagPrincipal(input: object, principal: HubPrincipal, token?: unknown): void { this.principals.set(input, { principal, token }); }
+  async recoverPilotAtStartup(): Promise<void> {
+    if (this.pilotCompany && this.store.companyMode(this.pilotCompany).mode !== 'legacy') await this.reconcilePilot?.();
+  }
   // A send nobody tagged and no scheduler names is `derived` (an error retry, a continuation):
   // managed work refuses it rather than guessing which request it repeats.
   private principalOf(input: TurnInput, admission?: SendAdmission): { principal: HubPrincipal; token?: unknown } {
@@ -452,11 +455,16 @@ export class HubInterlock {
   private reserveOperation(target: AdmittedTarget, record: IdentityRecord, callerKey?: string): string {
     const operationKey = callerKey ? 'op:' + createHash('sha256').update(callerKey).digest('hex').slice(0, 48) : randomUUID();
     let reserved: ReturnType<HubInterlockStore['reserve']>;
-    try { reserved = this.store.reserve(operationKey, record.key, digestOf(record.key, target.input), this.owner); }
+    try {
+      reserved = this.store.reserve(operationKey, record.key, digestOf(record.key, target.input), this.owner, undefined,
+        target.pilotGeneration === undefined ? undefined : { company: record.company!, generation: target.pilotGeneration,
+          identity: record, cancellation: target.durableGenerations.get(record.key) });
+    }
     catch (error) {
       const code = (error as Error).message;
       if (code === 'hub_journal_pressure') refuse(code, 'Journal pressure: no room to record this operation');
       if (code === 'hub_idempotency_conflict') refuse(code, 'This operation ID was already used for different input');
+      if (['hub_company_frozen', 'hub_identity_changed', 'hub_cancelled'].includes(code)) refuse(code, 'Pilot authority changed before reservation');
       refuse('hub_identity_unavailable', 'Managed identity uncertain: the dispatch journal is unavailable');
     }
     if (!reserved.created) refuseRepeated(reserved.record);
@@ -718,15 +726,17 @@ class ManagedStartGate implements HubWriteGate {
     this.phase = 'claimed';
     try { consume?.(); } catch (error) { this.revoke((error as Error).message || 'admission_refused'); throw error; }
   }
-  admitted(nativeTurn?: string): void {
+  admitted(nativeTurn?: string, liveProof?: () => boolean): void {
     if (this.phase !== 'claimed') return;
+    // The process-backed Claude proof is used for the pilot's live-supervision exception.
+    if (liveProof && this.target.pilotGeneration === undefined) return;
     try {
       const entry = this.interlock.store.markAdmitted(this.operationKey, nativeTurn);
       this.phase = 'admitted';
       const state = this.target.state;
       const runtime = state.runtime;
-      this.interlock.store.supervise(this.operationKey, () => !!runtime?.active && state.runtime === runtime
-        && (!nativeTurn || !runtime.activeTurnId || runtime.activeTurnId === nativeTurn));
+      this.interlock.store.supervise(this.operationKey, liveProof ?? (() => !!runtime?.active && state.runtime === runtime
+        && (!nativeTurn || !runtime.activeTurnId || runtime.activeTurnId === nativeTurn)));
       this.interlock.report({ operationKey: this.operationKey, state: 'admitted', version: entry.version, ...(nativeTurn && { nativeTurn }) });
     } catch { /* journal keeps `intent`: dispatch-uncertain until a fact or recovery */ }
   }
@@ -797,7 +807,10 @@ export function hubInterlock(): HubInterlock {
   };
   return instance = new HubInterlock({ store, hub, pilotCompany: 'scub111g', reconcilePilot: () => {
     const { HubAdapter } = require('./hubAdapter') as typeof import('./hubAdapter');
-    return HubAdapter.reconcile(store, api, 'scub111g');
+    const { preserveRecoveredReceipt } = require('./detachedSend') as typeof import('./detachedSend');
+    const { agentGraphService } = require('./agentGraphRequests') as typeof import('./agentGraphRequests');
+    return HubAdapter.reconcile(store, api, 'scub111g', undefined, undefined, undefined,
+      (receipt, record, context) => preserveRecoveredReceipt(agentGraphService().store, receipt, record, context));
   } });
 }
 /** Tests only: install an instance (or disable with undefined) without touching the config. */
@@ -864,8 +877,11 @@ export function routeHubSend(state: SessionState, input: TurnInput, options: Hub
 // Claude has no native turn ID: the `result` that ends the user's turn on the same process is the
 // correlated evidence. A pipe error, a timeout or a kill leaves the operation dispatch-uncertain.
 const claudeTurns = new WeakMap<SessionState, { gate: HubWriteGate; proc: object }>();
-export function awaitClaudeTurnEnd(state: SessionState, proc: object, gate: HubWriteGate): void {
-  if (gate.operationKey) claudeTurns.set(state, { gate, proc });
+export function awaitClaudeTurnEnd(state: SessionState, proc: NonNullable<SessionState['currentProc']>, gate: HubWriteGate): void {
+  if (!gate.operationKey) return;
+  claudeTurns.set(state, { gate, proc });
+  gate.admitted(undefined, () => claudeTurns.get(state)?.gate === gate && state.currentProc === proc
+    && !proc.killed && proc.exitCode == null && !!proc.stdin?.writable && !state.cliDone);
 }
 export function claudeTurnTracked(state: SessionState, proc: object | undefined): boolean {
   return !!proc && claudeTurns.get(state)?.proc === proc;

@@ -1748,6 +1748,33 @@ test('Codex: an interrupted completion settles the start, and the terminal fact 
   assert.deepEqual(double.facts.map(fact => [fact.state, fact.nativeTurn]), [['admitted', turnId], ['terminal', turnId]]);
 });
 
+test('round 2: Claude supervision bypass ends when the matching process loses stdin', async t => {
+  const { HubAdapter } = require(path.join(out, 'backend/hubAdapter'));
+  const store = new HubInterlockStore(storeFile());
+  makeManaged(store, CLAUDE_B, CLAUDE_SELECTION);
+  store.setCompanyMode('acme', 'hub', 1);
+  const double = hubDouble();
+  interlock(store, double.client, { pilotCompany: 'acme' });
+  const fake = fakeClaude();
+  useFakeSpawn(t, fake);
+  const { session } = claudeSession(CLAUDE_B);
+  await session.send(ownerSend('managed claude proof'));
+  const key = double.admits[0].operationKey;
+  const lookups = [];
+  const client = { ...double.client, lookup: async operationKey => {
+    lookups.push(operationKey);
+    return { operationKey, state: 'admitted', version: 3 };
+  } };
+  await HubAdapter.reconcile(store, client, 'acme', undefined, undefined, 'codex:other-worker');
+  assert.deepEqual(lookups, []);
+  fake.proc.stdin.writable = false;
+  await assert.rejects(() => HubAdapter.reconcile(store, client, 'acme', undefined, undefined, 'codex:other-worker'),
+    error => error.code === 'hub_dispatch_pending');
+  assert.deepEqual(lookups, [key]);
+  assert.deepEqual(double.facts.map(fact => fact.state), ['admitted']);
+  assert.equal(fake.writes.length, 1);
+});
+
 test('Claude: a task-notification result during the Stop of a journaled turn neither ends the Stop nor settles the turn', async t => {
   const store = new HubInterlockStore(storeFile());
   makeManaged(store, CLAUDE_B, CLAUDE_SELECTION);

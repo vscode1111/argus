@@ -64,6 +64,103 @@ const send = (adapter, store, over = {}, execution) => {
 };
 const code = expected => error => error.code === expected;
 
+for (const readopt of [false, true]) test(`round 2: reservation checks the target after reconciliation (re-adopt=${readopt})`, async () => {
+  let peer;
+  const { store, adapter, calls } = fixture({ hub: {
+    lookup: async operationKey => {
+      peer.beginTransition(WORK, 'release', 'release-before-reserve', COMPANY);
+      peer.resolveTransition(WORK, 'release-before-reserve', 'commit');
+      if (readopt) manage(peer, WORK, { team: 'task-1', nodeKey: 'work', role: 'work', workspace: 'D:/w/work', parent: 'super' }, { mode: 'edit' });
+      return { operationKey, state: 'terminal', version: 4, nativeTurn: 'review-turn', outcome: 'success' };
+    },
+    admit: async () => { throw new HubOutcomeUnknown(); },
+  } });
+  peer = new HubInterlockStore(store.file);
+  store.reserve('op:held-review', REVIEW, 'review-digest', OWNER);
+  store.claimIntent('op:held-review', () => undefined);
+  store.markAdmitted('op:held-review', 'review-turn');
+  const result = await send(adapter, store);
+  assert.equal(calls.admit.length, 0);
+  assert.equal(result.outcome, 'hub_identity_changed');
+  const reopened = new HubInterlockStore(store.file);
+  const staleKey = 'op:' + require('node:crypto').createHash('sha256').update('detached:op-1').digest('hex').slice(0, 48);
+  assert.equal(reopened.journal(staleKey), undefined);
+  assert.equal(reopened.usedUnits(), 0);
+  assert.equal(reopened.unsettled(COMPANY).length, 0);
+});
+
+for (const [change, expected] of [['cancel', 'hub_cancelled'], ['freeze', 'hub_company_frozen'], ['clock', 'hub_window_passed']]) {
+  test(`round 2: the final frame rechecks ${change} after committing the legacy receipt`, async () => {
+    const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+    const file = storeFile();
+    provisionDetachedReceipts(file, 'round-two');
+    const legacy = new DetachedReceipts(file, 'round-two', () => true);
+    let clock = 0;
+    let frames = 0;
+    const { store, adapter, calls } = fixture({ now: () => clock });
+    const peer = new HubInterlockStore(store.file);
+    const receipt = await send(adapter, store, {}, {
+      binding: 'binding', stopped: () => false, validate() {},
+      revokeWrite: () => legacy.revokeUnwritten('op-1'),
+      async dispatch(gate) {
+        gate.commit('start', () => {
+          legacy.claim('op-1', WORK, 'binding', 'digest', 1);
+          legacy.beforeWrite('op-1');
+          if (change === 'cancel') peer.advanceCancellation(WORK);
+          if (change === 'freeze') peer.setCompanyMode(COMPANY, 'frozen', 2);
+        }, { selection: SELECTION });
+        if (change === 'clock') clock = 10000;
+        gate.beforeNativeWrite();
+        frames++;
+      },
+    });
+    assert.equal(frames, 0);
+    assert.equal(receipt.outcome, expected);
+    assert.equal(legacy.lookup('op-1', 'binding').status, 'refused');
+    assert.equal(store.journal(calls.admit[0].operationKey).state, 'acknowledged');
+    assert.deepEqual(calls.report.map(fact => fact.state), ['abandoned']);
+  });
+}
+
+for (const startup of [true, false]) test(`round 2: terminal proof settles and mirrors once (startup=${startup})`, async () => {
+  const { createHash } = require('node:crypto');
+  const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  const operationId = 'recovery-probe';
+  const opKey = 'op:' + createHash('sha256').update('detached:' + operationId).digest('hex').slice(0, 48);
+  const terminal = { operationKey: opKey, state: 'terminal', nativeTurn: 'remote-turn', outcome: 'success', version: 4 };
+  const waiters = [];
+  const { store, adapter, client, calls } = fixture({ hub: { lookup: async () => startup ? terminal : new Promise(resolve => {
+    waiters.push(resolve);
+    if (waiters.length === 2) for (const ready of waiters) ready(terminal);
+  }) } });
+  const file = storeFile();
+  provisionDetachedReceipts(file, 'recovery');
+  const legacy = new DetachedReceipts(file, 'recovery', () => true);
+  let copies = 0;
+  const save = (receipt, digest) => { copies++; legacy.preserveHubReceipt(receipt, WORK, 'binding', 1, digest); };
+  store.reserve(opKey, WORK, 'hub-digest', OWNER, 'legacy-digest', undefined, { operationId, binding: 'binding', revision: 1 });
+  store.markUnknown(opKey);
+  const fresh = new HubInterlockStore(store.file);
+  if (startup) {
+    await assert.rejects(() => HubAdapter.reconcile(fresh, client, COMPANY, undefined, undefined, undefined, () => {
+      throw Error('private legacy mirror unavailable');
+    }), /private legacy mirror unavailable/);
+    assert.equal(fresh.journal(opKey).state, 'terminal');
+    assert.throws(() => fresh.beginTransition(WORK, 'release', 'release-before-mirror', COMPANY), /hub_transition_outstanding/);
+    await HubAdapter.reconcile(fresh, client, COMPANY, undefined, undefined, undefined,
+      (receipt, _record, fence) => save(receipt, fence.digest));
+  }
+  const msg = { type: 'getDetachedReceipt', company: COMPANY, goal: 'task-1', key: 'work', sessionId: WORK, agentToken: 'token-super', operationId };
+  const results = await Promise.all([adapter.getDetachedReceipt(msg, save), adapter.getDetachedReceipt(msg, save)]);
+  assert.deepEqual(results[0], results[1]);
+  assert.equal(results[0].turnId, terminal.nativeTurn);
+  assert.equal(copies, 1);
+  assert.equal(fresh.journal(opKey).version, 4);
+  assert.equal(legacy.lookup(operationId, 'binding', 'legacy-digest').status, 'terminal');
+  assert.equal(calls.dispatch.length, 0);
+  assert.equal(fresh.usedUnits(), 0);
+});
+
 for (const applied of [true, false]) test(`round 1: released worker terminal acknowledgement after reopening (Hub applied=${applied})`, async () => {
   let attempts = 0;
   let disposition = 'admitted';

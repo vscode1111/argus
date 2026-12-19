@@ -26,7 +26,7 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
     parent.send({ type: 'configureSession', providerId: 'codex', model: 'inventory-model', effort: 'low' });
     await parent.wait(frame => frame.type === 'sessionConfigured');
   }
-  parent.send({ type: 'send', text: 'Prepare inventory' });
+  parent.send({ type: 'send', text: 'Prepare inventory', ...(pilot && parentProviderId === 'claude' && { mode: 'edit' }) });
   const owner = (await parent.wait(f => f.type === 'sessionId')).id;
   await parent.wait(f => f.type === 'done');
   const token = server.spawns.find(f => f.type === 'identity' && f.id === owner).agentToken;
@@ -79,7 +79,8 @@ async function pilotFixture(t, options = {}) {
   let daemon;
   t.after(async () => { await daemon?.close(); fs.rmSync(data, { recursive: true, force: true }); });
   const key = randomBytes(32);
-  const setup = await fixture(t, true, undefined, false, 'codex', { key, data }, true);
+  const provider = options.provider ?? 'codex';
+  const setup = await fixture(t, true, undefined, false, provider, { key, data }, true);
   const { server, owner, operation, request, parent, registerWorker, worker } = setup;
   const { company, goal } = operation;
   const scopeToken = server.spawns.find(f => f.type === 'identity' && f.id === owner).scopeToken;
@@ -93,8 +94,9 @@ async function pilotFixture(t, options = {}) {
   const confirmation = { quote: 'Use the isolated pilot inventory team.', quoteDate: '2026-12-18' };
   const orchestration = daemon.ledger.orchestration;
   const graph = readArgusGraph(path.join(server.dir, 'graph.sqlite'));
-  orchestration.teams.registerSuper(company, { sessionId: owner, provider: 'codex', workspace: server.dir, mode: 'edit',
-    model: worker.model, effort: worker.effort, thinking: true }, confirmation, graph);
+  const { selection } = await request(parent, { type: 'getSessionControl' });
+  orchestration.teams.registerSuper(company, { sessionId: owner, provider, workspace: server.dir, mode: 'edit',
+    model: selection.model, effort: selection.effort, thinking: selection.thinking }, confirmation, graph);
   const obligation = daemon.ledger.addObligation({ company, text: 'Inventory' }).id;
   assert.equal(daemon.ledger.linkObligationGoal({ id: obligation, company, goal }), true);
   orchestration.teams.confirmTeam(company, { obligationId: obligation, goal }, confirmation, graph);
@@ -322,7 +324,31 @@ test('S3a round 1: pinned controller sends Work during its owner turn and Review
   assert.equal((await request(parent, { type: 'stop' })).type, 'sessionStopAccepted');
 });
 
-test('S3a round 1: a Hub-only terminal receipt survives rollback without replaying native input', pilotBuild, async t => {
+test('S3a round 2: Claude supervises a pinned child and Stop fences its matching stdin frame', pilotBuild, async t => {
+  const { server, owner, control, request, parent, store, operations, company } = await pilotFixture(t, { provider: 'claude', workOnly: true });
+  const trace = () => server.spawns.filter(frame => frame.type === 'nativeClaudeStart' && frame.sessionId === owner);
+  const stop = path.join(server.dir, 'detached-claude-stop-at-frame');
+  fs.writeFileSync(stop, '');
+  parent.frames.length = 0;
+  parent.send({ type: 'send', mode: 'edit', text: 'Claude input fenced at its own stdin' });
+  await parent.wait(frame => frame.type === 'done' && frame.interrupted);
+  const fence = server.spawns.find(frame => frame.type === 'claudeFrameStop' && frame.sessionId === owner);
+  assert.ok(fence?.pid);
+  assert.equal(trace().some(frame => frame.payload === 'Claude input fenced at its own stdin'), false);
+  await until(() => server.spawns.some(frame => frame.type === 'shadowReply' && frame.method === 'report' && frame.args.state === 'abandoned'));
+  parent.send({ type: 'send', mode: 'edit', text: 'Hold inventory' });
+  await until(() => trace().some(frame => frame.payload === 'Hold inventory'));
+  assert.equal(trace().find(frame => frame.payload === 'Hold inventory').pid, fence.pid);
+  const held = server.spawns.filter(frame => frame.type === 'shadowReply' && frame.method === 'admit' && frame.args.principal === 'owner-ui').at(-1);
+  const child = await control('send', 'worker', 'claude-supervised-work');
+  assert.equal(child.exit, 0, JSON.stringify(child));
+  assert.ok(child.receipt.turnId);
+  assert.equal(store.journal(held.args.operationKey).state, 'admitted');
+  assert.equal(operations.lookup(company, held.args.operationKey).state, 'admitted');
+  assert.equal((await request(parent, { type: 'stop' })).type, 'sessionStopAccepted');
+});
+
+for (const initial of ['terminal', 'admitted', 'restart']) test(`S3a Hub-only ${initial} receipt survives recovery without replaying native input`, pilotBuild, async t => {
   const { server, owner, parent, operation, request, company, store, control, operations, rollback } = await pilotFixture(t);
   const { snapshot } = await request(parent, { type: 'getAgentGraph' });
   const parentNode = snapshot.nodes.find(node => node.id === owner);
@@ -336,23 +362,56 @@ test('S3a round 1: a Hub-only terminal receipt survives rollback without replayi
   const payload = 'The Hub already knows this inventory turn';
   const operationKey = 'op:' + createHash('sha256').update('detached:' + operationId).digest('hex').slice(0, 48);
   const turn = 'remote-inventory-turn';
+  const digest = hash(['send', payload, binding.mode, target.id, binding.bindingGeneration, graphIdentity]);
   assert.equal(operations.admit({ operationKey, company, identityKey: target.id, callerKey: owner, principal: 'agent', kind: 'start',
     bindingGeneration: binding.bindingGeneration, expectedMode: binding.mode,
-    digest: hash(['send', payload, binding.mode, target.id, binding.bindingGeneration, graphIdentity]) }).result, 'authorized');
-  operations.report({ operationKey, company, state: 'terminal', version: 4, nativeTurn: turn, outcome: 'success' });
+    digest }).result, 'authorized');
+  operations.report({ operationKey, company, state: initial === 'admitted' ? 'admitted' : 'terminal', version: 3, nativeTurn: turn,
+    ...(initial !== 'admitted' && { outcome: 'success' }) });
   const { DatabaseSync } = require('node:sqlite');
   const ledger = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'), { readOnly: true });
   try { assert.equal(ledger.prepare('SELECT 1 FROM detached_send_v1 WHERE operation=?').get(operationId), undefined); }
   finally { ledger.close(); }
+  if (initial === 'restart') {
+    const revision = snapshot.scopes.find(scope => scope.company === company && scope.goal === operation.goal).revision;
+    const legacyDigest = hash(['send', payload, snapshot.storeId, edge.grantId, revision, binding.mode,
+      binding.selection.model, binding.selection.effort]);
+    store.reserve(operationKey, target.id, digest, { pid: server.info.pid, instance: 'prior-pilot-process' }, legacyDigest,
+      undefined, { operationId, binding: graphIdentity, revision });
+    store.markUnknown(operationKey);
+    await server.restart();
+    await until(() => store.journal(operationKey).state === 'acknowledged');
+    const reopened = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'), { readOnly: true });
+    try {
+      const mirrored = reopened.prepare('SELECT status,native,outcome FROM detached_send_v1 WHERE operation=?').get(operationId);
+      assert.deepEqual({ ...mirrored }, { status: 'terminal', native: turn, outcome: 'success' });
+    } finally { reopened.close(); }
+    assert.equal(matchingStarts(server, target.id, payload), 0);
+    return;
+  }
   const first = await control('send', 'worker', operationId, payload);
   assert.equal(first.receipt?.turnId, turn, JSON.stringify(first));
-  assert.equal(first.receipt?.status, 'terminal');
+  assert.equal(first.receipt?.status, initial);
+  if (initial === 'admitted') {
+    operations.report({ operationKey, company, state: 'terminal', version: 4, nativeTurn: turn, outcome: 'success' });
+    const reconcile = await control('send', 'review', 'reconcile-before-release');
+    assert.equal(reconcile.exit, 0, JSON.stringify(reconcile));
+    await until(() => server.spawns.some(frame => frame.type === 'shadowReply' && frame.method === 'report'
+      && frame.args.state === 'terminal' && frame.args.nativeTurn === reconcile.receipt.turnId));
+    assert.equal(store.existingDisposition(operationKey).state, 'terminal');
+  }
   rollback();
   const read = await control('receipt', 'worker', operationId);
   const retry = await control('send', 'worker', operationId, payload);
   assert.equal(matchingStarts(server, target.id, payload), 0, JSON.stringify({ read, retry }));
-  assert.deepEqual(read.receipt, first.receipt);
-  assert.deepEqual(retry.receipt, first.receipt);
+  const terminal = { ...first.receipt, status: 'terminal', outcome: 'success' };
+  // Start the fresh operation before checking the stale receipt so both effects appear in red evidence.
+  const freshText = 'Fresh inventory after releasing the copied turn';
+  const fresh = await control('send', 'worker', 'fresh-after-copied-turn', freshText);
+  assert.deepEqual(read.receipt, terminal, JSON.stringify({ read, fresh }));
+  assert.deepEqual(retry.receipt, terminal);
+  assert.equal(fresh.exit, 0, JSON.stringify(fresh));
+  assert.equal(matchingStarts(server, target.id, freshText), 1);
 });
 
 test('S3a round 1: rollback counting isolates the Review payload from supervisor native traffic', pilotBuild, async t => {
@@ -2187,6 +2246,10 @@ for (const reason of ['stop', 'failure', 'grant', 'mode']) {
     assert.equal((await request(parent, send)).receipt.status, 'queued');
     if (reason === 'stop') {
       assert.equal((await request(client, { type: 'stop' })).type, 'sessionStopAccepted');
+    } else if (reason === 'failure') {
+      // The provider records terminal evidence before emitting this error. Start the
+      // SQLite observer after that write so this test exercises ordinary cancellation.
+      await client.wait(frame => frame.type === 'error' && frame.text?.includes('Synthetic failure'));
     } else if (reason === 'grant') {
       const relationship = { parent: owner, child: operation.sessionId, kind: 'delegates' };
       assert.ok((await request(parent, { ...relationship, type: 'unlinkAgents' })).ok);

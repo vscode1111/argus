@@ -12,7 +12,7 @@ import { runtime, restoreSelection } from './providers/registry';
 import { sameWorkspace } from './providers/store';
 import { captureHubStop, hubInterlock, hubInterlockActive, hubInterlockEnabled, hubPilotService, HubUnavailable } from './hubInterlock';
 import type { Receipt } from './hubAdapter';
-import type { JournalOwner, ManagedNode } from './hubInterlockStore';
+import type { JournalOwner, JournalRecord, LegacyRecovery, ManagedNode } from './hubInterlockStore';
 import { CodexSession } from './providers/codex';
 import { hubShadowEnabled } from './hubShadowSwitch';
 import type { SessionState } from './sessionState';
@@ -83,6 +83,12 @@ export function detachedCommand(store: AgentGraph, msg: Record<string, unknown>,
 }
 let pilotOwner: JournalOwner | undefined;
 
+export function preserveRecoveredReceipt(graph: AgentGraph, receipt: Receipt, record: JournalRecord, context: LegacyRecovery): void {
+  const receipts = detachedReceipts(graph.file);
+  if (!receipts) throw Error('detached_owner_unavailable');
+  receipts.preserveHubReceipt(receipt, record.identityKey, context.binding, context.revision, context.digest);
+}
+
 async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, init: Init, reserved: Reserved) {
   const { AdapterError, HubAdapter } = require('./hubAdapter') as typeof import('./hubAdapter');
   if (msg.type === 'sendWhenIdle') throw new AdapterError('hub_s3b_only');
@@ -104,6 +110,7 @@ async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, in
   const unavailable = async (): Promise<never> => { throw new HubUnavailable(); };
   const adapter = new HubAdapter({ company, store, hub: hub ?? { admit: unavailable, report: unavailable, lookup: unavailable },
     owner: pilotOwner ??= { pid: process.pid, instance: randomUUID() }, resolveCaller: token => findAgentState(token)?.sessionId,
+    preserveRecovered: (receipt, record, context) => preserveRecoveredReceipt(graph, receipt, record, context),
     pilotSupervisor: () => store.companyNodes(company).find(node => node.node.role === 'super')?.identity.key,
     dispatch: unavailable, stopDecision: () => ({ allowed: false, code: 'agent_forbidden' }), interrupt: () => {} });
   const response = (receipt: Receipt) => ({ version: 1 as const, sessionId, ...receipt });
@@ -142,7 +149,7 @@ async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, in
     const stopped = captureHubStop(state);
     return response(await adapter.sendDetached(msg, {
       binding: selected.identity, stopped, validate,
-      legacyDigest: digest, preserveReceipt: receipt => preserve(receipt, digest),
+      legacyDigest: digest, legacyRevision: selected.revision, preserveReceipt: receipt => preserve(receipt, digest),
       isLive: turn => state.runtime?.activeTurnId === turn && state.runtime.active,
       revokeWrite: () => { if (legacyClaimed) receipts.revokeUnwritten(operationId); },
       async dispatch(gate, adapterTarget) {

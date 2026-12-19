@@ -7,6 +7,7 @@ import { verifyPasswordAsync } from './auth';
 import type { TransferOperatorOptions } from './agentTransferHttp';
 import { broadcastToAllChannels } from './channel';
 import { readConfig } from './config';
+import { hubInterlock, hubInterlockEnabled } from './hubInterlock';
 import { loadTlsSettings } from './tls';
 import { scheduleModelDataRefresh } from './modelData';
 import { readServerVersion } from './version';
@@ -219,6 +220,13 @@ async function listen(attempt = 0): Promise<void> {
       startedAt: Date.now(),
     };
     writeDaemonInfo(registration);
+    if ((cfg as { hubInterlock?: unknown }).hubInterlock === true && hubInterlockEnabled()) {
+      // Startup recovery may wait for the Hub. Leave the local server ready, and the admission gate
+      // will repeat reconciliation if startup cannot obtain the required proof.
+      void Promise.resolve().then(() => hubInterlock().recoverPilotAtStartup()).catch(error => {
+        console.warn('[argus-daemon] Pilot recovery pending:', (error as Error).message);
+      });
+    }
     // unref: re-asserting our registration is housekeeping, never a reason to keep the
     // process alive past its idle shutdown.
     setInterval(healRegistration, REGISTRATION_HEAL_MS).unref();

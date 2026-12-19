@@ -9,6 +9,26 @@ const channel = require('../../out/backend/channel');
 const root = path.dirname(process.env.ARGUS_GRAPH_DB);
 const file = name => path.join(root, 'detached-' + name);
 const setting = name => fs.existsSync(file(name));
+if (process.env.ARGUS_HUB_INTERLOCK_DB) {
+  const execution = require('../../out/backend/providers/claudeExecution');
+  const { cancelHubStart } = require('../../out/backend/hubInterlock');
+  const handleSend = execution.handleSend;
+  execution.handleSend = function(state, input, ...args) {
+    if (!setting('claude-stop-at-frame')) return handleSend.call(this, state, input, ...args);
+    const log = state.sendLog;
+    const current = state.currentProc;
+    state.sendLog = (level, message, ...fields) => {
+      log(level, message, ...fields);
+      if (message.startsWith('stdin:') && current?.pid && state.currentProc === current) {
+        fs.unlinkSync(file('claude-stop-at-frame'));
+        cancelHubStart(state);
+        process.send({ type: 'claudeFrameStop', sessionId: state.sessionId, pid: current.pid });
+      }
+    };
+    try { return handleSend.call(this, state, input, ...args); }
+    finally { state.sendLog = log; }
+  };
+}
 const request = AppServerRpc.prototype.request;
 AppServerRpc.prototype.request = async function(method, params, before, after, proof) {
   if (method === 'thread/start' && setting('slot-start-hold')) {

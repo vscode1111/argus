@@ -41,6 +41,9 @@ export interface JournalRecord {
 }
 /** The process and interlock instance that reserved an operation. Recovery never touches a live owner's rows. */
 export interface JournalOwner { pid: number; instance: string }
+export interface PilotReservation { company: string; generation: number; identity: IdentityRecord; caller?: IdentityRecord; cancellation?: number }
+export interface LegacyRecovery { operationId: string; binding: string; revision: number; digest: string }
+export interface ExistingDisposition { state: string; version?: number; nativeTurn?: string; outcome?: string }
 /**
  * Runs inside the intent transaction, after the write lock is held, with the identity
  * record and cancellation generation of the journal row's own identity, and the number of
@@ -173,6 +176,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS hub_journal_company (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), company TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS hub_legacy_fence (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key),
     digest TEXT, confirmed INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS hub_legacy_recovery (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), context TEXT NOT NULL);
   CREATE TRIGGER IF NOT EXISTS hub_pin_journal_company AFTER INSERT ON hub_dispatch_journal
     BEGIN INSERT INTO hub_journal_company SELECT NEW.op_key,company FROM hub_identity WHERE key=NEW.identity_key AND company IS NOT NULL; END;`;
 
@@ -209,7 +213,10 @@ export class HubInterlockStore {
   private openSchema(db: Database, marker: string | undefined): { storeId: string; lostState: boolean } {
     const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (version !== 0 && version !== SCHEMA_VERSION) throw Error('hub_interlock_schema_unsupported');
+    const recoveryExisted = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_legacy_recovery'").get();
     db.exec(SCHEMA);
+    if (!recoveryExisted) db.exec(`UPDATE hub_legacy_fence SET confirmed=0 WHERE op_key IN
+      (SELECT op_key FROM hub_existing_disposition WHERE json_extract(disposition,'$.state')='terminal')`);
     db.exec(`INSERT OR IGNORE INTO hub_journal_company SELECT j.op_key,i.company FROM hub_dispatch_journal j
       JOIN hub_identity i ON i.key=j.identity_key WHERE i.company IS NOT NULL AND j.state<>'acknowledged'
         AND (i.version<7 OR j.created_at>i.updated_at)`);
@@ -473,9 +480,20 @@ export class HubInterlockStore {
 
   // --- dispatch journal ---------------------------------------------------------------
   journal(opKey: string): JournalRecord | undefined { return this.database(db => selectJournal(db, opKey)); }
-  confirmLegacyFence(opKey: string): void {
-    this.transaction(db => db.prepare(`INSERT INTO hub_legacy_fence(op_key,confirmed) VALUES(?,1)
-      ON CONFLICT(op_key) DO UPDATE SET confirmed=1`).run(key(opKey, 'operation')));
+  confirmLegacyFence(opKey: string, save: (disposition: ExistingDisposition, record: JournalRecord, context?: LegacyRecovery) => boolean): ExistingDisposition {
+    return this.transaction(db => {
+      const disposition = this.readExisting(db, opKey);
+      if (!disposition) throw Error('hub_journal_missing_disposition');
+      const record = selectJournal(db, opKey)!;
+      const fence = db.prepare('SELECT confirmed FROM hub_legacy_fence WHERE op_key=?').get(opKey) as { confirmed: number } | undefined;
+      const context = db.prepare('SELECT context FROM hub_legacy_recovery WHERE op_key=?').get(opKey) as { context: string } | undefined;
+      if (!fence?.confirmed && disposition.state !== 'abandoned' && save(disposition, record, context && JSON.parse(context.context))) {
+        db.prepare(`INSERT INTO hub_legacy_fence(op_key,confirmed) VALUES(?,1)
+          ON CONFLICT(op_key) DO UPDATE SET confirmed=1`).run(opKey);
+        if (disposition.state === 'terminal' && record.state === 'terminal') this.advance(db, opKey, ['terminal'], 'acknowledged', { units: 0 });
+      }
+      return disposition;
+    });
   }
   legacyDigest(opKey: string): string | undefined {
     return this.database(db => (db.prepare('SELECT digest FROM hub_legacy_fence WHERE op_key=?')
@@ -483,7 +501,10 @@ export class HubInterlockStore {
   }
   unsettled(company: string): JournalRecord[] {
     return this.database(db => (db.prepare(`SELECT j.* FROM hub_dispatch_journal j
-      JOIN hub_journal_company c ON c.op_key=j.op_key WHERE c.company=? AND j.state <> 'acknowledged'
+      JOIN hub_journal_company c ON c.op_key=j.op_key WHERE c.company=? AND (j.state <> 'acknowledged' OR EXISTS (
+        SELECT 1 FROM hub_legacy_recovery r JOIN hub_existing_disposition e ON e.op_key=r.op_key
+        JOIN hub_legacy_fence f ON f.op_key=r.op_key WHERE r.op_key=j.op_key AND f.confirmed=0
+        AND json_extract(e.disposition,'$.state')='terminal'))
       ORDER BY j.op_key`).all(key(company, 'company')) as JournalRow[]).map(journalFromRow));
   }
   usedUnits(): number {
@@ -495,13 +516,19 @@ export class HubInterlockStore {
    * room the start is refused locally ("journal pressure"). An existing key is returned
    * unchanged with created false: the same operation is never reserved twice.
    */
-  reserve(opKey: string, identityKey: string, digest: string, owner: JournalOwner, legacyDigest?: string): { created: boolean; record: JournalRecord } {
+  reserve(opKey: string, identityKey: string, digest: string, owner: JournalOwner, legacyDigest?: string,
+    authority?: PilotReservation, recovery?: Omit<LegacyRecovery, 'digest'>): { created: boolean; record: JournalRecord } {
     return this.transaction(db => {
       const existing = selectJournal(db, opKey);
       if (existing) {
         if (existing.digest !== digest || existing.identityKey !== identityKey) throw Error('hub_idempotency_conflict');
         // Only a request that never reached a Hub may ask for the same right again; every other record is its answer.
         if (existing.state !== 'acknowledged' || existing.outcome !== 'refused:hub_unavailable') return { created: false, record: existing };
+      }
+      if (authority) {
+        if (authority.identity.key !== identityKey) throw Error('hub_identity_changed');
+        const refusal = this.pilotRefusal(db, authority);
+        if (refusal) throw Error(refusal);
       }
       const used = (db.prepare("SELECT COALESCE(SUM(units),0) AS used FROM hub_dispatch_journal WHERE state <> 'acknowledged'")
         .get() as { used: number }).used;
@@ -510,12 +537,32 @@ export class HubInterlockStore {
       if (existing) {
         db.prepare(`UPDATE hub_dispatch_journal SET state='reserved', units=?, outcome=NULL, owner_pid=?, owner_instance=?,
           version=version+1, updated_at=? WHERE op_key=?`).run(UNITS_PER_OPERATION, owner.pid, owner.instance, now, opKey);
-        return { created: true, record: selectJournal(db, opKey)! };
+        if (authority) db.prepare('INSERT OR IGNORE INTO hub_journal_company VALUES(?,?)').run(opKey, authority.company);
+      } else {
+        db.prepare("INSERT INTO hub_dispatch_journal VALUES(?,?,?,'reserved',?,NULL,NULL,1,?,?,?,?)")
+          .run(opKey, key(identityKey, 'identity'), digest, UNITS_PER_OPERATION, owner.pid, owner.instance, now, now);
       }
-      db.prepare("INSERT INTO hub_dispatch_journal VALUES(?,?,?,'reserved',?,NULL,NULL,1,?,?,?,?)")
-        .run(opKey, key(identityKey, 'identity'), digest, UNITS_PER_OPERATION, owner.pid, owner.instance, now, now);
-      if (legacyDigest !== undefined) db.prepare('INSERT INTO hub_legacy_fence(op_key,digest) VALUES(?,?)').run(opKey, legacyDigest);
+      if (legacyDigest !== undefined) db.prepare('INSERT OR IGNORE INTO hub_legacy_fence(op_key,digest) VALUES(?,?)').run(opKey, legacyDigest);
+      if (recovery && legacyDigest !== undefined) db.prepare('INSERT OR IGNORE INTO hub_legacy_recovery VALUES(?,?)')
+        .run(opKey, JSON.stringify({ ...recovery, digest: legacyDigest }));
       return { created: true, record: selectJournal(db, opKey)! };
+    });
+  }
+  private pilotRefusal(db: Database, expected: PilotReservation): string | undefined {
+    const authority = db.prepare('SELECT mode,generation FROM hub_company_authority WHERE company=?')
+      .get(expected.company) as { mode: CompanyMode; generation: number } | undefined;
+    if (authority?.mode !== 'hub' || authority.generation !== expected.generation) return 'hub_company_frozen';
+    for (const identity of [expected.identity, ...(expected.caller ? [expected.caller] : [])]) {
+      const current = selectIdentity(db, identity.key);
+      if (current?.state !== 'managed' || current.version !== identity.version || current.company !== expected.company
+        || current.bindingGeneration !== identity.bindingGeneration) return 'hub_identity_changed';
+    }
+    if (expected.cancellation !== undefined && selectCancellation(db, expected.identity.key) !== expected.cancellation) return 'hub_cancelled';
+  }
+  pilotWriteRefusal(expected: PilotReservation): string | undefined {
+    return this.database(db => {
+      db.exec('BEGIN');
+      try { return this.pilotRefusal(db, expected); } finally { db.exec('ROLLBACK'); }
     });
   }
   private advance(db: Database, opKey: string, from: JournalState[], to: JournalState,
@@ -582,24 +629,36 @@ export class HubInterlockStore {
       return this.advance(db, opKey, ['reserved', 'unknown'], 'abandoned', { outcome: reason.slice(0, 200) });
     });
   }
-  recordExistingDisposition(opKey: string, disposition: { state: string; version?: number; nativeTurn?: string; outcome?: string }): void {
+  recordExistingDisposition(opKey: string, disposition: ExistingDisposition): void {
     this.transaction(db => {
+      const current = this.readExisting(db, opKey);
+      if (current?.state === disposition.state && current.version === disposition.version
+        && current.nativeTurn === disposition.nativeTurn && current.outcome === disposition.outcome) return;
+      if (current && (current.state === 'terminal' || current.state === 'abandoned'
+        || (disposition.version ?? 0) < (current.version ?? 0)
+        || current.nativeTurn && disposition.nativeTurn !== current.nativeTurn)) throw Error('hub_journal_disposition_conflict');
       const row = selectJournal(db, opKey);
       if (!row || !['reserved', 'unknown'].includes(row.state)) throw Error('hub_journal_not_reserved');
       db.prepare(`INSERT INTO hub_existing_disposition(op_key,disposition) VALUES(?,?)
         ON CONFLICT(op_key) DO UPDATE SET disposition=excluded.disposition`)
         .run(opKey, JSON.stringify(disposition));
+      db.prepare('UPDATE hub_legacy_fence SET confirmed=0 WHERE op_key=?').run(opKey);
       if (disposition.state === 'terminal' || disposition.state === 'abandoned') {
-        this.advance(db, opKey, ['reserved', 'unknown'], 'abandoned', { outcome: 'hub_existing_terminal' });
-        this.advance(db, opKey, ['abandoned'], 'acknowledged', { units: 0 });
+        if (disposition.state === 'terminal' && db.prepare('SELECT 1 FROM hub_legacy_recovery WHERE op_key=?').get(opKey)) {
+          this.advance(db, opKey, ['reserved', 'unknown'], 'terminal', { nativeTurn: disposition.nativeTurn, outcome: disposition.outcome });
+        } else {
+          this.advance(db, opKey, ['reserved', 'unknown'], 'abandoned', { outcome: 'hub_existing_terminal' });
+          this.advance(db, opKey, ['abandoned'], 'acknowledged', { units: 0 });
+        }
       }
     });
   }
-  existingDisposition(opKey: string): { state: string; version?: number; nativeTurn?: string; outcome?: string } | undefined {
-    return this.database(db => {
-      const row = db.prepare('SELECT disposition FROM hub_existing_disposition WHERE op_key=?').get(key(opKey, 'operation')) as { disposition: string } | undefined;
-      return row ? JSON.parse(row.disposition) : undefined;
-    });
+  private readExisting(db: Database, opKey: string): ExistingDisposition | undefined {
+    const row = db.prepare('SELECT disposition FROM hub_existing_disposition WHERE op_key=?').get(key(opKey, 'operation')) as { disposition: string } | undefined;
+    return row ? JSON.parse(row.disposition) : undefined;
+  }
+  existingDisposition(opKey: string): ExistingDisposition | undefined {
+    return this.database(db => this.readExisting(db, opKey));
   }
   /** Correlated provider evidence that the native turn exists. */
   markAdmitted(opKey: string, nativeTurn?: string): JournalRecord {

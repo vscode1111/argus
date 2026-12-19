@@ -34,6 +34,9 @@ cp.spawn = (binary, args, options) => {
       }
       const text = rpc ? ['turn/start', 'turn/steer'].includes(message.method) ? message.params.input?.filter(c => c.type === 'text').map(c => c.text).join('') : undefined
         : message.type === 'user' ? message.message.content?.filter(c => c.type === 'text').map(c => c.text).join('') : undefined;
+      if (!rpc && text !== undefined && process.env.ARGUS_HUB_INTERLOCK_DB) {
+        process.send?.({ type: 'nativeClaudeStart', pid: child.pid, sessionId: session ?? (resumed && `claude:${resumed}`), payload: text });
+      }
       if (text?.includes('Managed worker approval pending.')) {
         process.send?.({ type: 'nativeApprovalWake', target: session ?? (!rpc && args.includes('--resume') ? 'claude:' + resumed : undefined), text });
       }
