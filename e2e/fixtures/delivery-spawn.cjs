@@ -23,7 +23,8 @@ cp.spawn = (binary, args, options) => {
     try {
       const message = JSON.parse(String(data));
       if (rpc && process.env.ARGUS_TEST_DETACHED_OWNER === '1') {
-        if (message.method === 'turn/start') process.send?.({ type: 'nativeStart', pid: child.pid });
+        if (message.method === 'turn/start') process.send?.({ type: 'nativeStart', pid: child.pid,
+          sessionId: `codex:${message.params.threadId}`, payload: message.params.input?.[0]?.text });
         if (message.method === 'turn/start' && process.env.ARGUS_MANAGED_APPROVALS === '1') {
           process.send?.({ type: 'approvalPolicy', approval: message.params.approvalPolicy, sandbox: message.params.sandboxPolicy.type });
         }

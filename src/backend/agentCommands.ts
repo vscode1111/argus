@@ -18,6 +18,16 @@ import type { TargetObservation } from './agentTransferTargetProof';
 import { name, bounded, scopeDocument, worker, workerLaunch, integer, type WorkerBinding } from './agentGraphValidation';
 import { onAgentGraphChange } from './agentGraphLive';
 import { sameWorkspace, sessionRecord } from './providers/store';
+import { hubInterlock, hubInterlockActive } from './hubInterlock';
+
+const pilotScopeWrites = new Set(['updateAgentScope', 'enableReviewSlots', 'recordCorrection', 'registerAgentSuper',
+  'archiveAgentScope', 'unarchiveAgentScope', 'sendWhenIdle']);
+const relationshipWrites = new Set(['linkAgents', 'unlinkAgents', 'setAgentEdgePush']);
+const PILOT_COMPANY = 'scub111g';
+
+function pilotControls(company: string): boolean {
+  return company === PILOT_COMPANY && hubInterlockActive() && hubInterlock().store.companyMode(company).mode !== 'legacy';
+}
 
 interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; slotClaimId?: string; checkSlot?: () => void; slotBinding?: WorkerBinding; inputRequested?: boolean; revision?: number; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
 function legacyScope(scope: GraphScope | null | undefined) {
@@ -105,9 +115,16 @@ export function authorizeAgent(store: AgentGraph, token: unknown, state: Session
 }
 export function cancelAgentClaim(ws: WebSocket) { bySocket.get(ws)?.close(); }
 export function workerSlotInputGuard(ws: WebSocket, state: SessionState, token: unknown, mode: unknown): (() => void) | undefined {
+  if (hubInterlockActive()) {
+    const pending = [...reservations.values()].find(r => r.state === state && r.fresh && r.company === PILOT_COMPANY);
+    if (pending && !pending.slotClaimId) return () => {
+      if (pilotControls(pending.company)) throw Error('hub_s3b_only');
+    };
+  }
   const claim = [...reservations.values()].find(r => r.state === state && r.slotClaimId);
   if (!claim) return;
   return () => {
+    if (pilotControls(claim.company)) throw Error('hub_s3b_only');
     if (bySocket.get(ws) !== claim || claim.token !== token || !claim.checkSlot ||
         claim.binding?.mode !== undefined && claim.binding.mode !== mode) throw Error('graph_assignment_required');
     claim.checkSlot();
@@ -234,6 +251,38 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
   const lifecycle = ['archiveAgentScope', 'unarchiveAgentScope', 'listArchivedAgentScopes'].includes(type);
   const detached = type === 'sendDetached' || type === 'getDetachedReceipt' || type === 'sendWhenIdle' || type === 'getIdleQueue';
   const relay = type === 'requestRelay' || type === 'cancelRelay';
+  const checkPilot = hubInterlockActive() && (relationshipWrites.has(type) || relay || pilotScopeWrites.has(type)
+    || type === 'reserveAgentTurn' && msg.fresh !== undefined || type === 'getIdleQueue' || type === 'filterLegacyAgentGoals'
+    || type === 'listArchivedAgentScopes');
+  if (checkPilot) {
+    try {
+      const authority = hubInterlock().store;
+      if (authority.companyMode(PILOT_COMPANY).mode !== 'legacy') {
+        const caller = relay ? findAgentState(msg.agentToken)?.sessionId : undefined;
+        const isPilot = (value: unknown) => {
+          const id = canonicalSessionId(value);
+          return typeof id === 'string' && /^(codex|claude):[\w-]+$/.test(id)
+            && (authority.identity(id)?.company === PILOT_COMPANY || store.sessionMembership(id).companies.includes(PILOT_COMPANY));
+        };
+        const pilotCommand = msg.company === PILOT_COMPANY || (relay || relationshipWrites.has(type))
+          && [msg.parent, msg.child, msg.sessionId, caller].some(isPilot);
+        if (pilotCommand) {
+          if (ws.readyState === 1) {
+            const value = type === 'getIdleQueue' ? { ok: true, entries: [] }
+              : type === 'filterLegacyAgentGoals' ? { ok: true, goals: [] }
+              : type === 'listArchivedAgentScopes' ? { ok: true, archived: [] }
+              : { ok: false, error: { code: 'hub_s3b_only', message: 'This pilot command requires S3b' } };
+            ws.send(JSON.stringify({ type: 'agentGraph', requestId: msg.requestId, ...value }));
+          }
+          return true;
+        }
+      }
+    } catch {
+      if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId: msg.requestId,
+        ok: false, error: { code: 'hub_identity_unavailable', message: 'Cannot determine pilot authority' } }));
+      return true;
+    }
+  }
   if (!freshLink && !lifecycle && !detached && !relay && !['getPendingApproval', 'registerAgentSuper', 'getAgentScope', 'filterLegacyAgentGoals', 'updateAgentScope', 'reserveAgentTurn', 'releaseAgentTurn', 'enableReviewSlots', 'recordCorrection'].includes(type)) return false;
   const reply = (value: object) => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentGraph', requestId: msg.requestId, ...value })); };
   try {

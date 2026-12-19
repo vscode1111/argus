@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import type { Receipt } from './hubAdapter';
 interface ReceiptDatabase {
   exec(sql: string): void;
   prepare(sql: string): { run(...args: (string | number | null)[]): { changes: number }; get(...args: (string | number)[]): unknown; all(...args: (string | number)[]): unknown[] };
@@ -18,6 +19,7 @@ interface Row {
   operation: string; session: string; binding: string; digest: string; boot: string;
   status: 'prepared' | 'dispatch-unknown' | 'admitted' | 'terminal' | 'refused';
   revision: number; native: string | null; outcome: NativeOutcome | null;
+  hub_receipt?: string | null;
 }
 
 export interface IdleRequest {
@@ -206,11 +208,37 @@ export class DetachedReceipts {
       ON CONFLICT(operation) DO NOTHING`).run(operation, session, binding, digest, revision, incarnation).changes === 1);
   }
 
+  preserveHubReceipt(receipt: Receipt, session: string, binding: string, revision: number, digest?: string): void {
+    this.database(db => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (!(db.prepare('PRAGMA table_info(detached_send_v1)').all() as { name: string }[]).some(c => c.name === 'hub_receipt')) {
+          db.exec('ALTER TABLE detached_send_v1 ADD COLUMN hub_receipt TEXT');
+        }
+        const row = db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(receipt.operationId) as Row | undefined;
+        if (row && (row.session !== session || row.binding !== binding || digest && row.digest !== digest
+          || row.native && row.native !== receipt.turnId || row.status === 'terminal' && receipt.status !== 'terminal')) {
+          throw Error('receipt_hub_conflict');
+        }
+        const status = receipt.status === 'terminal' || receipt.status === 'admitted' ? receipt.status : 'dispatch-unknown';
+        const outcome = status === 'terminal' && ['success', 'interrupted'].includes(receipt.outcome ?? '') ? receipt.outcome!
+          : status === 'terminal' ? 'error' : null;
+        db.prepare(`INSERT INTO detached_send_v1(operation,session,binding,digest,revision,boot,status,native,outcome,hub_receipt)
+          VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(operation) DO UPDATE SET status=excluded.status,native=excluded.native,
+          outcome=excluded.outcome,hub_receipt=excluded.hub_receipt`).run(receipt.operationId, session, binding,
+          digest ?? '', revision, incarnation, status, status === 'dispatch-unknown' ? null : receipt.turnId!, outcome, JSON.stringify(receipt));
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    });
+  }
+
   lookup(operation: string, binding: string, digest?: string) {
     return this.database(db => {
       const row = db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(operation) as Row | undefined;
       if (!row || row.binding !== binding) throw Error('receipt_unavailable');
       if (digest !== undefined && row.digest !== digest) throw Error('receipt_payload_conflict');
+      if (row.hub_receipt) return { version: 1, sessionId: row.session, ...JSON.parse(row.hub_receipt) } as
+        { version: number; sessionId: string; operationId: string; status: string; turnId?: string; outcome?: string };
       const idle = this.idleEnabled
         ? db.prepare('SELECT state FROM detached_idle WHERE operation=?').get(operation) as { state: string } | undefined
         : undefined;
@@ -307,6 +335,11 @@ export class DetachedReceipts {
   refuse(operation: string, expected: 'prepared' | 'dispatch-unknown' = 'prepared') {
     this.database(db => db.prepare(`UPDATE detached_send_v1 SET status='refused'
       WHERE operation=? AND boot=? AND status=?`).run(operation, incarnation, expected));
+  }
+
+  revokeUnwritten(operation: string) {
+    this.database(db => db.prepare(`UPDATE detached_send_v1 SET status='refused'
+      WHERE operation=? AND boot=? AND status IN ('prepared','dispatch-unknown')`).run(operation, incarnation));
   }
 
   accepted(operation: string, native: string) {

@@ -107,12 +107,12 @@ function nodeFromRow(row: BindingRow): NodeBinding {
   return { nodeKey: row.node_key, role: row.role, workspace: row.workspace,
     ...(row.team && { team: row.team }), ...(row.focus && { focus: row.focus }), ...(row.parent && { parent: row.parent }) };
 }
-function selectManaged(db: Database, row: BindingRow | undefined): ManagedNode | undefined {
-  const identity = row && selectIdentity(db, row.identity_key);
-  // A binding row without a managed identity is never an authority: the identity record decides.
-  return row && identity?.state === 'managed' && identity.company === row.company
-    && db.prepare('SELECT 1 FROM hub_binding_verified WHERE identity_key=? AND generation=?').get(row.identity_key, identity.bindingGeneration ?? -1)
-    ? { identity, company: row.company, node: nodeFromRow(row) } : undefined;
+type ManagedRow = IdentityRow & BindingRow;
+const managedBindings = `SELECT i.*,b.identity_key,b.team,b.node_key,b.role,b.workspace,b.focus,b.parent FROM hub_binding b
+  JOIN hub_identity i ON i.key=b.identity_key AND i.company=b.company AND i.state='managed'
+  JOIN hub_binding_verified v ON v.identity_key=b.identity_key AND v.generation=i.binding_generation`;
+function managedFromRow(row: ManagedRow): ManagedNode {
+  return { identity: identityFromRow(row), company: row.company, node: nodeFromRow(row) };
 }
 function checkedNode(node: NodeBinding): NodeBinding {
   if (!ROLES.includes(node.role)) throw Error('hub_interlock_invalid_role');
@@ -169,9 +169,23 @@ const SCHEMA = `
   );
   CREATE TABLE IF NOT EXISTS hub_existing_disposition (
     op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), disposition TEXT NOT NULL
-  );`;
+  );
+  CREATE TABLE IF NOT EXISTS hub_journal_company (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), company TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS hub_legacy_fence (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key),
+    digest TEXT, confirmed INTEGER NOT NULL DEFAULT 0);
+  CREATE TRIGGER IF NOT EXISTS hub_pin_journal_company AFTER INSERT ON hub_dispatch_journal
+    BEGIN INSERT INTO hub_journal_company SELECT NEW.op_key,company FROM hub_identity WHERE key=NEW.identity_key AND company IS NOT NULL; END;`;
 
 export class HubInterlockStore {
+  private readonly supervised = new Map<string, () => boolean>();
+
+  supervise(opKey: string, active: () => boolean): void { this.supervised.set(opKey, active); }
+  endSupervision(opKey: string): void { this.supervised.delete(opKey); }
+  isSupervised(opKey: string): boolean {
+    if (this.supervised.get(opKey)?.()) return true;
+    this.endSupervision(opKey);
+    return false;
+  }
   /** The store was recreated, or replaced, after it once existed: missing company rows fail closed. */
   readonly lostState: boolean;
   readonly storeId: string;
@@ -196,6 +210,9 @@ export class HubInterlockStore {
     const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (version !== 0 && version !== SCHEMA_VERSION) throw Error('hub_interlock_schema_unsupported');
     db.exec(SCHEMA);
+    db.exec(`INSERT OR IGNORE INTO hub_journal_company SELECT j.op_key,i.company FROM hub_dispatch_journal j
+      JOIN hub_identity i ON i.key=j.identity_key WHERE i.company IS NOT NULL AND j.state<>'acknowledged'
+        AND (i.version<7 OR j.created_at>i.updated_at)`);
     // The earliest release and re-adoption is version 7. Prior to that, an
     // attached row could not have survived a release into a later generation.
     db.exec(`INSERT OR IGNORE INTO hub_binding_verified
@@ -294,7 +311,10 @@ export class HubInterlockStore {
     return (row as { n: number }).n;
   }
   private outstanding(db: Database, identityKey: string): boolean {
-    return !!db.prepare("SELECT 1 FROM hub_dispatch_journal WHERE identity_key=? AND state IN ('reserved','unknown','intent','admitted')")
+    return !!db.prepare(`SELECT 1 FROM hub_dispatch_journal j WHERE identity_key=? AND
+      (state IN ('reserved','unknown','intent','admitted') OR EXISTS (
+        SELECT 1 FROM hub_existing_disposition e WHERE e.op_key=j.op_key AND json_extract(e.disposition,'$.state')<>'abandoned'
+        AND NOT EXISTS (SELECT 1 FROM hub_legacy_fence f WHERE f.op_key=j.op_key AND f.confirmed=1)))`)
       .get(identityKey);
   }
   /**
@@ -405,18 +425,23 @@ export class HubInterlockStore {
   // --- node lookup --------------------------------------------------------------------
   /** The managed node of one session, or undefined: the identity record is the authority, not the graph. */
   managedNode(identityKey: string): ManagedNode | undefined {
-    return this.database(db => selectManaged(db, db.prepare('SELECT * FROM hub_binding WHERE identity_key=?')
-      .get(key(identityKey, 'identity')) as BindingRow | undefined));
+    return this.database(db => {
+      const row = db.prepare(`${managedBindings} WHERE b.identity_key=?`).get(key(identityKey, 'identity')) as ManagedRow | undefined;
+      return row && managedFromRow(row);
+    });
   }
   /** Team alias and node key to the session that holds the node. A super is looked up with no team. */
   findNode(company: string, team: string | undefined, nodeKey: string): ManagedNode | undefined {
-    return this.database(db => selectManaged(db, db.prepare('SELECT * FROM hub_binding WHERE company=? AND team=? AND node_key=?')
-      .get(key(company, 'company'), team === undefined ? '' : key(team, 'team'), key(nodeKey, 'node')) as BindingRow | undefined));
+    return this.database(db => {
+      const row = db.prepare(`${managedBindings} WHERE b.company=? AND b.team=? AND b.node_key=?`)
+        .get(key(company, 'company'), team === undefined ? '' : key(team, 'team'), key(nodeKey, 'node')) as ManagedRow | undefined;
+      return row && managedFromRow(row);
+    });
   }
   /** Every managed node of a company, in a stable order, for the graph projection. */
   companyNodes(company: string): ManagedNode[] {
-    return this.database(db => (db.prepare('SELECT * FROM hub_binding WHERE company=? ORDER BY team, node_key')
-      .all(key(company, 'company')) as BindingRow[]).map(row => selectManaged(db, row)).filter((row): row is ManagedNode => !!row));
+    return this.database(db => (db.prepare(`${managedBindings} WHERE b.company=? ORDER BY b.team,b.node_key`)
+      .all(key(company, 'company')) as ManagedRow[]).map(managedFromRow));
   }
 
   // --- company authority --------------------------------------------------------------
@@ -448,9 +473,17 @@ export class HubInterlockStore {
 
   // --- dispatch journal ---------------------------------------------------------------
   journal(opKey: string): JournalRecord | undefined { return this.database(db => selectJournal(db, opKey)); }
+  confirmLegacyFence(opKey: string): void {
+    this.transaction(db => db.prepare(`INSERT INTO hub_legacy_fence(op_key,confirmed) VALUES(?,1)
+      ON CONFLICT(op_key) DO UPDATE SET confirmed=1`).run(key(opKey, 'operation')));
+  }
+  legacyDigest(opKey: string): string | undefined {
+    return this.database(db => (db.prepare('SELECT digest FROM hub_legacy_fence WHERE op_key=?')
+      .get(key(opKey, 'operation')) as { digest?: string } | undefined)?.digest ?? undefined);
+  }
   unsettled(company: string): JournalRecord[] {
     return this.database(db => (db.prepare(`SELECT j.* FROM hub_dispatch_journal j
-      JOIN hub_identity i ON i.key=j.identity_key WHERE i.company=? AND j.state <> 'acknowledged'
+      JOIN hub_journal_company c ON c.op_key=j.op_key WHERE c.company=? AND j.state <> 'acknowledged'
       ORDER BY j.op_key`).all(key(company, 'company')) as JournalRow[]).map(journalFromRow));
   }
   usedUnits(): number {
@@ -462,7 +495,7 @@ export class HubInterlockStore {
    * room the start is refused locally ("journal pressure"). An existing key is returned
    * unchanged with created false: the same operation is never reserved twice.
    */
-  reserve(opKey: string, identityKey: string, digest: string, owner: JournalOwner): { created: boolean; record: JournalRecord } {
+  reserve(opKey: string, identityKey: string, digest: string, owner: JournalOwner, legacyDigest?: string): { created: boolean; record: JournalRecord } {
     return this.transaction(db => {
       const existing = selectJournal(db, opKey);
       if (existing) {
@@ -481,6 +514,7 @@ export class HubInterlockStore {
       }
       db.prepare("INSERT INTO hub_dispatch_journal VALUES(?,?,?,'reserved',?,NULL,NULL,1,?,?,?,?)")
         .run(opKey, key(identityKey, 'identity'), digest, UNITS_PER_OPERATION, owner.pid, owner.instance, now, now);
+      if (legacyDigest !== undefined) db.prepare('INSERT INTO hub_legacy_fence(op_key,digest) VALUES(?,?)').run(opKey, legacyDigest);
       return { created: true, record: selectJournal(db, opKey)! };
     });
   }
@@ -551,12 +585,12 @@ export class HubInterlockStore {
   recordExistingDisposition(opKey: string, disposition: { state: string; version?: number; nativeTurn?: string; outcome?: string }): void {
     this.transaction(db => {
       const row = selectJournal(db, opKey);
-      if (!row || row.state !== 'reserved') throw Error('hub_journal_not_reserved');
+      if (!row || !['reserved', 'unknown'].includes(row.state)) throw Error('hub_journal_not_reserved');
       db.prepare(`INSERT INTO hub_existing_disposition(op_key,disposition) VALUES(?,?)
         ON CONFLICT(op_key) DO UPDATE SET disposition=excluded.disposition`)
         .run(opKey, JSON.stringify(disposition));
       if (disposition.state === 'terminal' || disposition.state === 'abandoned') {
-        this.advance(db, opKey, ['reserved'], 'abandoned', { outcome: 'hub_existing_terminal' });
+        this.advance(db, opKey, ['reserved', 'unknown'], 'abandoned', { outcome: 'hub_existing_terminal' });
         this.advance(db, opKey, ['abandoned'], 'acknowledged', { units: 0 });
       }
     });

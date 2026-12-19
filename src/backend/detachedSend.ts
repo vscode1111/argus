@@ -107,7 +107,12 @@ async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, in
     pilotSupervisor: () => store.companyNodes(company).find(node => node.node.role === 'super')?.identity.key,
     dispatch: unavailable, stopDecision: () => ({ allowed: false, code: 'agent_forbidden' }), interrupt: () => {} });
   const response = (receipt: Receipt) => ({ version: 1 as const, sessionId, ...receipt });
-  if (msg.type === 'getDetachedReceipt') return response(await adapter.getDetachedReceipt(msg));
+  const preserve = (receipt: Receipt, digest?: string) => {
+    const latest = authority();
+    if (latest.identity !== selected.identity) throw new AdapterError('detached_binding_changed');
+    receipts.preserveHubReceipt(receipt, sessionId, selected.identity, selected.revision, digest);
+  };
+  if (msg.type === 'getDetachedReceipt') return response(await adapter.getDetachedReceipt(msg, preserve));
   const validate = (target: ManagedNode) => {
     let current: Authority;
     try { current = authority(); }
@@ -127,20 +132,24 @@ async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, in
   if (Buffer.byteLength(text) > 65536) throw Error('invalid_detached_text');
   const lease = acquireSessionEntry(selected.binding.workspace, sessionId, caller.daemonPort ?? 0);
   const state = lease.state;
+  const operationId = msg.operationId as string;
+  const digest = hash(['send', msg.text, selected.storeId, selected.grant, msg.expectedRevision, msg.expectedMode,
+    selected.binding.model, selected.binding.effort]);
+  let legacyClaimed = false;
   try {
     if (lease.created) restoreSelection(state, sessionId);
     init(state);
     const stopped = captureHubStop(state);
     return response(await adapter.sendDetached(msg, {
       binding: selected.identity, stopped, validate,
+      legacyDigest: digest, preserveReceipt: receipt => preserve(receipt, digest),
+      isLive: turn => state.runtime?.activeTurnId === turn && state.runtime.active,
+      revokeWrite: () => { if (legacyClaimed) receipts.revokeUnwritten(operationId); },
       async dispatch(gate, adapterTarget) {
         const eligible = () => workerReady(state, sessionId, selected.binding, reserved);
         if (!eligible() || state.runtime?.active || state.currentProc && !state.cliDone) throw new AdapterError('detached_worker_busy');
         const provider = runtime(state);
         if (!(provider instanceof CodexSession)) throw new AdapterError('agent_forbidden');
-        const operationId = msg.operationId as string;
-        const digest = hash(['send', msg.text, selected.storeId, selected.grant, msg.expectedRevision, msg.expectedMode,
-          selected.binding.model, selected.binding.effort]);
         await provider.send({ text, mode: msg.expectedMode as 'edit' | 'plan' | 'full-access' }, {
           inboxOnly: true, nextTurnOnly: true, valid: () => state.runtime === provider && eligible(),
           admitted: () => {
@@ -149,6 +158,7 @@ async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, in
             if (!receipts.claim(operationId, sessionId, selected.identity, digest, selected.revision)) {
               throw new AdapterError('detached_operation_already_recorded');
             }
+            legacyClaimed = true;
             receipts.beforeWrite(operationId);
           },
           detached: { accepted: turn => receipts.accepted(operationId, turn),
@@ -232,7 +242,7 @@ async function detachedCommandOriginal(store: AgentGraph, msg: Record<string, un
   const readReceipt = (digest?: string) => {
     if (authority().identity !== identity) throw Error('agent_forbidden');
     const receipt = receipts.lookup(operationId as string, identity, digest);
-    if (receipt.status === 'admitted') {
+    if (receipt.status === 'admitted' && 'assignmentRevision' in receipt) {
       const live = listAgentStates().find(s => s.sessionId === sessionId && sameWorkspace(s.workspaceDir, binding.workspace));
       if (live?.runtime?.activeTurnId !== receipt.turnId) return { ...receipt, status: 'outcome-unknown' };
       if (live?.runtime?.detachedTerminalStorage) return { ...receipt, status: live.runtime.detachedTerminalStorage };

@@ -54,6 +54,13 @@ AppServerRpc.prototype.request = async function(method, params, before, after, p
     fs.writeFileSync(file('ready'), '');
     while (setting('pause')) await new Promise(r => setTimeout(r, 5));
   }
+  if (setting('pilot-regrant')) {
+    const { owner, target } = JSON.parse(fs.readFileSync(file('pilot-regrant'), 'utf8'));
+    fs.unlinkSync(file('pilot-regrant'));
+    const graph = require('../../out/backend/agentGraphRequests').agentGraphService().store;
+    graph.unlink(owner, target, 'delegates');
+    graph.link(owner, target, 'delegates');
+  }
   return request.call(this, method, params, () => {
     before();
     const db = new DatabaseSync(process.env.ARGUS_GRAPH_DB + '.detached.sqlite', {readOnly:true});

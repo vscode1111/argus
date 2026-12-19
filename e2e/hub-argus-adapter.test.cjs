@@ -30,7 +30,7 @@ function manage(store, key, node, { mode, selection = SELECTION, generation = 1,
 }
 function fixture({ workMode = 'edit', // null: the binding carries no approved mode
   pilot = SUPER,
-  hub = {}, dispatch, grants } = {}) {
+  hub = {}, dispatch, grants, now, admitTimeoutMs = 300 } = {}) {
   const store = new HubInterlockStore(storeFile());
   store.setCompanyMode(COMPANY, 'hub', 1);
   manage(store, SUPER, { nodeKey: 'super', role: 'super', workspace: 'D:/w/super' }, { mode: 'full-access' });
@@ -46,7 +46,7 @@ function fixture({ workMode = 'edit', // null: the binding carries no approved m
   const interlock = new HubInterlock({ store, evidenceOf: () => ({ kind: 'none' }) });
   const state = { sessionId: WORK, runtime: undefined };
   const adapter = new HubAdapter({
-    company: COMPANY, store, hub: client, owner: OWNER, admitTimeoutMs: 300,
+    company: COMPANY, store, hub: client, owner: OWNER, admitTimeoutMs, now,
     resolveCaller: token => callers[token], pilotSupervisor: () => pilot,
     dispatch: async request => { calls.dispatch.push(request); return dispatch ? dispatch(request) : { nativeTurn: 'turn-1' }; },
     stopDecision: (sessionId, client) => interlock.stopDecision({ sessionId, runtime: undefined }, client),
@@ -54,15 +54,151 @@ function fixture({ workMode = 'edit', // null: the binding carries no approved m
     captureStop: () => require(path.join(out, 'backend/hubInterlock')).captureHubStop(state),
     interrupt: id => calls.interrupt.push(id),
   });
-  return { store, adapter, calls };
+  return { store, adapter, calls, client };
 }
-const send = (adapter, store, over = {}) => {
+const send = (adapter, store, over = {}, execution) => {
   const target = store.findNode(COMPANY, 'task-1', 'work');
   return adapter.sendDetached({ type: 'sendDetached', requestId: 'r', agentToken: 'token-super', company: COMPANY, goal: 'task-1', key: 'work',
     operationId: 'op-1', sessionId: WORK, text: 'do it', expectedStoreId: adapter.authorityId(), expectedRevision: target.identity.bindingGeneration,
-    expectedMode: target.identity.mode ?? 'edit', observedGrants: [], ...over });
+    expectedMode: target.identity.mode ?? 'edit', observedGrants: [], ...over }, execution);
 };
 const code = expected => error => error.code === expected;
+
+for (const applied of [true, false]) test(`round 1: released worker terminal acknowledgement after reopening (Hub applied=${applied})`, async () => {
+  let attempts = 0;
+  let disposition = 'admitted';
+  const { adapter, store, client, calls } = fixture({ hub: {
+    report: async fact => {
+      if (fact.state !== 'terminal') return;
+      if (++attempts === 1) {
+        if (applied) disposition = 'terminal';
+        throw new HubOutcomeUnknown();
+      }
+      disposition = 'terminal';
+    },
+    lookup: async operationKey => ({ operationKey, state: disposition, nativeTurn: 'tracked',
+      ...(disposition === 'terminal' ? { outcome: 'success', version: 4 } : { version: 3 }) }),
+  } });
+  await send(adapter, store, {}, {
+    binding: 'binding', stopped: () => false, validate: () => {},
+    async dispatch(gate) {
+      gate.commit('start', undefined, { selection: SELECTION });
+      gate.admitted('tracked');
+      gate.ended('success', 'tracked');
+    },
+  });
+  const opKey = calls.admit[0].operationKey;
+  assert.equal(store.usedUnits(), 3);
+  store.beginTransition(WORK, 'release', 'release-lost-terminal', COMPANY);
+  store.resolveTransition(WORK, 'release-lost-terminal', 'commit');
+  const fresh = new HubInterlockStore(store.file);
+  await HubAdapter.reconcile(fresh, client, COMPANY);
+  const final = fresh.journal(opKey);
+  assert.equal(final.state, 'acknowledged');
+  assert.equal(fresh.usedUnits(), 0);
+  await HubAdapter.reconcile(fresh, client, COMPANY);
+  assert.equal(fresh.journal(opKey).version, final.version);
+  assert.equal(attempts, applied ? 1 : 2);
+});
+
+test('round 1: an elapsed RPC deadline wins even when the admission resolves before the timer', async () => {
+  let time = 0;
+  const { adapter, store, calls } = fixture({ now: () => time, admitTimeoutMs: 5, hub: { admit: async request => {
+    time += 30;
+    // Block this tick so the real timeout cannot run before this resolved reply.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+    return { result: 'authorized', operationKey: request.operationKey, bindingGeneration: 1, windowMs: 10000 };
+  } } });
+  assert.equal((await send(adapter, store)).status, 'dispatch-unknown');
+  assert.equal(store.journal(calls.admit[0].operationKey).state, 'unknown');
+  assert.equal(calls.dispatch.length, 0);
+  assert.equal(calls.report.length, 0);
+});
+
+test('round 1: a private legacy receipt lock consumes the grant at the native callback', async () => {
+  const { Worker } = require('node:worker_threads');
+  const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  const file = storeFile();
+  provisionDetachedReceipts(file, 'private-ledger');
+  const legacy = new DetachedReceipts(file, 'private-ledger', () => true);
+  const handshake = new Int32Array(new SharedArrayBuffer(12));
+  const lock = new Worker(`
+    const { workerData } = require('node:worker_threads');
+    const { DatabaseSync } = require('node:sqlite');
+    const control = new Int32Array(workerData.buffer);
+    Atomics.wait(control, 0, 0, 1000);
+    const db = new DatabaseSync(workerData.file);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      Atomics.store(control, 1, 1);
+      Atomics.notify(control, 1);
+      Atomics.wait(control, 0, 1, 100);
+      Atomics.store(control, 2, 70);
+    } finally {
+      db.exec('ROLLBACK');
+      db.close();
+    }`, { eval: true, workerData: { file, buffer: handshake.buffer } });
+  const exit = new Promise((resolve, reject) => { lock.once('exit', resolve); lock.once('error', reject); });
+  let writes = 0;
+  const { adapter, store, calls } = fixture({ now: () => Atomics.load(handshake, 2), hub: { admit: async request => ({
+    result: 'authorized', operationKey: request.operationKey, bindingGeneration: 1, windowMs: 1035,
+  }) } });
+  const receipt = await send(adapter, store, {}, {
+    binding: 'binding', stopped: () => false, validate: () => {},
+    revokeWrite: () => legacy.revokeUnwritten('op-1'),
+    async dispatch(gate) {
+      gate.commit('start', () => {
+        assert.equal(legacy.claim('op-1', WORK, 'binding', 'digest', 1), true);
+        Atomics.store(handshake, 0, 1);
+        Atomics.notify(handshake, 0);
+        if (Atomics.load(handshake, 1) === 0) assert.equal(Atomics.wait(handshake, 1, 0, 2000), 'ok');
+        legacy.beforeWrite('op-1');
+      }, { selection: SELECTION });
+      gate.beforeNativeWrite?.();
+      writes++;
+    },
+  });
+  assert.equal(await exit, 0);
+  assert.equal(Atomics.load(handshake, 1), 1);
+  assert.equal(writes, 0);
+  assert.equal(receipt.outcome, 'hub_window_passed');
+  assert.equal(legacy.lookup('op-1', 'binding').status, 'refused');
+  assert.deepEqual(calls.report.map(fact => fact.state), ['abandoned']);
+  assert.equal(store.journal(calls.admit[0].operationKey).state, 'acknowledged');
+});
+
+for (const method of ['findNode', 'managedNode', 'companyNodes']) {
+  test(`round 1: ${method} reads binding and generation from one snapshot`, () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { store } = fixture();
+    const peer = new HubInterlockStore(store.file);
+    const prepare = DatabaseSync.prototype.prepare;
+    let swapped = false;
+    DatabaseSync.prototype.prepare = function(sql) {
+      const statement = prepare.call(this, sql);
+      if (!/select .*from hub_binding(?:\s|$)/is.test(sql) || swapped) return statement;
+      const read = method === 'companyNodes' ? 'all' : 'get';
+      const original = statement[read].bind(statement);
+      statement[read] = (...args) => {
+        const row = original(...args);
+        swapped = true;
+        peer.beginTransition(WORK, 'release', 'swap-old', COMPANY);
+        peer.resolveTransition(WORK, 'swap-old', 'commit');
+        manage(peer, WORK, { team: 'successor', nodeKey: 'new-key', role: 'work', workspace: 'D:/w/work', parent: 'super' },
+          { mode: 'edit', generation: 2 });
+        return row;
+      };
+      return statement;
+    };
+    try {
+      const read = method === 'companyNodes' ? store.companyNodes(COMPANY).find(row => row.identity.key === WORK)
+        : method === 'managedNode' ? store.managedNode(WORK) : store.findNode(COMPANY, 'task-1', 'work');
+      assert.equal(swapped, true);
+      assert.deepEqual([read.node.team, read.node.nodeKey, read.identity.bindingGeneration], ['task-1', 'work', 1]);
+    } finally { DatabaseSync.prototype.prepare = prepare; }
+    assert.equal(store.findNode(COMPANY, 'successor', 'new-key').identity.bindingGeneration, 2);
+  });
+}
 
 test('accepted adapter Stop fences held admission with durable cancellation and no write', async () => {
   let entered, release;

@@ -91,6 +91,8 @@ export interface HubWriteGate {
    * is the selection the native request carries.
    */
   commit(kind: HubWriteKind, consume?: () => void, prepared?: PreparedWrite): void;
+  /** Optional final check after all provider and receipt bookkeeping. */
+  beforeNativeWrite?(): void;
   /** Correlated evidence that the native turn exists (a reply naming it). */
   admitted(nativeTurn?: string): void;
   /** Correlated evidence that the native turn ended. UI completion is not evidence. */
@@ -112,7 +114,7 @@ export interface HubAdmitOptions {
 }
 
 const ADMIT_TIMEOUT_MS = 1500;
-const WINDOW_MARGIN_MS = 1000;
+export const WINDOW_MARGIN_MS = 1000;
 
 export interface HubInterlockOptions {
   store: HubInterlockStore;
@@ -721,11 +723,16 @@ class ManagedStartGate implements HubWriteGate {
     try {
       const entry = this.interlock.store.markAdmitted(this.operationKey, nativeTurn);
       this.phase = 'admitted';
+      const state = this.target.state;
+      const runtime = state.runtime;
+      this.interlock.store.supervise(this.operationKey, () => !!runtime?.active && state.runtime === runtime
+        && (!nativeTurn || !runtime.activeTurnId || runtime.activeTurnId === nativeTurn));
       this.interlock.report({ operationKey: this.operationKey, state: 'admitted', version: entry.version, ...(nativeTurn && { nativeTurn }) });
     } catch { /* journal keeps `intent`: dispatch-uncertain until a fact or recovery */ }
   }
   ended(outcome: string, nativeTurn?: string): void {
     if (this.phase !== 'claimed' && this.phase !== 'admitted') return;
+    this.interlock.store.endSupervision(this.operationKey);
     try {
       const entry = this.interlock.store.markTerminal(this.operationKey, outcome, nativeTurn);
       this.phase = 'closed';

@@ -798,6 +798,12 @@ export class CodexSession implements AgentSession {
       commitStart(() => checkAdmission(admission, true));
       if (admission?.relaySessionId) this.relayObservation = true;
       if (detached) this.detached = { hooks: detached, earlyEnds: new Map(), earlyInteractions: [], overflowed: false };
+      try { hubGate?.beforeNativeWrite?.(); }
+      catch (error) {
+        this.hubTurn = undefined;
+        this.detached = undefined;
+        throw error;
+      }
     };
     const longBuild = this.longBuild;
     const onResult = detached ? (result: JsonObject) => {

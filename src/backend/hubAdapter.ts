@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import {
-  HubUnavailable, HubWriteRefused, type ControlClient, type ControlDecision, type HubAdmissionReply, type HubAdmissionRequest, type HubFact, type HubWriteGate,
+  HubUnavailable, HubWriteRefused, WINDOW_MARGIN_MS, type ControlClient, type ControlDecision, type HubAdmissionReply, type HubAdmissionRequest, type HubFact, type HubWriteGate,
 } from './hubInterlock';
 import type { HubInterlockStore, JournalOwner, JournalRecord, ManagedNode } from './hubInterlockStore';
 import type { HubDisposition, HubLookup, HubProjectionApi, ProjectedBinding } from './hubService';
@@ -31,6 +31,10 @@ export interface DetachedExecution {
   binding: string;
   stopped: () => boolean;
   validate: (target: ManagedNode) => void;
+  isLive?: (turn: string) => boolean;
+  revokeWrite?: () => void;
+  legacyDigest?: string;
+  preserveReceipt?: (receipt: Receipt, digest?: string) => void;
   dispatch: (gate: HubWriteGate, target: ManagedNode) => Promise<void>;
 }
 export interface AdapterDeps {
@@ -52,6 +56,7 @@ export interface AdapterDeps {
   interrupt: (sessionId: string) => void;
   owner: JournalOwner;
   admitTimeoutMs?: number;
+  now?: () => number;
 }
 
 const OPERATION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -183,7 +188,11 @@ export class HubAdapter {
     const existing = this.deps.store.journal(opKey);
     // A repeated operation ID returns its own disposition, whatever the binding is now. Only a request that never
     // reached a Hub (a definite non-delivery) may ask again under the same ID.
-    if (existing && !(existing.state === 'acknowledged' && existing.outcome === 'refused:hub_unavailable')) return this.repeat(operationId, existing, digest);
+    if (existing && !(existing.state === 'acknowledged' && existing.outcome === 'refused:hub_unavailable')) {
+      const receipt = this.repeat(operationId, existing, digest);
+      if (this.deps.store.existingDisposition(opKey)) this.preserve(opKey, receipt, execution?.preserveReceipt);
+      return receipt;
+    }
     const authority = this.deps.store.companyMode(this.deps.company);
     if (authority.mode !== 'hub') throw new AdapterError('hub_company_frozen');
     if ((!execution && (msg.expectedStoreId !== this.authorityId() || msg.expectedRevision !== identity.bindingGeneration)) || msg.expectedMode !== identity.mode) {
@@ -193,13 +202,17 @@ export class HubAdapter {
     // Both Stop signals must cover reconciliation as well as the admission RPC.
     const generation = this.deps.store.cancellation(sessionId);
     const stopped = execution?.stopped ?? this.deps.captureStop?.(sessionId);
-    await HubAdapter.reconcile(this.deps.store, this.deps.hub, this.deps.company, this.deps.admitTimeoutMs, opKey);
+    await HubAdapter.reconcile(this.deps.store, this.deps.hub, this.deps.company, this.deps.admitTimeoutMs, opKey, sessionId);
     return this.run(operationId, opKey, digest, text, target, caller, authority.generation, generation, stopped, execution);
   }
-  static async reconcile(store: HubInterlockStore, hub: AdapterDeps['hub'], company: string, timeout?: number, exclude?: string): Promise<void> {
+  static async reconcile(store: HubInterlockStore, hub: AdapterDeps['hub'], company: string, timeout?: number, exclude?: string, target?: string): Promise<void> {
     for (const record of store.unsettled(company)) {
       const { opKey } = record;
       if (opKey === exclude) continue;
+      if (record.state === 'admitted' && store.isSupervised(opKey)) {
+        if (record.identityKey === target) throw new AdapterError('hub_dispatch_pending');
+        continue;
+      }
       const existing = store.existingDisposition(opKey);
       if (record.state === 'reserved' && !existing) throw new AdapterError('hub_dispatch_pending');
       let disposition: HubDisposition;
@@ -210,7 +223,8 @@ export class HubAdapter {
       if (existing) {
         if (state !== 'terminal' && state !== 'abandoned') throw new AdapterError('hub_dispatch_pending');
         if (existing.nativeTurn && nativeTurn !== existing.nativeTurn) throw new AdapterError('hub_dispatch_pending');
-        if (store.journal(opKey)?.state === 'reserved') store.recordExistingDisposition(opKey, { state, nativeTurn, outcome, version });
+        const current = store.journal(opKey)?.state;
+        if (current === 'reserved' || current === 'unknown') store.recordExistingDisposition(opKey, { state, nativeTurn, outcome, version });
         continue;
       }
       let current = store.journal(opKey);
@@ -247,20 +261,30 @@ export class HubAdapter {
     if (existing) return receiptOfDisposition(operationId, existing);
     return receiptOf(operationId, record);
   }
+  private preserve(opKey: string, receipt: Receipt, save?: DetachedExecution['preserveReceipt'], digest?: string): void {
+    if (!save || receipt.status === 'refused') return;
+    save(receipt, digest ?? this.deps.store.legacyDigest(opKey));
+    this.deps.store.confirmLegacyFence(opKey);
+  }
   private async run(operationId: string, opKey: string, digest: string, text: string, target: ManagedNode, caller: ManagedNode,
     authorityGeneration: number, generation: number, stopped: (() => boolean) | undefined, execution?: DetachedExecution): Promise<Receipt> {
     const { store, hub } = this.deps;
     const { identity } = target;
     try {
-      const reservation = store.reserve(opKey, identity.key, digest, this.deps.owner);
-      if (!reservation.created) return this.repeat(operationId, reservation.record, digest);
+      const reservation = store.reserve(opKey, identity.key, digest, this.deps.owner, execution?.legacyDigest);
+      if (!reservation.created) {
+        const receipt = this.repeat(operationId, reservation.record, digest);
+        if (store.existingDisposition(opKey)) this.preserve(opKey, receipt, execution?.preserveReceipt);
+        return receipt;
+      }
     }
     catch (error) {
       const code = (error as Error).message;
       throw new AdapterError(code === 'hub_journal_pressure' ? code : 'hub_identity_unavailable');
     }
     let reply: HubAdmissionReply | undefined;
-    const sentAt = performance.now();
+    const now = this.deps.now ?? (() => performance.now());
+    const sentAt = now();
     try {
       reply = await this.withTimeout(hub.admit({ operationKey: opKey, digest, identityKey: identity.key, company: this.deps.company,
         bindingGeneration: identity.bindingGeneration, principal: 'agent', kind: 'start', callerKey: caller.identity.key, expectedMode: identity.mode }));
@@ -268,6 +292,9 @@ export class HubAdapter {
       // Never reached the Hub: a definite non-delivery. Anything else may have committed there: unknown, nothing is written.
       if (error instanceof HubUnavailable) store.markRefused(opKey, 'hub_unavailable'); else store.markUnknown(opKey);
       return receiptOf(operationId, store.journal(opKey)!);
+    }
+    if (now() - sentAt >= (this.deps.admitTimeoutMs ?? 1500)) {
+      return receiptOf(operationId, store.markUnknown(opKey));
     }
     if (reply.result === 'refused') { store.markRefused(opKey, reply.code); return receiptOf(operationId, store.journal(opKey)!); }
     if (reply.result === 'existing') {
@@ -278,7 +305,9 @@ export class HubAdapter {
       const { state, version, nativeTurn, outcome } = reply;
       store.recordExistingDisposition(opKey, { state, ...(version !== undefined && { version }),
         ...(nativeTurn !== undefined && { nativeTurn }), ...(outcome !== undefined && { outcome }) });
-      return receiptOfDisposition(operationId, reply);
+      const receipt = receiptOfDisposition(operationId, reply);
+      this.preserve(opKey, receipt, execution?.preserveReceipt);
+      return receipt;
     }
     if (reply.operationKey !== opKey) {
       store.markUnknown(opKey);
@@ -288,23 +317,31 @@ export class HubAdapter {
       store.markAbandoned(opKey, 'hub_binding_changed'); this.fact({ operationKey: opKey, state: 'abandoned' });
       return receiptOf(operationId, store.journal(opKey)!);
     }
-    if (!Number.isFinite(reply.windowMs) || reply.windowMs <= 0 || performance.now() - sentAt >= reply.windowMs) {
+    const deadline = sentAt + reply.windowMs - WINDOW_MARGIN_MS;
+    if (!Number.isFinite(deadline) || now() >= deadline) {
       store.markAbandoned(opKey, 'hub_window_passed'); this.fact({ operationKey: opKey, state: 'abandoned' });
       return receiptOf(operationId, store.journal(opKey)!);
     }
-    const deadline = sentAt + reply.windowMs;
     let claimed = false;
     let unclaimedCode = 'hub_not_written';
     const refuse = (code: string): never => {
       unclaimedCode = code;
       throw new HubWriteRefused(code, code === 'hub_cancelled');
     };
+    const revoke = (code: string) => {
+      try { execution?.revokeWrite?.(); }
+      finally {
+        store.revokeUnwrittenIntent(opKey, code);
+        claimed = false;
+        this.fact({ operationKey: opKey, state: 'abandoned' });
+      }
+    };
     const gate: HubWriteGate = {
       kind: 'start', operationKey: opKey,
       check: kind => {
         if (kind !== 'start') refuse('hub_kind_changed');
         if (stopped?.() || store.cancellation(identity.key) !== generation) refuse('hub_cancelled');
-        if (performance.now() >= deadline) refuse('hub_window_passed');
+        if (now() >= deadline) refuse('hub_window_passed');
       },
       commit: (kind, consume, prepared) => {
         gate.check(kind);
@@ -320,24 +357,33 @@ export class HubAdapter {
           authority?.mode !== 'hub' || authority.generation !== authorityGeneration ? 'hub_company_frozen'
             : current?.state !== 'managed' || current.version !== identity.version || current.bindingGeneration !== identity.bindingGeneration ? 'hub_identity_changed'
             : current.mode !== identity.mode ? 'hub_mode_changed' : cancellation !== generation || stopped?.() ? 'hub_cancelled'
-            : performance.now() >= deadline ? 'hub_window_passed' : others ? 'hub_dispatch_pending' : undefined,
+            : now() >= deadline ? 'hub_window_passed' : others ? 'hub_dispatch_pending' : undefined,
         execution ? caller.identity : undefined);
         if (!claim.won) throw new HubWriteRefused(unclaimedCode = claim.code, claim.code === 'hub_cancelled');
-        try { consume?.(); }
+        try {
+          consume?.();
+          if (now() >= deadline) refuse('hub_window_passed');
+        }
         catch (error) {
-          store.revokeUnwrittenIntent(opKey, (error as Error).message);
-          this.fact({ operationKey: opKey, state: 'abandoned' });
+          revoke(error instanceof HubWriteRefused ? error.code : (error as Error).message);
           throw error;
         }
         claimed = true;
       },
+      beforeNativeWrite: () => {
+        if (now() < deadline) return;
+        revoke('hub_window_passed');
+        refuse('hub_window_passed');
+      },
       admitted: nativeTurn => {
         if (!claimed) return;
         store.markAdmitted(opKey, nativeTurn);
+        if (nativeTurn && execution?.isLive) store.supervise(opKey, () => execution.isLive!(nativeTurn));
         this.fact({ operationKey: opKey, state: 'admitted', nativeTurn });
       },
       ended: (outcome, nativeTurn) => {
         if (!claimed) return;
+        store.endSupervision(opKey);
         store.markTerminal(opKey, outcome, nativeTurn);
         this.fact({ operationKey: opKey, state: 'terminal', nativeTurn, outcome });
       },
@@ -378,7 +424,7 @@ export class HubAdapter {
    * committed or authorized a key that has no local intent, so the key is abandoned, once. A Hub that cannot be
    * reached leaves the row unknown.
    */
-  async getDetachedReceipt(msg: Record<string, unknown>): Promise<Receipt> {
+  async getDetachedReceipt(msg: Record<string, unknown>, preserve?: DetachedExecution['preserveReceipt']): Promise<Receipt> {
     const { operationId, sessionId } = this.checkFields(msg, true);
     this.authorize(msg, sessionId);
     const opKey = operationKeyOf(operationId);
@@ -386,19 +432,26 @@ export class HubAdapter {
     if (!record || record.identityKey !== sessionId) throw new AdapterError('unknown_operation');
     const existing = this.deps.store.existingDisposition(opKey);
     if (existing) {
-      if (existing.state === 'terminal' || existing.state === 'abandoned') return receiptOfDisposition(operationId, existing);
-      try {
+      if (existing.state !== 'terminal' && existing.state !== 'abandoned') try {
         const disposition = await this.withTimeout(this.deps.hub.lookup(opKey));
         if (disposition.operationKey === opKey && (disposition.state === 'terminal' || disposition.state === 'abandoned')
           && (!existing.nativeTurn || disposition.nativeTurn === existing.nativeTurn)
           && (disposition.version ?? 0) >= (existing.version ?? 0)) this.deps.store.recordExistingDisposition(opKey, disposition);
       } catch { /* Keep the last proof when a lookup cannot advance it. */ }
-      return receiptOfDisposition(operationId, this.deps.store.existingDisposition(opKey) ?? existing);
+      const receipt = receiptOfDisposition(operationId, this.deps.store.existingDisposition(opKey) ?? existing);
+      this.preserve(opKey, receipt, preserve);
+      return receipt;
     }
     if (record.state !== 'unknown') return receiptOf(operationId, record);
     let disposition: HubDisposition;
     try { disposition = await this.withTimeout(this.deps.hub.lookup(opKey)); } catch { return receiptOf(operationId, record); }
     if (disposition.operationKey !== opKey) return receiptOf(operationId, record);
+    if (disposition.state === 'admitted' || disposition.state === 'terminal') {
+      this.deps.store.recordExistingDisposition(opKey, disposition);
+      const receipt = receiptOfDisposition(operationId, disposition);
+      this.preserve(opKey, receipt, preserve);
+      return receipt;
+    }
     if (['unknown-key', 'refused', 'authorized', 'abandoned'].includes(disposition.state)) {
       // No intent exists locally for an `unknown` row, so a write is impossible: this is proven non-dispatch.
       try {
