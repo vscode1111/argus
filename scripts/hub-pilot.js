@@ -6,11 +6,11 @@ const { createInterface } = require('node:readline');
 async function main() {
   const [action, sessionId, generation, ...rest] = process.argv.slice(2);
   const bindingGeneration = action === 'import' && /^\d+$/.test(generation ?? '') ? Number(generation) : undefined;
-  const valid = ['status', 'freeze', 'hub', 'legacy', 'drain', 'resume-graph', 'graph-window-status'].includes(action) && !sessionId
+  const valid = ['status', 'vault-proof', 'freeze', 'hub', 'legacy', 'drain', 'resume-graph', 'graph-window-status'].includes(action) && !sessionId
     || action === 'abort-graph' && /^[\w-]{1,128}$/.test(sessionId ?? '') && generation === undefined
     || action === 'release' && sessionId && generation === undefined
     || action === 'import' && sessionId && Number.isSafeInteger(bindingGeneration) && bindingGeneration > 0;
-  if (!valid || rest.length) throw Error('Usage: node scripts/hub-pilot.js status|freeze|hub|legacy|drain|resume-graph|graph-window-status|abort-graph <store-id>|import <session> <generation>|release <session>');
+  if (!valid || rest.length) throw Error('Usage: node scripts/hub-pilot.js status|vault-proof|freeze|hub|legacy|drain|resume-graph|graph-window-status|abort-graph <store-id>|import <session> <generation>|release <session>');
   if (process.stdin.isTTY) throw Error('Pass the owner key on stdin using a masked prompt');
   if (process.env.ARGUS_AGENT_TOKEN || process.env.ARGUS_AGENT_SCOPE_TOKEN) throw Error('hub_pilot_owner_required');
   const input = createInterface({ input: process.stdin, terminal: false });

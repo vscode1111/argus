@@ -10,7 +10,7 @@ import { admissionsInFlight, fenceGraph, graphDraining, resumeGraph } from './gr
 import { graphFamilyOutstanding } from './graphFamily';
 import { pendingGraphDelivery, resumeGraphDelivery, scheduledRetry } from './agentDelivery';
 import { dirname, join } from 'node:path';
-import { CONFIG_PATH, hubDiagnostics } from './config';
+import { CONFIG_PATH, hubDiagnostics, refreshHubVaultProof } from './config';
 
 const company = 'scub111g';
 const keyPattern = /^[0-9a-f]{64}$/;
@@ -76,6 +76,9 @@ export function createHubPilotOperator() {
       return fail('hub_pilot_owner_required');
     }
     const { action, sessionId, bindingGeneration } = request;
+    if (action === 'vault-proof') {
+      return { ok: true, pid: process.pid, hubVaultLib: await refreshHubVaultProof() };
+    }
     if (action === 'graph-window-status' || action === 'abort-graph' || action === 'drain' || action === 'resume-graph') {
       if (mutating) return fail('hub_pilot_operator_busy');
       try {

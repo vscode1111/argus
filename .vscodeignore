@@ -10,6 +10,8 @@ src/**
 webview/**
 server/**
 scripts/**
+!scripts/hub-pilot.js
+!scripts/restart-daemon-detached.js
 cmd/**
 test-focus.ps1
 remarks.txt

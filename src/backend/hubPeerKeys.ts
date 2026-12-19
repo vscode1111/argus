@@ -1,6 +1,5 @@
 import * as os from 'os';
 import * as path from 'path';
-import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { selectHubVaultLib } from './config';
 
 // The `argus-service` key for the Hub channel (design "Channels and authentication"): one record in a sealed
@@ -44,6 +43,6 @@ function canReadVaultServiceKey(entry: string): boolean {
   } catch { return false; }
 }
 
-if (!isMainThread && require.main === module && typeof workerData === 'string') {
-  parentPort?.postMessage(canReadVaultServiceKey(workerData));
+if (require.main === module && process.send && process.argv[2]) {
+  process.send(canReadVaultServiceKey(process.argv[2]));
 }

@@ -26,8 +26,8 @@ async function until(callback, timeout = 8000) {
   assert.fail('Private daemon condition timed out');
 }
 
-async function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sealed-daemon-'));
+async function fixture(t, parent = os.tmpdir()) {
+  const root = fs.mkdtempSync(path.join(parent, 'sealed-daemon-'));
   const temp = path.join(root, 'temp');
   fs.mkdirSync(temp);
   const config = path.join(root, 'config.json');
@@ -64,8 +64,8 @@ async function fixture(t) {
     }
   });
   function settings(values) { fs.writeFileSync(config, JSON.stringify({ daemonPort: port, ...values })); }
-  function launch(overrides = {}, entry = daemon) {
-    const child = spawn(process.execPath, ['--require', privateHome, entry], { cwd: root,
+  function launch(overrides = {}, entry = daemon, args = []) {
+    const child = spawn(process.execPath, ['--require', privateHome, entry, ...args], { cwd: root,
       env: { ...env, ...overrides }, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     child.stderr.setEncoding('utf8');
     child.diagnostics = '';
@@ -365,6 +365,87 @@ test('repeated health polls stay live during one delayed startup vault probe', a
   fs.writeFileSync(release, '');
   await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true);
   assert.equal(fs.readFileSync(marker, 'utf8'), 'read\n');
+});
+
+test('Vault probe timeout stops its recorded process and blocked native child', async t => {
+  const f = await fixture(t);
+  const receipt = path.join(f.root, 'probe-pids.json');
+  const native = path.join(f.root, 'registry-runner.cjs');
+  fs.writeFileSync(native, `
+    require('node:fs').writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({
+      native: process.pid, probe: Number(process.env.FIXTURE_PROBE_PID),
+    }));
+    setTimeout(() => {}, 9500);
+  `);
+  const vault = fixtureVault(f);
+  fs.appendFileSync(vault, `
+    exports.getKey = () => require('node:child_process').execFileSync(process.execPath, [${JSON.stringify(native)}], {
+      env: { ...process.env, FIXTURE_PROBE_PID: String(process.pid) }, windowsHide: true,
+    });
+  `);
+  if (process.env.ARGUS_TEST_VAULT_BUILD) {
+    fs.appendFileSync(vault, `
+      const commands = require('node:child_process');
+      const run = exports.getKey;
+      commands.execSync = command => {
+        const expected = 'reg query hkcu' + String.fromCharCode(92) + 'environment /v session_analytics_id';
+        if (command.toLowerCase() !== expected) throw Error('Unexpected registry command');
+        return run();
+      };
+      delete process.env.SESSION_ANALYTICS_ID;
+      exports.getKey = require(${JSON.stringify(path.resolve(process.env.ARGUS_TEST_VAULT_BUILD))}).getKey;
+    `);
+  }
+  f.settings({ hubVaultLib: vault });
+  const child = f.launch();
+  const pids = await until(() => {
+    try { return JSON.parse(fs.readFileSync(receipt, 'utf8')); } catch { return undefined; }
+  });
+  const alive = pid => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  };
+  f.cleanup.push(() => { if (alive(pids.native)) process.kill(pids.native); });
+  assert.equal((await f.health(child.pid)).hubVaultLib.keyLoaded, false);
+  await until(() => !alive(pids.native) && !alive(pids.probe), 6100);
+  assert.notEqual(pids.probe, child.pid);
+  assert.equal((await f.health(child.pid)).hubVaultLib.keyLoaded, false);
+});
+
+test('tsx daemon launcher loads the explicitly configured Vault', async t => {
+  const f = await fixture(t);
+  f.settings({ hubVaultLib: fixtureVault(f) });
+  const source = path.resolve(process.env.ARGUS_TEST_SOURCE_ROOT || path.join(__dirname, '..'));
+  const launcher = path.join(source, 'node_modules/tsx/dist/cli.mjs');
+  const entry = path.join(source, 'src/backend/daemon.ts');
+  const child = f.launch({ NODE_OPTIONS: '--require="' + privateHome.replaceAll('\\', '/') + '"' }, launcher, [entry]);
+  const serving = await f.health();
+  if (serving.pid !== child.pid) f.adoptedPids.add(serving.pid);
+  await until(async () => (await f.health(serving.pid)).hubVaultLib?.keyLoaded === true, 5000);
+});
+
+test('authenticated fresh vault proof rejects a stale successful startup read', async t => {
+  const f = await fixture(t);
+  const marker = path.join(f.root, 'reject-vault');
+  const vault = fixtureVault(f);
+  fs.appendFileSync(vault, `
+    const read = exports.showFile;
+    exports.showFile = file => {
+      if (require('node:fs').existsSync(${JSON.stringify(marker)})) throw Error('Fixture read refused');
+      return read(file);
+    };
+  `);
+  f.settings({ hubVaultLib: vault });
+  const ownerKey = randomBytes(32).toString('hex');
+  const child = f.launch({ ARGUS_S3A_OWNER_KEY: ownerKey });
+  await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true);
+  fs.writeFileSync(marker, '');
+  assert.equal((await f.health(child.pid)).hubVaultLib.keyLoaded, true);
+  const proof = await ownerCommand(f, ownerKey, 'vault-proof');
+  assert.deepEqual(proof, {
+    type: 's3aPilot', ok: true, pid: child.pid, hubVaultLib: { source: 'config', keyLoaded: false }, exitCode: 0,
+  });
+  assert.equal((await f.health(child.pid)).hubVaultLib.keyLoaded, false);
 });
 
 test('Windows current-drive-rooted personal paths are refused', { skip: process.platform !== 'win32' }, async t => {
@@ -696,12 +777,18 @@ const rehearsal = process.platform === 'win32' && process.env.ARGUS_GRAPH_SNAPSH
 test('two sealed cutovers and rollbacks restore the same copied graph and observe private detached sends', {
   skip: !rehearsal && 'Requires a copied graph, private Hub build, restart helper and vault build',
 }, async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, os.homedir());
   const sockets = new Set();
   const streams = new Set();
   const frames = [];
   const vault = path.join(f.root, 'vault-lib');
-  const installVault = path.resolve(__dirname, '../!notes/common/scripts/install-owner-vault.ps1');
+  const shipped = path.resolve(__dirname, '../vault-install');
+  const installerFolder = path.join(f.root, '.vscode', 'extensions', 'local.argus-fixture', 'vault-install');
+  fs.mkdirSync(installerFolder, { recursive: true });
+  for (const file of ['install-owner-vault.ps1', 'manifest.json']) {
+    fs.copyFileSync(path.join(shipped, file), path.join(installerFolder, file));
+  }
+  const installVault = path.join(installerFolder, 'install-owner-vault.ps1');
   const run = promisify(execFile);
   const install = [
     "$ErrorActionPreference='Stop'",

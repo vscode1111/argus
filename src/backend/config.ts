@@ -1,7 +1,7 @@
 import { latchHubShadowSwitch } from './hubShadowSwitch';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Worker } from 'node:worker_threads';
+import { probeHubVault } from './hubVaultProbe';
 import { ARGUS_DIR, LEGACY_ARGUS_DIR, migrateLegacyFile } from './paths';
 import type { ProviderVpnMode } from '../shared/providerVpn';
 
@@ -170,6 +170,7 @@ type HubVaultSelection = { source: 'config' | 'env' | 'default'; entry?: string 
 let selectedHubVaultLib: HubVaultSelection | undefined;
 let vaultProbeStarted = false;
 let vaultKeyLoaded = false;
+let vaultProbe: Promise<boolean> | undefined;
 
 export function selectHubVaultLib(config?: ArgusConfig): HubVaultSelection {
   if (selectedHubVaultLib) return selectedHubVaultLib;
@@ -186,17 +187,16 @@ export function selectHubVaultLib(config?: ArgusConfig): HubVaultSelection {
 export function startHubVaultProbe(): void {
   if (vaultProbeStarted) return;
   vaultProbeStarted = true;
+  void refreshHubVaultProof();
+}
+
+/** Only startup and authenticated owner proof requests reach this function. */
+export async function refreshHubVaultProof() {
   const { source, entry } = selectHubVaultLib();
-  if (source === 'default' || !entry) return;
-  try {
-    const worker = new Worker(require.resolve('./hubPeerKeys'), { workerData: entry });
-    const timeout = setTimeout(() => { void worker.terminate(); }, 5000);
-    timeout.unref();
-    worker.once('message', (result: unknown) => { vaultKeyLoaded = result === true; });
-    worker.once('error', () => { vaultKeyLoaded = false; });
-    worker.once('exit', () => clearTimeout(timeout));
-    worker.unref();
-  } catch { /* A failed probe leaves the cached boolean false. */ }
+  if (source === 'default' || !entry) return { source, keyLoaded: false };
+  vaultProbe ??= probeHubVault(entry).catch(() => false).finally(() => { vaultProbe = undefined; });
+  vaultKeyLoaded = await vaultProbe;
+  return { source, keyLoaded: vaultKeyLoaded };
 }
 
 export function hubDiagnostics() {
