@@ -855,6 +855,21 @@ test('Codex: a plain session that becomes pending during provider preparation wr
   assert.equal(runtime.closed, true);
 });
 
+test('S3a freeze vetoes a legacy turn at the final native frame and leaves plain work available', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const pilotSession = 'codex:inventory-pilot';
+  interlock(store, undefined, { pilotCompany: 'scub111g',
+    evidenceOf: id => id === pilotSession ? { kind: 'company', company: 'scub111g' } : { kind: 'none' } });
+  const pilot = codexSession({ sessionId: pilotSession });
+  pilot.atFrame['turn/start'] = () => store.setCompanyMode('scub111g', 'frozen', 1);
+  await pilot.runtime.send({ text: 'Check stock levels', mode: 'edit' });
+  assert.equal(pilot.turnStarts(), 0);
+  assert.match(pilot.events.find(event => event.type === 'error')?.text ?? '', /hub_company_frozen/);
+  const plain = codexSession({ sessionId: 'codex:inventory-local' });
+  await plain.runtime.send({ text: 'Check shipping supplies', mode: 'edit' });
+  assert.equal(plain.turnStarts(), 1);
+});
+
 test('Codex: a managed start is vetoed at the frame when the selection changed after authorization', async () => {
   const store = new HubInterlockStore(storeFile());
   makeManaged(store, 'codex:managed-selection', SELECTION);

@@ -16,6 +16,7 @@ import { logAccess, pruneAccessLog, type AccessEvent } from './accessLog';
 import { checkRateLimit, createSession, hasPassword, isValidSession, noteLoginFailure, noteLoginSuccess, verifyPassword } from './auth';
 import { findWorkspaceForSession } from './sessions';
 import { hubInterlockEnabled, isHubHidden } from './hubInterlock';
+import { createHubPilotOperator } from './hubPilotOperator';
 import { lookupGrant, serveMedia } from './media';
 import { readConfig, CONFIG_PATH } from './config';
 import { startUsagePoller } from './usagePoller';
@@ -368,6 +369,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   }
 
   const wss = new WebSocketServer({ noServer: true });
+  const runHubPilotCommand = createHubPilotOperator();
 
   // Remembers each live connection's Origin so it can be re-checked when the
   // Network settings change (not only at upgrade time).
@@ -522,6 +524,15 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     wsAlive.set(ws, true);
+    const reqUrl = new URL(req.url ?? '/', 'http://localhost');
+    if (reqUrl.searchParams.get('purpose') === 's3a-pilot') {
+      if (!isLocalAddress(req.socket.remoteAddress ?? '') || req.headers.origin) { ws.close(4403, 'Local owner only'); return; }
+      ws.once('message', async data => {
+        const result = await runHubPilotCommand(data.toString());
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 's3aPilot', ...result }), () => ws.close());
+      });
+      return;
+    }
     wsOrigin.set(ws, req.headers.origin ?? '');
     wsAddress.set(ws, req.socket.remoteAddress ?? '');
     wsToken.set(ws, new URL(req.url ?? '/', 'http://localhost').searchParams.get('auth') ?? '');
@@ -533,7 +544,6 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       logAccess({ event: 'ws_open', req, detail: new URL(req.url ?? '/', 'http://localhost').searchParams.get('dir') ?? undefined });
       ws.on('close', (code) => logAccess({ event: 'ws_close', req, detail: `code ${code}, ${Math.round((Date.now() - openedAt) / 1000)}s` }));
     }
-    const reqUrl = new URL(req.url ?? '/', 'http://localhost');
     const rawDir = reqUrl.searchParams.get('dir') || process.cwd();
     let workspaceDir = resolve(rawDir);
     // Deep link: ?session= resolves its own workspace from the transcript's recorded

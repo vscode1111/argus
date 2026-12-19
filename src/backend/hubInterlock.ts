@@ -394,8 +394,15 @@ export class HubInterlock {
   private localVeto(state: SessionState): void {
     if (!state.sessionId) return;
     let record: IdentityRecord | undefined;
-    try { record = this.store.identity(state.sessionId); } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
+    let pilotFrozen: boolean;
+    try {
+      record = this.store.identity(state.sessionId);
+      const evidence = this.pilotCompany && (!record || record.state === 'plain') ? this.evidenceOf(state.sessionId) : undefined;
+      pilotFrozen = !!evidence && evidence.kind === 'company' && evidence.company === this.pilotCompany
+        && this.store.companyMode(evidence.company).mode !== 'legacy';
+    } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
     if (record && record.state !== 'plain') throw new HubWriteRefused('hub_identity_changed', false);
+    if (pilotFrozen) throw new HubWriteRefused('hub_company_frozen', false);
   }
   async admit(state: SessionState, input: TurnInput, options: HubAdmitOptions): Promise<HubWriteGate> {
     const { principal, token } = this.principalOf(input, options.admission);
@@ -798,7 +805,7 @@ export function hubInterlock(): HubInterlock {
   if (instance) return instance;
   const store = new HubInterlockStore(hubInterlockDbPath());
   const api = hubPilotService();
-  if (!api) return instance = new HubInterlock({ store });
+  if (!api) return instance = new HubInterlock({ store, pilotCompany: 'scub111g' });
   const hub: HubClient = {
     admit: request => request.company === 'scub111g' && request.principal === 'owner-ui'
       ? api.admit(request) : Promise.reject(new HubUnavailable()),

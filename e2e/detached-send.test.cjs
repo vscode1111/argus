@@ -3,17 +3,19 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const { createHash, randomUUID, randomBytes } = require('node:crypto');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const { homedir } = require('node:os');
 const { privateQuestionServer } = require('./fixtures/private-question-server.cjs');
+const { WebSocket } = require('ws');
 
-async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot) {
+async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot, pilotOwnerKey) {
   const server = await privateQuestionServer({
     providerPreload: path.join(__dirname, 'fixtures/delivery-spawn.cjs'),
     serverPreload: path.join(__dirname, shadow ? 'fixtures/detached-shadow.cjs' : 'fixtures/detached-rpc.cjs'),
     shadow,
     pilot,
+    pilotOwnerKey,
     captureIdentity: true,
     detachedOwner,
     managedApprovals,
@@ -80,7 +82,7 @@ async function pilotFixture(t, options = {}) {
   t.after(async () => { await daemon?.close(); fs.rmSync(data, { recursive: true, force: true }); });
   const key = randomBytes(32);
   const provider = options.provider ?? 'codex';
-  const setup = await fixture(t, true, undefined, false, provider, { key, data }, true);
+  const setup = await fixture(t, true, undefined, false, provider, { key, data }, true, options.pilotOwnerKey);
   const { server, owner, operation, request, parent, registerWorker, worker } = setup;
   const { company, goal } = operation;
   const scopeToken = server.spawns.find(f => f.type === 'identity' && f.id === owner).scopeToken;
@@ -104,7 +106,7 @@ async function pilotFixture(t, options = {}) {
     orchestration.teams.importBinding(company, { obligationId: obligation, workerKey }, confirmation, graph);
   }
   orchestration.setMode(company, 'shadow', confirmation);
-  orchestration.setMode(company, 'pilot', confirmation);
+  if (!options.pilotOwnerKey) orchestration.setMode(company, 'pilot', confirmation);
   const projection = orchestration.teams.projection(company);
   const store = new HubInterlockStore(path.join(server.dir, 'interlock.sqlite'));
   function adopt(binding) {
@@ -114,8 +116,10 @@ async function pilotFixture(t, options = {}) {
     store.resolveTransition(id, `adopt:${id}`, 'commit', { bindingGeneration: binding.bindingGeneration,
       selection: binding.selection, mode: binding.mode, node: binding.node });
   }
-  for (const binding of [projection.super, ...projection.teams[0].bindings]) adopt(binding);
-  store.setCompanyMode(company, 'hub', 1);
+  if (!options.pilotOwnerKey) {
+    for (const binding of [projection.super, ...projection.teams[0].bindings]) adopt(binding);
+    store.setCompanyMode(company, 'hub', 1);
+  }
   const controller = process.env.ARGUS_TEST_CONTROLLER || path.join(homedir(), '.agents', 'skills', 'orchestrate', 'scripts', 'control.js');
   const controllerEnv = { ...process.env, ARGUS_AGENT_TOKEN: operation.agentToken,
     ARGUS_DAEMON_FILE: path.join(server.dir, 'daemon.json'), ARGUS_ORCHESTRATOR_RUNS: path.join(server.dir, 'runs'),
@@ -143,8 +147,110 @@ async function pilotFixture(t, options = {}) {
     store.setCompanyMode(company, 'legacy', 3);
   }
   return { ...setup, review, company, goal, control, runController, controllerEnv, projection,
-    store, adopt, closeHub, reopenHub, rollback, operations: orchestration.operations };
+    store, adopt, closeHub, reopenHub, rollback, operations: orchestration.operations,
+    enterHubPilot: () => orchestration.setPilot(company, true, confirmation),
+    leaveHubPilot: () => orchestration.setPilot(company, false, confirmation) };
 }
+
+function pilotWire(server, fields) {
+  const query = new URLSearchParams({ nonce: server.info.nonce, dir: server.dir, purpose: 's3a-pilot' });
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${server.info.port}/agent?${query}`);
+    const timeout = setTimeout(() => { socket.terminate(); reject(Error('Expected s3aPilot websocket reply')); }, 2500);
+    socket.on('error', error => { clearTimeout(timeout); reject(error); });
+    socket.on('open', () => socket.send(JSON.stringify({ type: 's3aPilot', ...fields })));
+    socket.on('message', raw => {
+      const reply = JSON.parse(String(raw));
+      if (reply.type !== 's3aPilot') return;
+      clearTimeout(timeout);
+      socket.close();
+      resolve(reply);
+    });
+  });
+}
+
+test('S3a cutover status works with both switches off and reports the latched shadow value', async t => {
+  const ownerKey = randomBytes(32).toString('hex');
+  const server = await privateQuestionServer({ pilotOwnerKey: ownerKey });
+  t.after(() => server.close());
+  const status = { action: 'status', ownerKey };
+  const first = await pilotWire(server, status);
+  assert.equal(first.ok, true);
+  assert.deepEqual(first.status, { company: 'scub111g', mode: 'legacy', generation: 0, interlock: false,
+    shadowEffective: false, detachedOwner: false, outstanding: [], bindings: [] });
+  fs.writeFileSync(server.config, JSON.stringify({ hubShadow: true }));
+  assert.deepEqual((await pilotWire(server, status)).status, first.status);
+  assert.equal((await pilotWire(server, { ...status, action: 'freeze' })).code, 'hub_interlock_disabled');
+  assert.equal(fs.existsSync(path.join(server.dir, 'hub-interlock.sqlite')), false);
+});
+
+test('S3a cutover owner commands freeze, import, activate, report release blockers, and return to legacy', pilotBuild, async t => {
+  const ownerKey = randomBytes(32).toString('hex');
+  const pilot = await pilotFixture(t, { pilotOwnerKey: ownerKey });
+  const { server, projection, company, store, operation, control, review } = pilot;
+  const send = (action, extra = {}) => pilotWire(server, { action, ownerKey, ...extra });
+  const ready = async (action, mode, generation) => {
+    const reply = await send(action);
+    assert.equal(reply.ok, true, reply.code);
+    assert.deepEqual([reply.status.mode, reply.status.generation], [mode, generation]);
+    return reply.status;
+  };
+  assert.equal((await send('freeze', { agentToken: operation.agentToken })).code, 'hub_pilot_owner_required');
+  assert.equal((await send('freeze', { ownerKey: undefined })).code, 'hub_pilot_owner_required');
+  assert.equal((await send('hub')).code, 'hub_company_transition_invalid');
+  assert.equal((await ready('status', 'legacy', 0)).shadowEffective, true);
+  await ready('freeze', 'frozen', 1);
+  const bindings = [projection.super, ...projection.teams[0].bindings];
+  const work = bindings.find(binding => binding.node.role === 'work');
+  assert.equal((await send('hub')).code, 'hub_pilot_bindings_incomplete');
+  assert.equal((await send('import', { sessionId: work.sessionId, bindingGeneration: 41 })).code, 'hub_binding_changed');
+  pilot.enterHubPilot();
+  for (const binding of bindings) {
+    const reply = await send('import', { sessionId: binding.sessionId, bindingGeneration: binding.bindingGeneration });
+    assert.equal(reply.identity?.state, 'managed', reply.code);
+  }
+  await ready('hub', 'hub', 2);
+  assert.equal((await send('release', { sessionId: work.sessionId })).code, 'hub_company_transition_invalid');
+  const reviewBinding = bindings.find(binding => binding.node.role === 'review');
+  const operationId = randomUUID();
+  const count = review.frames.length;
+  assert.equal((await control('send', reviewBinding.node.nodeKey, operationId)).receipt?.status, 'admitted');
+  await review.wait(frame => frame.type === 'done' && review.frames.indexOf(frame) >= count, 5000);
+  assert.equal((await control('receipt', reviewBinding.node.nodeKey, operationId)).receipt?.status, 'terminal');
+  await ready('freeze', 'frozen', 3);
+  const opKey = 'op:cutover-hold';
+  const blockedId = 'cutover-hold';
+  store.reserve(opKey, work.sessionId, 'fixture-digest', { pid: process.pid, instance: 'cutover-fixture' }, 'legacy-digest', undefined,
+    { operationId: blockedId, binding: 'fixture-binding', revision: 1 });
+  const blocked = await send('release', { sessionId: work.sessionId });
+  const outstanding = [{ operationKey: opKey, operationId: blockedId, sessionId: work.sessionId, state: 'reserved' }];
+  assert.equal(blocked.code, 'hub_transition_outstanding');
+  assert.deepEqual(blocked.outstanding, outstanding);
+  assert.ok((await send('status')).status.outstanding.some(row => row.operationKey === opKey));
+  store.markAbandoned(opKey, 'fixture_finished');
+  store.acknowledge(opKey);
+  assert.equal((await send('legacy')).code, 'hub_pilot_bindings_remaining');
+  for (const binding of bindings) {
+    const reply = await send('release', { sessionId: binding.sessionId });
+    assert.equal(reply.identity?.state, 'plain', reply.code);
+  }
+  pilot.leaveHubPilot();
+  const cli = path.join(__dirname, '../scripts/hub-pilot.js');
+  const output = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, 'legacy'], {
+      env: { ...process.env, ARGUS_DAEMON_FILE: path.join(server.dir, 'daemon.json') }, windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', code => code === 0 ? resolve(JSON.parse(stdout)) : reject(Error(stderr)));
+    child.stdin.end(ownerKey + '\n');
+  });
+  assert.deepEqual([output.status.mode, output.status.generation, output.status.outstanding], ['legacy', 4, []]);
+  assert.deepEqual(store.companyNodes(company), []);
+});
 
 test('S3a pinned controller admits Work and Review, refuses a cold outage and replays after rollback', pilotBuild, async t => {
   const setup = await pilotFixture(t);

@@ -16,6 +16,8 @@ async function privateQuestionServer(options = {}) {
     ARGUS_STATS_FILE: path.join(dir, 'stats.jsonl'), ARGUS_STATS_DB: path.join(dir, 'stats.sqlite'), ARGUS_GRAPH_DB: options.graphFile || path.join(dir, 'graph.sqlite'), ARGUS_TEST_RUNTIME_HOME: dir,
     ARGUS_DAEMON_FILE: discovery, ARGUS_ORCHESTRATOR_RUNS: path.join(dir, 'runs'), ARGUS_ENTRY_GRACE_MS: String(options.entryGraceMs ?? 100) };
   env.ARGUS_TEST_DETACHED_OWNER = options.detachedOwner ? '1' : '0';
+  if (options.pilotOwnerKey) env.ARGUS_S3A_OWNER_KEY = options.pilotOwnerKey;
+  else delete env.ARGUS_S3A_OWNER_KEY;
   if (options.pilot) env.ARGUS_HUB_INTERLOCK_DB = path.join(dir, 'interlock.sqlite');
   else delete env.ARGUS_HUB_INTERLOCK_DB;
   if (options.shadow) {
