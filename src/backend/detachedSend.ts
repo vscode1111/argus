@@ -1,7 +1,7 @@
 import { detachedReceipts } from './detachedOwner';
 import { onAgentGraphChange, onNativeTerminal } from './agentGraphLive';
 import type { DetachedReceipts, IdleRow } from './detachedReceipt';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AgentGraph } from './agentGraph';
 import { name } from './agentGraphValidation';
 import { scheduledRetry } from './agentDelivery';
@@ -10,13 +10,16 @@ import { hasPendingWorkspaceInput } from './agentPendingInputs';
 import { withAutomaticMarker } from './automaticMarker';
 import { runtime, restoreSelection } from './providers/registry';
 import { sameWorkspace } from './providers/store';
-import { hubInterlockEnabled } from './hubInterlock';
+import { captureHubStop, hubInterlock, hubInterlockActive, hubInterlockEnabled, hubPilotService, HubUnavailable } from './hubInterlock';
+import type { Receipt } from './hubAdapter';
+import type { JournalOwner, ManagedNode } from './hubInterlockStore';
+import { CodexSession } from './providers/codex';
 import { hubShadowEnabled } from './hubShadowSwitch';
 import type { SessionState } from './sessionState';
 
 const hash = (fields: unknown[]) => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 
-function resolveAuthority(store: AgentGraph, company: string, goal: string, key: string, sessionId: string, owner: string, caller?: SessionState) {
+function resolveAuthority(store: AgentGraph, company: string, goal: string, key: string, sessionId: string, owner: string, caller?: SessionState, pilot = false) {
   return store.identitySnapshot((graph, archived) => {
     const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
     const binding = scope?.data?.workers[key];
@@ -26,12 +29,13 @@ function resolveAuthority(store: AgentGraph, company: string, goal: string, key:
     if (!scope || !binding || binding.sessionId !== sessionId || binding.providerId !== 'codex'
       || !child || child.company !== company || child.goal !== goal || child.providerId !== 'codex'
       || child.role !== binding.role || !['work','review'].includes(child.role) || !sameWorkspace(child.workspace, binding.workspace)
-      || !parent || parent.company !== company || caller && (parent.providerId !== caller.selection.providerId || !sameWorkspace(parent.workspace, caller.workspaceDir))
+      || !parent || parent.company !== company || pilot && parent.role !== 'super'
+      || caller && (parent.providerId !== caller.selection.providerId || !sameWorkspace(parent.workspace, caller.workspaceDir))
       || archived.has(owner) || archived.has(sessionId as string)
       || !edge?.grantId) throw Error('agent_forbidden');
     return { binding, stop: child.stopGeneration ?? 0, stopped: child.userStopped === true, storeId: graph.storeId, grant: edge.grantId, revision: scope.revision,
       identity: hash([graph.storeId, company, goal, key, owner, parent.createdAt, sessionId, child.createdAt, child.role, child.workspace, edge.kind, edge.grantId]) };
-  });
+  }, pilot);
 }
 
 type Authority = ReturnType<typeof resolveAuthority>;
@@ -66,11 +70,93 @@ type Reserved = (id: string) => boolean;
  */
 export function detachedCommand(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void,
   reserved: (id: string) => boolean) {
+  if (msg.company === 'scub111g' && hubInterlockActive()) {
+    try {
+      if (hubInterlock().store.companyMode('scub111g').mode !== 'legacy') return pilotDetached(store, msg, init, reserved);
+    } catch { return Promise.reject(Error('hub_identity_unavailable')); }
+  }
   if (!hubShadowEnabled() || msg.company !== 'scub111g'
     || (msg.type !== 'sendDetached' && msg.type !== 'getDetachedReceipt' && msg.type !== 'sendWhenIdle')) {
     return detachedCommandOriginal(store, msg, init, reserved);
   }
   return shadowedDetached(store, msg, init, reserved);
+}
+let pilotOwner: JournalOwner | undefined;
+
+async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, init: Init, reserved: Reserved) {
+  const { AdapterError, HubAdapter } = require('./hubAdapter') as typeof import('./hubAdapter');
+  if (msg.type === 'sendWhenIdle') throw new AdapterError('hub_s3b_only');
+  const receipts = detachedReceipts(graph.file);
+  if (!receipts) throw Error('detached_owner_unavailable');
+  const { goal, key } = msg;
+  const company = 'scub111g';
+  const sessionId = msg.sessionId;
+  const caller = findAgentState(msg.agentToken);
+  const owner = caller?.sessionId;
+  if (typeof sessionId !== 'string' || !caller || !owner || sessionId === owner) throw Error('agent_forbidden');
+  const authority = () => {
+    if (findAgentState(msg.agentToken) !== caller || caller.sessionId !== owner) throw new AdapterError('agent_forbidden');
+    return resolveAuthority(graph, company, name(goal), name(key), sessionId, owner, caller, true);
+  };
+  const selected = authority();
+  const store = hubInterlock().store;
+  const hub = hubPilotService();
+  const unavailable = async (): Promise<never> => { throw new HubUnavailable(); };
+  const adapter = new HubAdapter({ company, store, hub: hub ?? { admit: unavailable, report: unavailable, lookup: unavailable },
+    owner: pilotOwner ??= { pid: process.pid, instance: randomUUID() }, resolveCaller: token => findAgentState(token)?.sessionId,
+    pilotSupervisor: () => store.companyNodes(company).find(node => node.node.role === 'super')?.identity.key,
+    dispatch: unavailable, stopDecision: () => ({ allowed: false, code: 'agent_forbidden' }), interrupt: () => {} });
+  const response = (receipt: Receipt) => ({ version: 1 as const, sessionId, ...receipt });
+  if (msg.type === 'getDetachedReceipt') return response(await adapter.getDetachedReceipt(msg));
+  const validate = (target: ManagedNode) => {
+    let current: Authority;
+    try { current = authority(); }
+    catch { throw new AdapterError('agent_forbidden'); }
+    const { binding, grant, revision, storeId, identity } = current;
+    const selection = target.identity.selection;
+    if (selected.stop !== current.stop) throw new AdapterError('hub_cancelled');
+    if (selected.identity !== identity || msg.expectedStoreId !== storeId || msg.expectedRevision !== revision
+      || !Array.isArray(msg.observedGrants) || !msg.observedGrants.includes(grant) || msg.expectedMode !== binding.mode
+      || binding.mode !== target.identity.mode || binding.role !== target.node.role || !sameWorkspace(binding.workspace, target.node.workspace)
+      || selection?.model !== binding.model || selection?.effort !== binding.effort
+      || binding.thinking !== undefined && binding.thinking !== selection.thinking) throw new AdapterError('detached_binding_changed');
+    if (!receipts.available()) throw new AdapterError('detached_owner_unavailable');
+  };
+  if (typeof msg.text !== 'string' || !msg.text.trim()) throw Error('invalid_detached_text');
+  const text = withAutomaticMarker(msg.text);
+  if (Buffer.byteLength(text) > 65536) throw Error('invalid_detached_text');
+  const lease = acquireSessionEntry(selected.binding.workspace, sessionId, caller.daemonPort ?? 0);
+  const state = lease.state;
+  try {
+    if (lease.created) restoreSelection(state, sessionId);
+    init(state);
+    const stopped = captureHubStop(state);
+    return response(await adapter.sendDetached(msg, {
+      binding: selected.identity, stopped, validate,
+      async dispatch(gate, adapterTarget) {
+        const eligible = () => workerReady(state, sessionId, selected.binding, reserved);
+        if (!eligible() || state.runtime?.active || state.currentProc && !state.cliDone) throw new AdapterError('detached_worker_busy');
+        const provider = runtime(state);
+        if (!(provider instanceof CodexSession)) throw new AdapterError('agent_forbidden');
+        const operationId = msg.operationId as string;
+        const digest = hash(['send', msg.text, selected.storeId, selected.grant, msg.expectedRevision, msg.expectedMode,
+          selected.binding.model, selected.binding.effort]);
+        await provider.send({ text, mode: msg.expectedMode as 'edit' | 'plan' | 'full-access' }, {
+          inboxOnly: true, nextTurnOnly: true, valid: () => state.runtime === provider && eligible(),
+          admitted: () => {
+            validate(adapterTarget);
+            // Preserve the local duplicate fence across rollback to legacy authority.
+            if (!receipts.claim(operationId, sessionId, selected.identity, digest, selected.revision)) {
+              throw new AdapterError('detached_operation_already_recorded');
+            }
+            receipts.beforeWrite(operationId);
+          },
+          detached: { accepted: turn => receipts.accepted(operationId, turn),
+            terminal: (turn, outcome) => receipts.terminal(operationId, turn, outcome) },
+        }, gate);
+      },
+    }));
+  } finally { lease.release(); }
 }
 async function shadowedDetached(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void, reserved: (id: string) => boolean) {
   const evidence: DetachedShadowEvidence = {};

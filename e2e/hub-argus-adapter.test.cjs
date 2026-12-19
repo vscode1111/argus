@@ -32,6 +32,7 @@ function fixture({ workMode = 'edit', // null: the binding carries no approved m
   pilot = SUPER,
   hub = {}, dispatch, grants } = {}) {
   const store = new HubInterlockStore(storeFile());
+  store.setCompanyMode(COMPANY, 'hub', 1);
   manage(store, SUPER, { nodeKey: 'super', role: 'super', workspace: 'D:/w/super' }, { mode: 'full-access' });
   manage(store, WORK, { team: 'task-1', nodeKey: 'work', role: 'work', workspace: 'D:/w/work', focus: 'implementation', parent: 'super' }, { mode: workMode ?? undefined });
   manage(store, REVIEW, { team: 'task-1', nodeKey: 'review', role: 'review', workspace: 'D:/w/review', parent: 'super' }, { mode: 'plan' });
@@ -42,11 +43,15 @@ function fixture({ workMode = 'edit', // null: the binding carries no approved m
     lookup: async key => { calls.lookup.push(key); return hub.lookup ? hub.lookup(key) : { operationKey: key, state: 'unknown-key' }; },
   };
   const callers = { 'token-super': SUPER, 'token-work': WORK, 'token-other': OTHER };
+  const interlock = new HubInterlock({ store, evidenceOf: () => ({ kind: 'none' }) });
+  const state = { sessionId: WORK, runtime: undefined };
   const adapter = new HubAdapter({
     company: COMPANY, store, hub: client, owner: OWNER, admitTimeoutMs: 300,
     resolveCaller: token => callers[token], pilotSupervisor: () => pilot,
     dispatch: async request => { calls.dispatch.push(request); return dispatch ? dispatch(request) : { nativeTurn: 'turn-1' }; },
-    stopDecision: (sessionId, client) => new HubInterlock({ store, evidenceOf: () => ({ kind: 'none' }) }).stopDecision({ sessionId, runtime: undefined }, client),
+    stopDecision: (sessionId, client) => interlock.stopDecision({ sessionId, runtime: undefined }, client),
+    cancel: sessionId => interlock.cancel(sessionId === WORK ? state : { sessionId }),
+    captureStop: () => require(path.join(out, 'backend/hubInterlock')).captureHubStop(state),
     interrupt: id => calls.interrupt.push(id),
   });
   return { store, adapter, calls };
@@ -58,6 +63,194 @@ const send = (adapter, store, over = {}) => {
     expectedMode: target.identity.mode ?? 'edit', observedGrants: [], ...over });
 };
 const code = expected => error => error.code === expected;
+
+test('accepted adapter Stop fences held admission with durable cancellation and no write', async () => {
+  let entered, release;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  const { adapter, store, calls } = fixture({ hub: { admit: async request => {
+    entered();
+    await hold;
+    return { result: 'authorized', operationKey: request.operationKey, bindingGeneration: 1, windowMs: 10000 };
+  } } });
+  const request = send(adapter, store);
+  await waiting;
+  const generation = store.cancellation(WORK);
+  assert.equal(adapter.stop({ expectedSessionId: WORK }, { ui: true }).type, 'sessionStopAccepted');
+  release();
+  const receipt = await request;
+  assert.equal(receipt.outcome, 'hub_cancelled');
+  assert.equal(store.cancellation(WORK), generation + 1);
+  assert.deepEqual(calls.interrupt, [WORK]);
+  assert.equal(calls.dispatch.length, 0);
+});
+
+test('reopened pilot journal looks up a dead pending operation and an unknown operation before admitting', async () => {
+  const order = [];
+  const { adapter, store } = fixture({ hub: {
+    admit: async request => {
+      order.push('admit');
+      return { result: 'authorized', operationKey: request.operationKey, bindingGeneration: 1, windowMs: 10000 };
+    },
+    lookup: async operationKey => { order.push(operationKey); return { operationKey, state: 'unknown-key' }; },
+  } });
+  const { spawnSync } = require('node:child_process');
+  const previous = spawnSync(process.execPath, ['-e', `
+    const {HubInterlockStore}=require(process.argv[1]);
+    const store=new HubInterlockStore(process.argv[2]);
+    const owner={pid:process.pid,instance:'previous-pilot-process'};
+    store.reserve('op:pending',process.argv[3],'digest',owner);
+    store.reserve('op:unknown',process.argv[4],'digest',owner);
+    store.markUnknown('op:unknown');`, path.join(out, 'backend/hubInterlockStore'), store.file, WORK, REVIEW],
+  { encoding: 'utf8', windowsHide: true });
+  assert.equal(previous.status, 0, previous.stderr);
+  const reopened = new HubInterlockStore(store.file);
+  new HubInterlock({ store: reopened });
+  const result = await send(adapter, reopened);
+  assert.equal(result.status, 'admitted');
+  assert.deepEqual(order, ['op:pending', 'op:unknown', 'admit']);
+  assert.ok(['abandoned', 'acknowledged'].includes(reopened.journal('op:pending').state));
+  assert.ok(['abandoned', 'acknowledged'].includes(reopened.journal('op:unknown').state));
+});
+
+test('an existing admitted receipt refreshes to a matching terminal disposition without dispatch', async () => {
+  let terminal = false;
+  const { adapter, store, calls } = fixture({ hub: {
+    admit: async request => ({ result: 'existing', operationKey: request.operationKey, state: 'admitted', nativeTurn: 'native-1', version: 1 }),
+    lookup: async operationKey => terminal
+      ? { operationKey, state: 'terminal', nativeTurn: 'native-1', version: 2, outcome: 'success' }
+      : { operationKey, state: 'admitted', nativeTurn: 'native-1', version: 1 },
+  } });
+  const first = await send(adapter, store);
+  assert.equal(first.status, 'admitted');
+  assert.deepEqual(await send(adapter, store), first);
+  terminal = true;
+  const receipt = await adapter.getDetachedReceipt({ operationId: 'op-1', sessionId: WORK, company: COMPANY,
+    goal: 'task-1', key: 'work', agentToken: 'token-super' });
+  assert.deepEqual(receipt, { operationId: 'op-1', status: 'terminal', turnId: 'native-1', outcome: 'success' });
+  assert.deepEqual(await send(adapter, store), receipt);
+  assert.equal(store.usedUnits(), 0);
+  assert.equal(calls.dispatch.length, 0);
+});
+
+test('a wrong-turn terminal lookup cannot release a local pilot dispatch', async () => {
+  const { adapter, store, calls } = fixture({ hub: { lookup: async operationKey => ({
+    operationKey, state: 'terminal', nativeTurn: 'different-turn', version: 5, outcome: 'success',
+  }) } });
+  store.reserve('op:prior-terminal', REVIEW, 'prior', OWNER);
+  store.claimIntent('op:prior-terminal', () => undefined);
+  store.markAdmitted('op:prior-terminal', 'local-turn');
+  store.markTerminal('op:prior-terminal', 'success', 'local-turn');
+  await assert.rejects(() => send(adapter, store), code('hub_dispatch_pending'));
+  assert.equal(store.journal('op:prior-terminal').state, 'terminal');
+  assert.equal(calls.admit.length, 0);
+});
+
+test('a retry with a changed expected mode conflicts with the original operation', async () => {
+  const { adapter, store, calls } = fixture();
+  await send(adapter, store);
+  await assert.rejects(() => send(adapter, store, { expectedMode: 'plan' }), code('hub_idempotency_conflict'));
+  assert.equal(calls.admit.length, 1);
+  assert.equal(calls.dispatch.length, 1);
+});
+
+test('an atomic reservation already won by a peer causes no Hub admission or native write', async () => {
+  const { adapter, store, calls } = fixture();
+  const reserve = store.reserve.bind(store);
+  store.reserve = (...args) => {
+    reserve(...args);
+    return reserve(...args);
+  };
+  const receipt = await send(adapter, store);
+  assert.equal(receipt.status, 'prepared');
+  assert.equal(calls.admit.length, 0);
+  assert.equal(calls.dispatch.length, 0);
+});
+
+test('two processes racing to reserve one operation cause one Hub admission and one native write', async () => {
+  const { spawn } = require('node:child_process');
+  const { store, adapter } = fixture();
+  const race = fs.mkdtempSync(path.join(dir, 'reservation-race-'));
+  const script = `const fs=require('node:fs'),path=require('node:path');
+    const {HubInterlockStore}=require(path.join(process.argv[1],'backend/hubInterlockStore'));
+    const {HubAdapter}=require(path.join(process.argv[1],'backend/hubAdapter'));
+    const [out,file,root,side,authority]=process.argv.slice(1);
+    const store=new HubInterlockStore(file), read=store.journal.bind(store);
+    let barrier=false;
+    store.journal=key=>{const row=read(key);if(!barrier){barrier=true;fs.writeFileSync(path.join(root,side),'');
+      const end=Date.now()+5000;while(!fs.existsSync(path.join(root,side==='a'?'b':'a'))){
+        if(Date.now()>end)throw Error('race barrier timeout');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);
+      }}return row};
+    const hub={admit:async request=>{fs.appendFileSync(path.join(root,'admit'),'a');await new Promise(r=>setTimeout(r,150));
+      return {result:'authorized',operationKey:request.operationKey,bindingGeneration:1,windowMs:10000}},
+      report:async()=>{},lookup:async operationKey=>({operationKey,state:'unknown-key'})};
+    const adapter=new HubAdapter({company:'scub111g',store,hub,owner:{pid:process.pid,instance:side},
+      resolveCaller:()=> 'codex:super1',pilotSupervisor:()=> 'codex:super1',
+      dispatch:async()=>{fs.appendFileSync(path.join(root,'write'),'w');return {nativeTurn:'turn-1'}},
+      stopDecision:()=>({allowed:true}),interrupt:()=>{}});
+    adapter.sendDetached({type:'sendDetached',agentToken:'token-super',company:'scub111g',goal:'task-1',key:'work',
+      operationId:'race',sessionId:'codex:work1',text:'do it',expectedStoreId:authority,expectedRevision:1,
+      expectedMode:'edit',observedGrants:[]}).catch(e=>{console.error(e);process.exitCode=1});`;
+  const children = ['a', 'b'].map(side => spawn(process.execPath, ['-e', script, out, store.file, race, side, adapter.authorityId()],
+    { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }));
+  const results = await Promise.all(children.map(child => new Promise((resolve, reject) => {
+    let stderr = '';
+    child.stderr.on('data', data => { stderr += data; });
+    child.once('error', reject);
+    child.once('exit', code => resolve({ code, stderr }));
+  })));
+  assert.deepEqual(results, [{ code: 0, stderr: '' }, { code: 0, stderr: '' }]);
+  assert.equal(fs.readFileSync(path.join(race, 'admit'), 'utf8'), 'a');
+  assert.equal(fs.readFileSync(path.join(race, 'write'), 'utf8'), 'w');
+});
+
+test('an authorization received after its window never reaches native dispatch', async () => {
+  const { adapter, store, calls } = fixture({ hub: { admit: async request => {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    return { result: 'authorized', operationKey: request.operationKey, bindingGeneration: request.bindingGeneration, windowMs: 1 };
+  } } });
+  const result = await send(adapter, store);
+  assert.equal(result.status, 'refused');
+  assert.equal(calls.dispatch.length, 0);
+});
+
+test('adapter refuses a binding replaced with the same generation before its reservation', async () => {
+  const { adapter, store, calls } = fixture();
+  const reserve = store.reserve.bind(store);
+  store.reserve = (...args) => {
+    store.beginTransition(WORK, 'release', 'adapter-release', COMPANY);
+    store.resolveTransition(WORK, 'adapter-release', 'commit');
+    store.beginTransition(WORK, 'adopt', 'adapter-adopt', COMPANY);
+    store.resolveTransition(WORK, 'adapter-adopt', 'commit', { bindingGeneration: 1, selection: SELECTION, mode: 'edit',
+      node: { team: 'task-1', nodeKey: 'work', role: 'work', workspace: 'D:/w/work', parent: 'super' } });
+    return reserve(...args);
+  };
+  const result = await send(adapter, store);
+  assert.equal(result.status, 'refused');
+  assert.equal(calls.dispatch.length, 0);
+});
+
+test('adapter refuses a frozen company before and during Hub admission', async () => {
+  const before = fixture();
+  before.store.setCompanyMode(COMPANY, 'frozen', 2);
+  await assert.rejects(() => send(before.adapter, before.store), code('hub_company_frozen'));
+  assert.equal(before.calls.admit.length, 0);
+  let entered, release;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  const during = fixture({ hub: { admit: async request => {
+    entered();
+    await hold;
+    return { result: 'authorized', operationKey: request.operationKey, bindingGeneration: request.bindingGeneration, windowMs: 10000 };
+  } } });
+  const sending = send(during.adapter, during.store);
+  await waiting;
+  during.store.setCompanyMode(COMPANY, 'frozen', 2);
+  release();
+  const result = await sending;
+  assert.equal(result.status, 'refused');
+  assert.equal(during.calls.dispatch.length, 0);
+});
 
 // --- identity records ------------------------------------------------------------------
 test('a committed adoption stores company, team alias, node key, role, provider, mode, focus, thinking, generation and parent', () => {
@@ -86,6 +279,46 @@ test('a node record is never an authority without a managed identity; release re
   assert.equal(store.companyNodes(COMPANY).some(n => n.identity.key === WORK), false);
   manage(store, 'codex:successor1', { team: 'task-1', nodeKey: 'work', role: 'work', workspace: 'D:/w/next', parent: 'super' }, { mode: 'edit' });
   assert.equal(store.findNode(COMPANY, 'task-1', 'work').identity.key, 'codex:successor1', 'the retired node key can be held by another session');
+});
+
+test('an older writer cannot reactivate retired node metadata after release and re-adoption', {
+  skip: !process.env.ARGUS_OLD_INTERLOCK_OUT && 'Set ARGUS_OLD_INTERLOCK_OUT to a private 1bbb427 build',
+}, () => {
+  const { spawnSync } = require('node:child_process');
+  const { store } = fixture();
+  const script = `const path=require('node:path');
+    const {HubInterlockStore}=require(path.join(process.argv[1],'backend/hubInterlockStore'));
+    const store=new HubInterlockStore(process.argv[2]);
+    store.beginTransition('codex:work1','release','old-abort','scub111g');
+    store.resolveTransition('codex:work1','old-abort','abort');
+    const {DatabaseSync}=require('node:sqlite');
+    const db=new DatabaseSync(process.argv[2],{readOnly:true});
+    try { if(!db.prepare("SELECT 1 FROM hub_binding WHERE identity_key='codex:work1'").get()) throw Error('aborted release lost its node'); }
+    finally { db.close(); }
+    store.beginTransition('codex:work1','release','old-release','scub111g');
+    store.resolveTransition('codex:work1','old-release','commit');
+    store.beginTransition('codex:work1','adopt','old-adopt','scub111g');
+    store.resolveTransition('codex:work1','old-adopt','commit',{bindingGeneration:2,
+      selection:{providerId:'codex',model:'m-1',effort:'medium',thinking:true},mode:'edit'});`;
+  const child = spawnSync(process.execPath, ['-e', script, process.env.ARGUS_OLD_INTERLOCK_OUT, store.file], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(store.identity(WORK).bindingGeneration, 2);
+  assert.equal(store.managedNode(WORK), undefined);
+});
+
+test('opening a v1 store hides an already revived node without a proven binding write', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { store } = fixture();
+  const db = new DatabaseSync(store.file);
+  try {
+    // Represent a v1 database left by an old writer before the retirement trigger existed.
+    db.exec('DROP TABLE IF EXISTS hub_binding_verified');
+    db.prepare("UPDATE hub_identity SET version=7,binding_generation=2 WHERE key=?").run(WORK);
+  } finally { db.close(); }
+  const reopened = new HubInterlockStore(store.file);
+  assert.equal(reopened.identity(WORK).bindingGeneration, 2);
+  assert.equal(reopened.managedNode(WORK), undefined);
+  assert.equal(reopened.managedNode(REVIEW).identity.key, REVIEW);
 });
 
 test('a fresh launch commits one node, held by its native session and never by the launch key', () => {
@@ -188,6 +421,75 @@ test('receipt lookup of an operation this journal never saw is refused, and the 
   const { adapter, calls } = fixture();
   await assert.rejects(() => adapter.getDetachedReceipt({ type: 'getDetachedReceipt', agentToken: 'token-super', company: COMPANY, goal: 'task-1', key: 'work', operationId: 'nope', sessionId: WORK }), code('unknown_operation'));
   assert.equal(calls.admit.length + calls.dispatch.length, 0);
+});
+
+test('receipt lookup cannot use a different target or settle from a mismatched Hub key', async () => {
+  const { adapter, store, calls } = fixture({ hub: {
+    admit: async () => { throw new HubOutcomeUnknown(); },
+    lookup: async () => ({ operationKey: 'other-operation', state: 'authorized' }),
+  } });
+  await send(adapter, store);
+  const receipt = { type: 'getDetachedReceipt', agentToken: 'token-super', company: COMPANY,
+    goal: 'task-1', key: 'work', operationId: 'op-1', sessionId: WORK };
+  await assert.rejects(() => adapter.getDetachedReceipt({ ...receipt, key: 'review', sessionId: REVIEW }), code('unknown_operation'));
+  assert.equal((await adapter.getDetachedReceipt(receipt)).status, 'dispatch-unknown');
+  assert.equal(calls.report.length, 0);
+});
+
+test('simultaneous receipt readers settle an unknown operation only once', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { adapter, store, calls } = fixture({ hub: {
+    admit: async () => { throw new HubOutcomeUnknown(); },
+    lookup: async key => { await gate; return { operationKey: key, state: 'authorized' }; },
+  } });
+  await send(adapter, store);
+  const receipt = { type: 'getDetachedReceipt', agentToken: 'token-super', company: COMPANY,
+    goal: 'task-1', key: 'work', operationId: 'op-1', sessionId: WORK };
+  const a = adapter.getDetachedReceipt(receipt);
+  const b = adapter.getDetachedReceipt(receipt);
+  release();
+  assert.deepEqual((await Promise.all([a, b])).map(value => value.status), ['refused', 'refused']);
+  assert.equal(calls.report.length, 1);
+});
+
+test('Hub existing terminal disposition survives repeat, lookup and store reopen', async () => {
+  const { adapter, store, calls } = fixture({ hub: {
+    admit: async request => ({ result: 'existing', operationKey: request.operationKey,
+      state: 'terminal', version: 4, nativeTurn: 'prior-turn', outcome: 'success' }),
+  } });
+  const first = await send(adapter, store);
+  const repeated = await send(adapter, store);
+  const lookup = await adapter.getDetachedReceipt({ type: 'getDetachedReceipt', agentToken: 'token-super',
+    company: COMPANY, goal: 'task-1', key: 'work', operationId: 'op-1', sessionId: WORK });
+  assert.deepEqual(first, { operationId: 'op-1', status: 'terminal', turnId: 'prior-turn', outcome: 'success' });
+  assert.deepEqual(repeated, first);
+  assert.deepEqual(lookup, first);
+  const reopened = new HubInterlockStore(store.file);
+  assert.deepEqual(reopened.existingDisposition(calls.admit[0].operationKey),
+    { state: 'terminal', version: 4, nativeTurn: 'prior-turn', outcome: 'success' });
+  assert.equal(reopened.usedUnits(), 0, 'a known terminal operation releases local journal capacity');
+  assert.equal(calls.dispatch.length, 0);
+});
+
+test('an existing disposition for another operation never becomes this receipt', async () => {
+  const { adapter, store, calls } = fixture({ hub: {
+    admit: async () => ({ result: 'existing', operationKey: 'other', state: 'terminal', version: 1, outcome: 'success' }),
+  } });
+  const result = await send(adapter, store);
+  assert.equal(result.status, 'dispatch-unknown');
+  assert.equal(calls.dispatch.length, 0);
+});
+
+test('an authorization for another operation is unknown and never reported as abandoned', async () => {
+  const { adapter, store, calls } = fixture({ hub: {
+    admit: async request => ({ result: 'authorized', operationKey: 'other',
+      bindingGeneration: request.bindingGeneration, windowMs: 10000 }),
+  } });
+  const result = await send(adapter, store);
+  assert.equal(result.status, 'dispatch-unknown');
+  assert.equal(calls.dispatch.length, 0);
+  assert.equal(calls.report.length, 0);
 });
 
 test('Hub unavailable is a definite refusal that may ask again; a Hub refusal is final', async () => {

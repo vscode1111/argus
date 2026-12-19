@@ -122,13 +122,19 @@ export interface HubInterlockOptions {
   admitTimeoutMs?: number;
   now?: () => number;
   alive?: (pid: number) => boolean;
+  pilotCompany?: string;
+  reconcilePilot?: () => Promise<void>;
 }
 
 function sameSelection(a: ApprovedSelection | undefined, b: ApprovedSelection): boolean {
   return !!a && a.providerId === b.providerId && a.model === b.model && a.effort === b.effort && a.thinking === b.thinking;
 }
 function digestOf(identityKey: string, input: TurnInput): string {
-  const images = (input.images ?? []).map(image => createHash('sha256').update(image.mediaType).update(image.data).digest('hex'));
+  const images = (input.images ?? []).map(image => {
+    const hash = createHash('sha256').update(image.mediaType).update(image.data);
+    if (image.name !== undefined) hash.update('\0').update(image.name);
+    return hash.digest('hex');
+  });
   const body = JSON.stringify({ identityKey, text: input.text ?? '', images, mode: input.mode ?? null });
   return createHash('sha256').update(body).digest('hex');
 }
@@ -181,6 +187,7 @@ interface AdmittedTarget {
   durableGenerations: Map<string, number>;
   /** Selection frozen at admission; the prepared native request must still match. The mode is the frozen input's. */
   selection: ApprovedSelection;
+  pilotGeneration?: number;
 }
 /** What the provider actually put in the native request, compared at the last veto. */
 export interface PreparedWrite { selection: ApprovedSelection }
@@ -202,6 +209,8 @@ export class HubInterlock {
   private readonly evidenceOf: (sessionId: string) => GraphEvidence;
   private readonly admitTimeoutMs: number;
   private readonly now: () => number;
+  private readonly pilotCompany?: string;
+  private readonly reconcilePilot?: () => Promise<void>;
   private readonly owner: JournalOwner = { pid: process.pid, instance: randomUUID() };
   private readonly launches = new WeakMap<SessionState, string>();
   private readonly principals = new WeakMap<object, { principal: HubPrincipal; token?: unknown }>();
@@ -224,6 +233,8 @@ export class HubInterlock {
     };
     this.admitTimeoutMs = options.admitTimeoutMs ?? ADMIT_TIMEOUT_MS;
     this.now = options.now ?? (() => performance.now());
+    this.pilotCompany = options.pilotCompany;
+    this.reconcilePilot = options.reconcilePilot;
     // Only a reservation whose process is gone becomes unknown (row 13); a live peer keeps its own.
     this.store.recoverDeadReservations(this.owner, options.alive ?? processAlive);
   }
@@ -369,7 +380,7 @@ export class HubInterlock {
       return { local: true, veto: () => this.localVeto(state) };
     }
     // Managed input is copied before any wait, so the mode the Hub approves is the one the provider writes.
-    const frozen = { ...input };
+    const frozen = { ...input, ...(input.images && { images: input.images.map(image => ({ ...image })) }) };
     const tag = this.principals.get(input);
     if (tag) this.principals.set(frozen, tag);
     return { local: false, input: frozen, admit: () => this.admit(state, frozen, options) };
@@ -403,7 +414,17 @@ export class HubInterlock {
       if (identity.kind === 'launch') refuse('hub_identity_pending', 'A pending launch has no running turn to write into');
       return new ManagedInjectGate(this, target, identity.record);
     }
+    if (this.pilotCompany && identity.record.company === this.pilotCompany) {
+      const authority = this.store.companyMode(this.pilotCompany);
+      if (identity.kind === 'launch') refuse('hub_s3b_only', 'Fresh managed launches require S3b');
+      if (authority.mode !== 'hub') refuse('hub_company_frozen', 'Pilot authority is not active');
+      target.pilotGeneration = authority.generation;
+    }
     if (identity.kind === 'managed') this.checkApproved(target, identity.record);
+    if (target.pilotGeneration !== undefined && this.reconcilePilot) {
+      try { await this.reconcilePilot(); }
+      catch (error) { refuse((error as { code?: string }).code ?? 'hub_dispatch_pending', 'Pilot operations could not be reconciled'); }
+    }
     const operationKey = this.reserveOperation(target, identity.record, options.admission?.operationKey);
     const deadline = await this.authorize(operationKey, target, identity.record);
     return new ManagedStartGate(this, target, identity.record, operationKey, deadline, identity.kind === 'launch');
@@ -470,12 +491,16 @@ export class HubInterlock {
       this.abandon(operationKey, 'hub_binding_changed');
       refuse('hub_binding_changed', 'The Hub authorized a different binding');
     }
+    if (!Number.isFinite(reply.windowMs) || reply.windowMs <= WINDOW_MARGIN_MS) {
+      this.abandon(operationKey, 'hub_window_passed');
+      refuse('hub_window_passed', 'Hub authorization window is invalid or too short');
+    }
     return sentAt + reply.windowMs - WINDOW_MARGIN_MS;
   }
   private admissionRequest(operationKey: string, target: AdmittedTarget, record: IdentityRecord): HubAdmissionRequest {
     return { operationKey, digest: digestOf(record.key, target.input), identityKey: record.key, company: record.company,
       ...(record.key.startsWith('launch:') && { launchId: record.key }),
-      bindingGeneration: record.bindingGeneration, principal: target.principal, kind: 'start' };
+      bindingGeneration: record.bindingGeneration, principal: target.principal, kind: 'start', expectedMode: record.mode };
   }
   private askHub(request: HubAdmissionRequest): Promise<HubAdmissionReply> {
     return new Promise<HubAdmissionReply>((resolve, reject) => {
@@ -514,15 +539,18 @@ export class HubInterlock {
    */
   intentGuard(target: AdmittedTarget, approved: IdentityRecord, deadline: number, launch: boolean, prepared?: PreparedWrite) {
     const frozen = target.selection;
-    return (identity: IdentityRecord | undefined, cancellation: number, otherDispatches: number): string | undefined => {
+    return (identity: IdentityRecord | undefined, cancellation: number, otherDispatches: number,
+      authority: { mode: string; generation: number } | undefined): string | undefined => {
       if (cancellation !== (target.durableGenerations.get(approved.key) ?? 0)) return 'hub_cancelled';
+      if (target.pilotGeneration !== undefined && (authority?.mode !== 'hub' || authority.generation !== target.pilotGeneration)) {
+        return 'hub_company_frozen';
+      }
       if (launch) {
         if (identity?.state !== 'pending' || identity.transitionId !== approved.transitionId) return 'hub_identity_changed';
         if (otherDispatches > 0) return 'hub_launch_first_send_used';
       } else {
-        // The stored mode and selection need no comparison: a managed record changes only through release, which the
-        // store refuses while this operation is outstanding, and the target's mode was checked against it at admission.
-        if (identity?.state !== 'managed' || identity.bindingGeneration !== approved.bindingGeneration) return 'hub_binding_changed';
+        if (identity?.state !== 'managed' || identity.version !== approved.version || identity.bindingGeneration !== approved.bindingGeneration
+          || identity.mode !== approved.mode || !approved.selection || !sameSelection(identity.selection, approved.selection)) return 'hub_binding_changed';
       }
       if (!sameSelection(target.state.selection, frozen)) return 'hub_selection_changed';
       if (prepared && !sameSelection(prepared.selection, frozen)) return 'hub_selection_changed';
@@ -728,6 +756,7 @@ class ManagedStartGate implements HubWriteGate {
 // --- process-wide switch and the entry points the rest of Argus calls -----------------
 let enabled: boolean | undefined;
 let instance: HubInterlock | undefined;
+let pilotApi: import('./hubService').HubServiceApi | undefined;
 function readSwitch(): boolean {
   try { return (JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) as { hubInterlock?: unknown }).hubInterlock === true; }
   catch { return false; }
@@ -737,9 +766,32 @@ export function hubInterlockDbPath(): string {
 }
 /** Latched for the process lifetime; changing the switch needs a server restart. */
 export function hubInterlockEnabled(): boolean { return enabled ??= readSwitch(); }
+/** WebSocket routing has already latched the switch. Cold local reads must do no I/O. */
+export function hubInterlockActive(): boolean { return enabled === true; }
+export function hubPilotService(): import('./hubService').HubServiceApi | undefined {
+  if (pilotApi) return pilotApi;
+  const service = require('./hubService') as typeof import('./hubService');
+  const data = service.hubDataDir();
+  if (!data) return undefined;
+  const { vaultServiceKey } = require('./hubPeerKeys') as typeof import('./hubPeerKeys');
+  return pilotApi = service.serviceHub(new service.HubServiceClient({ data, keys: vaultServiceKey }), { company: 'scub111g' });
+}
 export function hubInterlock(): HubInterlock {
   if (!hubInterlockEnabled()) throw Error('hub_interlock_disabled');
-  return instance ??= new HubInterlock({ store: new HubInterlockStore(hubInterlockDbPath()) });
+  if (instance) return instance;
+  const store = new HubInterlockStore(hubInterlockDbPath());
+  const api = hubPilotService();
+  if (!api) return instance = new HubInterlock({ store });
+  const hub: HubClient = {
+    admit: request => request.company === 'scub111g' && request.principal === 'owner-ui'
+      ? api.admit(request) : Promise.reject(new HubUnavailable()),
+    decide: api.decide,
+    report: fact => api.report(fact),
+  };
+  return instance = new HubInterlock({ store, hub, pilotCompany: 'scub111g', reconcilePilot: () => {
+    const { HubAdapter } = require('./hubAdapter') as typeof import('./hubAdapter');
+    return HubAdapter.reconcile(store, api, 'scub111g');
+  } });
 }
 /** Tests only: install an instance (or disable with undefined) without touching the config. */
 export function installHubInterlockForTest(value: HubInterlock | undefined): void { instance = value; enabled = !!value; }
@@ -755,6 +807,11 @@ export function cancelHubStart(state: SessionState): void {
  * waiting on the Hub. Memory only; the ordered handler still advances the durable generation.
  */
 export function fenceHubStop(state: SessionState): void { fenceBefore(state, nextHubReceipt()); }
+/** Capture the same fence for a detached operation before it asks the Hub. */
+export function captureHubStop(state: SessionState): () => boolean {
+  const receipt = nextHubReceipt();
+  return () => (stopFences.get(state) ?? 0) > receipt;
+}
 /** Decision 2 for every handler that ends or replaces work: Stop, /clear and the force-error kill. */
 export function hubControlDecision(state: SessionState, client: ControlClient): ControlDecision {
   // The owner's UI host never depends on the store (decision 2).

@@ -19,6 +19,22 @@ assert.equal(key.length, 32);
 keys.vaultServiceKey = async () => key;
 const { HubServiceClient, HubOutcomeUnknown } = require('../../out/backend/hubService');
 const { HubShadowStore } = require('../../out/backend/hubShadowStore');
+if (process.env.ARGUS_HUB_INTERLOCK_DB) {
+  const { HubInterlockStore } = require('../../out/backend/hubInterlockStore');
+  const reserve = HubInterlockStore.prototype.reserve;
+  const marker = path.join(root, 'pilot-readopt-before-reserve');
+  HubInterlockStore.prototype.reserve = function(operation, session, ...rest) {
+    if (fs.existsSync(marker) && fs.readFileSync(marker, 'utf8') === session) {
+      fs.unlinkSync(marker);
+      const { identity, node, company } = this.managedNode(session);
+      this.beginTransition(session, 'release', 'pilot-entry-release', company);
+      this.resolveTransition(session, 'pilot-entry-release', 'commit');
+      this.beginTransition(session, 'adopt', 'pilot-entry-adopt', company);
+      this.resolveTransition(session, 'pilot-entry-adopt', 'commit', { ...identity, node });
+    }
+    return reserve.call(this, operation, session, ...rest);
+  };
+}
 const recordSkip = HubShadowStore.prototype.recordSkip;
 HubShadowStore.prototype.recordSkip = function(reason, key) {
   const result = recordSkip.call(this, reason, key);
@@ -38,6 +54,14 @@ HubServiceClient.prototype.call = async function(method, args, timeout) {
   }
   const reply = await call.call(this, method, args, timeout);
   process.send({ type: 'shadowReply', method, args, reply });
+  if (method === 'admit' && process.env.ARGUS_HUB_INTERLOCK_DB) {
+    const hold = path.join(root, 'pilot-hold-admission');
+    if (fs.existsSync(hold)) {
+      fs.writeFileSync(path.join(root, 'pilot-admission-ready'), '');
+      const deadline = Date.now() + 5000;
+      while (fs.existsSync(hold)) { assert.ok(Date.now() < deadline); await sleep(5); }
+    }
+  }
   if (fault === 'lost-replies' && ['shadow.observe', 'report'].includes(method) && !lost.has(method)) {
     lost.add(method);
     this.close();

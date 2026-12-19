@@ -891,6 +891,255 @@ test('Codex: a managed start whose caller changes the input mode during admissio
   assert.deepEqual(policyOf(codex), ['workspaceWrite']);
 });
 
+test('Codex: managed admission freezes attachment content until the native frame', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const sessionId = 'codex:managed-attachment';
+  makeManaged(store, sessionId, SELECTION, 'edit');
+  const double = hubDouble();
+  interlock(store, double.client);
+  const codex = codexSession({ sessionId });
+  const input = ownerSend('inspect attachment');
+  input.images = [{ data: Buffer.from('original').toString('base64'), mediaType: 'text/plain', name: 'note.txt' }];
+  double.hold();
+  const sending = codex.runtime.send(input);
+  await until(() => double.admits.length === 1);
+  input.images[0].data = Buffer.from('changed').toString('base64');
+  input.images[0].name = 'changed.txt';
+  input.images.push({ data: Buffer.from('extra').toString('base64'), mediaType: 'text/plain' });
+  double.release();
+  await sending;
+  assert.equal(double.admits[0].expectedMode, 'edit');
+  const { createHash } = require('node:crypto');
+  const attachment = createHash('sha256').update('text/plain').update(Buffer.from('original').toString('base64'))
+    .update('\0').update('note.txt').digest('hex');
+  const digest = createHash('sha256').update(JSON.stringify({ identityKey: sessionId, text: 'inspect attachment', images: [attachment], mode: 'edit' })).digest('hex');
+  assert.equal(double.admits[0].digest, digest);
+  const frame = codex.calls.find(call => call.method === 'turn/start');
+  assert.deepEqual(frame.params.input.filter(item => item.type === 'text').map(item => item.text),
+    ['inspect attachment', '[note.txt]\noriginal']);
+});
+
+test('attachment names that become native text are bound to the admission digest', async () => {
+  async function digestFor(name) {
+    const store = new HubInterlockStore(storeFile());
+    const sessionId = 'codex:attachment-name';
+    makeManaged(store, sessionId, SELECTION, 'edit');
+    const double = hubDouble();
+    interlock(store, double.client);
+    const codex = codexSession({ sessionId });
+    const input = ownerSend('inspect attachment');
+    input.images = [{ data: Buffer.from('contents').toString('base64'), mediaType: 'text/plain', name }];
+    await codex.runtime.send(input);
+    return double.admits[0].digest;
+  }
+  assert.notEqual(await digestFor('one.txt'), await digestFor('two.txt'));
+});
+
+test('owner UI managed supervisor turn uses the service admission before the native start', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const sessionId = 'codex:pilot-supervisor';
+  store.recordFirst(sessionId, 'plain');
+  store.beginTransition(sessionId, 'adopt', 'pilot-supervisor-adopt', 'scub111g');
+  store.resolveTransition(sessionId, 'pilot-supervisor-adopt', 'commit',
+    { bindingGeneration: 7, selection: SELECTION, mode: 'edit' });
+  const { serviceHub } = require(path.join(out, 'backend/hubService'));
+  const calls = [];
+  const api = serviceHub({ call: async (method, args) => {
+    calls.push({ method, args });
+    if (method === 'admit') return { result: 'authorized', operationKey: args.operationKey, windowMs: 10000, bindingGeneration: 7 };
+    return {};
+  } }, { company: 'scub111g' });
+  interlock(store, api);
+  const codex = codexSession({ sessionId });
+  await codex.runtime.send(ownerSend('Inspect inventory'));
+  const admission = calls.find(call => call.method === 'admit');
+  assert.equal(admission.args.principal, 'owner-ui');
+  assert.equal(admission.args.identityKey, sessionId);
+  assert.equal(admission.args.bindingGeneration, 7);
+  assert.equal(admission.args.expectedMode, 'edit');
+  assert.equal(codex.turnStarts(), 1);
+});
+
+test('owner UI supervisor turn reaches an isolated S3a Hub and releases occupancy after native completion', {
+  skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build',
+}, async t => {
+  const { randomBytes } = require('node:crypto');
+  const build = path.resolve(process.env.HUB_S3A_BUILD_DIR);
+  const { Ledger } = require(path.join(build, 'ledger.js'));
+  const { startDaemon } = require(path.join(build, 'daemon.js'));
+  const { readArgusGraph } = require(path.join(build, 'argus-graph.js'));
+  const { writeArgusGraph } = require(path.resolve(build, '../test/fixtures/argus-graph.js'));
+  const { HubServiceClient, serviceHub } = require(path.join(out, 'backend/hubService'));
+  const data = fs.mkdtempSync(path.join(dir, 'owner-hub-'));
+  const ledgerPath = path.join(data, 'test-ledger.sqlite');
+  const graphPath = path.join(data, 'graph.sqlite');
+  const company = 'scub111g', superId = 'codex:pilot-supervisor', workId = 'codex:pilot-worker';
+  writeArgusGraph(graphPath, { company, supers: { [company]: superId },
+    scopes: [{ goal: 'inventory', workers: { work: { role: 'work', providerId: 'codex', sessionId: workId,
+      mode: 'edit', workspace: data, model: SELECTION.model, effort: SELECTION.effort } } }],
+    edges: [{ from: superId, to: workId, kind: 'delegates' }] });
+  new Ledger(ledgerPath, false, { create: true }).close();
+  const key = randomBytes(32);
+  const daemon = await startDaemon({ data, ledgerPath, port: 0, registry: () => [company], keys: async () => key });
+  const client = new HubServiceClient({ data, keys: async () => key, callTimeoutMs: 1000 });
+  t.after(async () => { client.close(); await daemon.close(); });
+  const graph = readArgusGraph(graphPath);
+  const confirmation = { quote: 'Use the disposable inventory team.', quoteDate: '2026-12-18' };
+  const team = daemon.ledger.orchestration.teams;
+  team.registerSuper(company, { sessionId: superId, provider: 'codex', workspace: data, mode: 'edit',
+    model: SELECTION.model, effort: SELECTION.effort, thinking: SELECTION.thinking }, confirmation, graph);
+  const obligation = daemon.ledger.addObligation({ company, text: 'Inspect stock' }).id;
+  assert.equal(daemon.ledger.linkObligationGoal({ id: obligation, company, goal: 'inventory' }), true);
+  team.confirmTeam(company, { obligationId: obligation, goal: 'inventory' }, confirmation, graph);
+  team.importBinding(company, { obligationId: obligation, workerKey: 'work' }, confirmation, graph);
+  daemon.ledger.orchestration.setMode(company, 'pilot', confirmation);
+  const api = serviceHub(client, { company });
+  const projection = await api.projection();
+  assert.equal(projection.super.sessionId, superId);
+  const store = new HubInterlockStore(storeFile());
+  store.recordFirst(superId, 'plain');
+  store.beginTransition(superId, 'adopt', 'adopt-real-hub-super', company);
+  store.resolveTransition(superId, 'adopt-real-hub-super', 'commit',
+    { bindingGeneration: projection.super.bindingGeneration, selection: SELECTION, mode: projection.super.mode });
+  const admissions = [];
+  interlock(store, { ...api, admit: async request => { admissions.push(request); return api.admit(request); } });
+  const codex = codexSession({ sessionId: superId });
+  await codex.runtime.send(ownerSend('Inspect inventory'));
+  assert.equal(codex.turnStarts(), 1);
+  assert.equal(admissions.length, 1);
+  assert.ok(projection.teams.length > 0);
+  codex.complete();
+  const end = Date.now() + 3000;
+  let disposition;
+  do {
+    disposition = await api.lookup(admissions[0].operationKey);
+    if (disposition.state === 'terminal') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  } while (Date.now() < end);
+  assert.equal(disposition.state, 'terminal');
+  const next = await api.admit({ ...admissions[0], operationKey: 'next-owner-turn', digest: 'different-digest' });
+  assert.equal(next.result, 'authorized');
+  await api.report({ operationKey: 'next-owner-turn', state: 'abandoned', version: 1 });
+  const worker = projection.teams[0].bindings.find(binding => binding.sessionId === workId);
+  const workerStore = new HubInterlockStore(storeFile());
+  workerStore.recordFirst(workId, 'plain');
+  workerStore.beginTransition(workId, 'adopt', 'adopt-real-hub-worker', company);
+  workerStore.resolveTransition(workId, 'adopt-real-hub-worker', 'commit',
+    { bindingGeneration: worker.bindingGeneration, selection: SELECTION, mode: worker.mode });
+  interlock(workerStore, api);
+  const denied = codexSession({ sessionId: workId });
+  await assert.rejects(denied.runtime.send(ownerSend('Wrong target')), error => error.code === 'principal_not_pilot_supervisor');
+  assert.equal(denied.turnStarts(), 0);
+
+  // A fresh process uses the ordinary singleton and its service client, with test-only ephemeral key injection.
+  const { spawn } = require('node:child_process');
+  const config = path.join(data, 'argus-settings.json');
+  const db = path.join(data, 'argus-interlock.sqlite');
+  fs.writeFileSync(config, JSON.stringify({ hubInterlock: true }));
+  const productionStore = new HubInterlockStore(db);
+  productionStore.recordFirst(superId, 'plain');
+  productionStore.beginTransition(superId, 'adopt', 'production-super', company);
+  productionStore.resolveTransition(superId, 'production-super', 'commit',
+    { bindingGeneration: projection.super.bindingGeneration, selection: SELECTION, mode: projection.super.mode });
+  productionStore.setCompanyMode(company, 'hub', 1);
+  const script = `const path=require('node:path');
+    const out=process.argv[1], key=Buffer.from(process.argv[2],'hex'), sessionId=process.argv[3];
+    require(path.join(out,'backend/hubPeerKeys')).vaultServiceKey=async()=>key;
+    const hub=require(path.join(out,'backend/hubInterlock'));
+    const {CodexSession}=require(path.join(out,'backend/providers/codex'));
+    const {createSessionState}=require(path.join(out,'backend/sessionState'));
+    const state=createSessionState(process.env.ARGUS_TEST_WORKSPACE);
+    state.selection=${JSON.stringify(SELECTION)};state.sessionId=sessionId;state.broadcast=()=>{};
+    let starts=0;
+    const rpc={pid:4242,start:async()=>{},dispose(){},respond(){},reject(){},
+      async request(method,params,before,after,onResult){before?.();if(method==='turn/start')starts++;
+        after?.();const result=method==='turn/start'?{turn:{id:'production-turn'}}:{thread:{id:sessionId.slice(6)}};
+        onResult?.(result);return result}};
+    const runtime=new CodexSession(state,rpc,async()=>{});state.runtime=runtime;runtime.threadId=sessionId.slice(6);
+    const input={text:'Inspect stock',mode:'edit'};hub.tagHubPrincipal(input,'owner-ui');
+    runtime.send(input).then(()=>{process.stdout.write(JSON.stringify({starts}));process.exit(starts===1?0:2)},
+      error=>{console.error(error.code||error.message);process.exit(1)});`;
+  const child = spawn(process.execPath, ['-e', script, out, key.toString('hex'), superId], {
+    env: { ...process.env, ARGUS_CONFIG: config, ARGUS_HUB_INTERLOCK_DB: db, ARGUS_HUB_DATA: data, ARGUS_TEST_WORKSPACE: data },
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', value => { stdout += value; });
+  child.stderr.on('data', value => { stderr += value; });
+  const result = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
+  assert.equal(result, 0, stderr);
+  assert.equal(JSON.parse(stdout).starts, 1);
+});
+
+test('Codex: re-adoption with the same generation and changed mode before reservation prevents a stale write', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const sessionId = 'codex:readopted-before-reservation';
+  makeManaged(store, sessionId, SELECTION, 'edit');
+  const reserve = store.reserve.bind(store);
+  store.reserve = (...args) => {
+    store.beginTransition(sessionId, 'release', 'release-before-reserve', 'acme');
+    store.resolveTransition(sessionId, 'release-before-reserve', 'commit');
+    store.beginTransition(sessionId, 'adopt', 'adopt-before-reserve', 'acme');
+    store.resolveTransition(sessionId, 'adopt-before-reserve', 'commit',
+      { bindingGeneration: 7, selection: SELECTION, mode: 'plan' });
+    return reserve(...args);
+  };
+  const double = hubDouble();
+  interlock(store, double.client);
+  const codex = codexSession({ sessionId });
+  await assert.rejects(codex.runtime.send(ownerSend('stale mode')), error => /hub_/.test(error.code));
+  assert.equal(codex.turnStarts(), 0);
+});
+
+test('Codex: re-adoption with unchanged generation and policy still invalidates the earlier authority', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const sessionId = 'codex:readopted-identical';
+  makeManaged(store, sessionId, SELECTION, 'edit');
+  const reserve = store.reserve.bind(store);
+  store.reserve = (...args) => {
+    store.beginTransition(sessionId, 'release', 'release-identical', 'acme');
+    store.resolveTransition(sessionId, 'release-identical', 'commit');
+    store.beginTransition(sessionId, 'adopt', 'adopt-identical', 'acme');
+    store.resolveTransition(sessionId, 'adopt-identical', 'commit',
+      { bindingGeneration: 7, selection: SELECTION, mode: 'edit' });
+    return reserve(...args);
+  };
+  const double = hubDouble();
+  interlock(store, double.client);
+  const codex = codexSession({ sessionId });
+  await assert.rejects(codex.runtime.send(ownerSend('stale authority')), error => /hub_/.test(error.code));
+  assert.equal(codex.turnStarts(), 0);
+});
+
+test('Codex: a malformed authorization window cannot permit a native write', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const sessionId = 'codex:invalid-window';
+  makeManaged(store, sessionId, SELECTION, 'edit');
+  const client = { admit: async request => ({ result: 'authorized', operationKey: request.operationKey,
+    bindingGeneration: request.bindingGeneration, windowMs: NaN }), decide: async () => ({}), report: async () => {} };
+  interlock(store, client);
+  const codex = codexSession({ sessionId });
+  await assert.rejects(codex.runtime.send(ownerSend('invalid window')), error => /hub_/.test(error.code));
+  assert.equal(codex.turnStarts(), 0);
+});
+
+test('a pilot frozen during admission cannot reach the native frame', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const sessionId = 'codex:pilot-frozen';
+  makeManaged(store, sessionId, SELECTION, 'edit');
+  store.setCompanyMode('acme', 'hub', 1);
+  const double = hubDouble();
+  interlock(store, double.client, { pilotCompany: 'acme' });
+  const codex = codexSession({ sessionId });
+  double.hold();
+  const sending = codex.runtime.send(ownerSend('held pilot'));
+  await until(() => double.admits.length === 1);
+  store.setCompanyMode('acme', 'frozen', 2);
+  double.release();
+  await assert.rejects(sending, error => error.code === 'hub_company_frozen');
+  assert.equal(codex.turnStarts(), 0);
+});
+
 test('Codex: a launch first send whose caller changes the input mode during admission writes the approved policy', async () => {
   const store = new HubInterlockStore(storeFile());
   const double = hubDouble();
@@ -945,6 +1194,29 @@ test('Claude: a managed start whose caller changes the input mode during admissi
   await sending;
   assert.equal(fake.writes.length, 1);
   assert.doesNotMatch(fake.argv, /--permission-mode plan/);
+});
+
+test('Claude: managed admission freezes image bytes before the native frame', async t => {
+  const store = new HubInterlockStore(storeFile());
+  makeManaged(store, CLAUDE_B, CLAUDE_SELECTION, 'edit');
+  const double = hubDouble();
+  interlock(store, double.client);
+  const fake = fakeClaude();
+  useFakeSpawn(t, fake);
+  const { session } = claudeSession(CLAUDE_B);
+  const input = ownerSend('inspect image');
+  input.images = [{ data: Buffer.from('original-image').toString('base64'), mediaType: 'image/png' }];
+  double.hold();
+  const sending = session.send(input);
+  await until(() => double.admits.length === 1);
+  input.images[0].data = Buffer.from('changed-image').toString('base64');
+  input.images.push({ data: Buffer.from('extra-image').toString('base64'), mediaType: 'image/png' });
+  double.release();
+  await sending;
+  assert.equal(fake.writes.length, 1);
+  assert.ok(fake.writes[0].includes(Buffer.from('original-image').toString('base64')));
+  assert.ok(!fake.writes[0].includes(Buffer.from('changed-image').toString('base64')));
+  assert.ok(!fake.writes[0].includes(Buffer.from('extra-image').toString('base64')));
 });
 
 // Finding 3: the guard compares the frozen selection with the prepared turn/start arguments, not only with live
@@ -1542,6 +1814,16 @@ function launchCodex(value, options) {
   const launchKey = value.beginLaunch(codex.state, 'acme');
   return { ...codex, launchKey };
 }
+
+test('pilot fresh managed launch is refused before Hub admission and native start', async () => {
+  const store = new HubInterlockStore(storeFile());
+  store.setCompanyMode('acme', 'hub', 1);
+  const double = hubDouble();
+  const codex = launchCodex(interlock(store, double.client, { pilotCompany: 'acme' }));
+  await assert.rejects(codex.runtime.send(ownerSend('fresh launch')), error => error.code === 'hub_s3b_only');
+  assert.equal(double.admits.length, 0);
+  assert.equal(codex.turnStarts(), 0);
+});
 
 test('launch: the first send is the launch\'s one write; its session stays hidden and blocked until commit', async () => {
   const store = new HubInterlockStore(storeFile());

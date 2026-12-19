@@ -484,10 +484,10 @@ export class AgentGraph {
     `).all(target?.company ?? null, target?.company ?? null, target?.goal ?? null) as { id: string }[];
     return new Set(rows.map(row => canonicalSessionId(row.id)));
   }
-  identitySnapshot<T>(resolve: (graph: StoredGraph, archived: ReadonlySet<string>) => T): T {
+  identitySnapshot<T>(resolve: (graph: StoredGraph, archived: ReadonlySet<string>) => T, projectSuper = false): T {
     return this.database(db => {
       db.exec('BEGIN');
-      try { return resolve(this.projectRegistration(db, this.read(db), 'orchestrator'), this.archivedWorkerIds(db)); }
+      try { return resolve(this.projectRegistration(db, this.read(db), projectSuper ? 'super' : 'orchestrator'), this.archivedWorkerIds(db)); }
       finally { db.exec('ROLLBACK'); }
     }, true);
   }

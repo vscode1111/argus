@@ -4,6 +4,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { AppServerRpc } = require('../../out/backend/providers/rpc');
 const { DetachedReceipts } = require('../../out/backend/detachedReceipt');
+const { hasAutomaticMarker } = require('../../out/backend/automaticMarker');
 const channel = require('../../out/backend/channel');
 const root = path.dirname(process.env.ARGUS_GRAPH_DB);
 const file = name => path.join(root, 'detached-' + name);
@@ -45,7 +46,10 @@ AppServerRpc.prototype.request = async function(method, params, before, after, p
       after?.();
     }, proof);
   }
-  if (method !== 'turn/start' || !proof) return request.call(this, method, params, before, after, proof);
+  // In the pilot both an owner turn and a detached turn carry native proof callbacks.
+  const ownerPilotTurn = process.env.ARGUS_HUB_INTERLOCK_DB &&
+    !params.input?.some(item => typeof item.text === 'string' && hasAutomaticMarker(item.text));
+  if (method !== 'turn/start' || !proof || ownerPilotTurn) return request.call(this, method, params, before, after, proof);
   if (setting('pause')) {
     fs.writeFileSync(file('ready'), '');
     while (setting('pause')) await new Promise(r => setTimeout(r, 5));

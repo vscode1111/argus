@@ -101,6 +101,32 @@ test('projection is requested with the company only', async () => {
   assert.deepEqual(calls, [['team.projection', { company: COMPANY }]]);
 });
 
+test('owner UI admission carries the registered supervisor binding and omits caller and launch', async () => {
+  const calls = [];
+  const hub = svc.serviceHub({ call: async (method, args) => { calls.push({ method, args }); return { result: 'authorized', operationKey: args.operationKey, bindingGeneration: 3, windowMs: 1000 }; } }, { company: COMPANY });
+  const request = { operationKey: 'owner-turn-1', digest: 'payload-digest', identityKey: 'codex:super1',
+    bindingGeneration: 3, principal: 'owner-ui', kind: 'start', expectedMode: 'edit' };
+  assert.equal((await hub.admit(request)).result, 'authorized');
+  assert.deepEqual(calls, [{ method: 'admit', args: { company: COMPANY, ...request } }]);
+  assert.equal(svc.admitArgs(COMPANY, { ...request, callerKey: 'codex:other' }), undefined);
+  assert.equal(svc.admitArgs(COMPANY, { ...request, launchId: 'launch-one' }), undefined);
+  assert.equal(svc.admitArgs(COMPANY, { ...request, bindingGeneration: undefined }), undefined);
+});
+
+test('owner UI request conforms to the S3a Hub build schema', {
+  skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build',
+}, () => {
+  const request = svc.admitArgs(COMPANY, { operationKey: 'owner-turn-1', digest: 'payload-digest',
+    identityKey: 'codex:super1', bindingGeneration: 3, principal: 'owner-ui', kind: 'start', expectedMode: 'edit' });
+  assert.ok(request);
+  const build = path.resolve(process.env.HUB_S3A_BUILD_DIR);
+  const script = `const {serviceMethods}=require(require('node:path').join(process.argv[1],'hub-service.js'));
+    const result=serviceMethods.admit.schema.safeParse(JSON.parse(process.argv[2]));
+    if(!result.success){console.error(result.error.message);process.exitCode=1}`;
+  const child = spawnSync(process.execPath, ['-e', script, build, JSON.stringify(request)], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+});
+
 test('report builders retain company in both report states', { skip: !HUB_RELEASE && 'Hub release build absent' }, () => {
   const reports = ['terminal', 'abandoned'].map(state => ['report', svc.reportArgs(COMPANY, { operationKey: 'detached:op1', state, version: 1 })]);
   assert.deepEqual(hubValidate(reports), ['ok', 'ok']);

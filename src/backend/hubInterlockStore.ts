@@ -46,7 +46,8 @@ export interface JournalOwner { pid: number; instance: string }
  * record and cancellation generation of the journal row's own identity, and the number of
  * other operations of that identity that may have written. A code refuses.
  */
-export type IntentGuard = (identity: IdentityRecord | undefined, cancellation: number, otherDispatches: number) => string | undefined;
+export type IntentGuard = (identity: IdentityRecord | undefined, cancellation: number, otherDispatches: number,
+  authority: { mode: CompanyMode; generation: number } | undefined) => string | undefined;
 export type IntentResult = { won: true } | { won: false; code: string; disposition?: JournalRecord };
 
 // Intent, admitted and terminal: the three records an operation may still need to write
@@ -110,6 +111,7 @@ function selectManaged(db: Database, row: BindingRow | undefined): ManagedNode |
   const identity = row && selectIdentity(db, row.identity_key);
   // A binding row without a managed identity is never an authority: the identity record decides.
   return row && identity?.state === 'managed' && identity.company === row.company
+    && db.prepare('SELECT 1 FROM hub_binding_verified WHERE identity_key=? AND generation=?').get(row.identity_key, identity.bindingGeneration ?? -1)
     ? { identity, company: row.company, node: nodeFromRow(row) } : undefined;
 }
 function checkedNode(node: NodeBinding): NodeBinding {
@@ -143,6 +145,13 @@ const SCHEMA = `
     workspace TEXT NOT NULL, focus TEXT, parent TEXT,
     UNIQUE(company, team, node_key)
   );
+  CREATE TRIGGER IF NOT EXISTS hub_retire_binding_on_plain
+    AFTER UPDATE OF state ON hub_identity
+    WHEN NEW.state='plain'
+    BEGIN DELETE FROM hub_binding WHERE identity_key=NEW.key; END;
+  CREATE TABLE IF NOT EXISTS hub_binding_verified (identity_key TEXT PRIMARY KEY, generation INTEGER NOT NULL);
+  CREATE TRIGGER IF NOT EXISTS hub_forget_deleted_binding AFTER DELETE ON hub_binding
+    BEGIN DELETE FROM hub_binding_verified WHERE identity_key=OLD.identity_key; END;
   CREATE TABLE IF NOT EXISTS hub_cancellation (key TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation >= 0));
   CREATE TABLE IF NOT EXISTS hub_company_authority (
     company TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('legacy','frozen','hub')), generation INTEGER NOT NULL,
@@ -157,6 +166,9 @@ const SCHEMA = `
   );
   CREATE TABLE IF NOT EXISTS hub_dispatch_intent (
     op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), cancel_generation INTEGER NOT NULL, created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS hub_existing_disposition (
+    op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), disposition TEXT NOT NULL
   );`;
 
 export class HubInterlockStore {
@@ -184,6 +196,12 @@ export class HubInterlockStore {
     const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     if (version !== 0 && version !== SCHEMA_VERSION) throw Error('hub_interlock_schema_unsupported');
     db.exec(SCHEMA);
+    // The earliest release and re-adoption is version 7. Prior to that, an
+    // attached row could not have survived a release into a later generation.
+    db.exec(`INSERT OR IGNORE INTO hub_binding_verified
+      SELECT b.identity_key,i.binding_generation FROM hub_binding b JOIN hub_identity i ON i.key=b.identity_key
+      WHERE i.company=b.company AND i.binding_generation IS NOT NULL AND
+        (i.state='managed' AND i.version<7 OR i.state='pending' AND i.prior_state='managed' AND i.version<8)`);
     db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
     const row = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as
       { store_id: string; lost_state: number } | undefined;
@@ -359,6 +377,8 @@ export class HubInterlockStore {
     db.prepare(`INSERT INTO hub_binding VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(identity_key) DO UPDATE SET company=excluded.company,
       team=excluded.team, node_key=excluded.node_key, role=excluded.role, workspace=excluded.workspace, focus=excluded.focus, parent=excluded.parent`)
       .run(identityKey, key(company, 'company'), node.team ?? '', node.nodeKey, node.role, node.workspace, node.focus ?? null, node.parent ?? null);
+    db.prepare(`INSERT OR REPLACE INTO hub_binding_verified SELECT key,binding_generation FROM hub_identity WHERE key=?`)
+      .run(identityKey);
   }
   /** The owner's explicit resolution of an aborted launch (row 9): the session becomes plain and visible. */
   ownerRevealLaunch(identityKey: string, expectedVersion: number): IdentityRecord {
@@ -428,6 +448,11 @@ export class HubInterlockStore {
 
   // --- dispatch journal ---------------------------------------------------------------
   journal(opKey: string): JournalRecord | undefined { return this.database(db => selectJournal(db, opKey)); }
+  unsettled(company: string): JournalRecord[] {
+    return this.database(db => (db.prepare(`SELECT j.* FROM hub_dispatch_journal j
+      JOIN hub_identity i ON i.key=j.identity_key WHERE i.company=? AND j.state <> 'acknowledged'
+      ORDER BY j.op_key`).all(key(company, 'company')) as JournalRow[]).map(journalFromRow));
+  }
   usedUnits(): number {
     const row = this.database(db => db.prepare("SELECT COALESCE(SUM(units),0) AS used FROM hub_dispatch_journal WHERE state <> 'acknowledged'").get());
     return (row as { used: number }).used;
@@ -481,13 +506,24 @@ export class HubInterlockStore {
    * identity, read after the write lock is held, so a Stop or transition that committed
    * first always wins. A loser gets the current disposition.
    */
-  claimIntent(opKey: string, guard: IntentGuard): IntentResult {
+  claimIntent(opKey: string, guard: IntentGuard, caller?: IdentityRecord): IntentResult {
     return this.transaction(db => {
       const row = selectJournal(db, opKey);
       if (row?.state !== 'reserved') return { won: false as const, code: 'hub_duplicate_operation', disposition: row };
       const others = (db.prepare(`SELECT COUNT(*) AS n FROM hub_dispatch_journal WHERE identity_key=? AND op_key<>?
         AND state IN ('unknown','intent','admitted','terminal')`).get(row.identityKey, opKey) as { n: number }).n;
-      const code = guard(selectIdentity(db, row.identityKey), selectCancellation(db, row.identityKey), others);
+      const identity = selectIdentity(db, row.identityKey);
+      if (caller) {
+        const current = selectIdentity(db, caller.key);
+        if (current?.state !== 'managed' || current.version !== caller.version || current.company !== caller.company) {
+          return { won: false as const, code: 'hub_identity_changed' };
+        }
+      }
+      const authority = identity?.company
+        ? db.prepare('SELECT mode,generation FROM hub_company_authority WHERE company=?').get(identity.company) as
+          { mode: CompanyMode; generation: number } | undefined
+        : undefined;
+      const code = guard(identity, selectCancellation(db, row.identityKey), others, authority);
       if (code) return { won: false as const, code };
       db.prepare('INSERT INTO hub_dispatch_intent VALUES(?,?,?)').run(opKey, selectCancellation(db, row.identityKey), Date.now());
       this.advance(db, opKey, ['reserved'], 'intent');
@@ -510,6 +546,25 @@ export class HubInterlockStore {
     return this.transaction(db => {
       if (db.prepare('SELECT 1 FROM hub_dispatch_intent WHERE op_key=?').get(key(opKey, 'operation'))) throw Error('hub_journal_intent_exists');
       return this.advance(db, opKey, ['reserved', 'unknown'], 'abandoned', { outcome: reason.slice(0, 200) });
+    });
+  }
+  recordExistingDisposition(opKey: string, disposition: { state: string; version?: number; nativeTurn?: string; outcome?: string }): void {
+    this.transaction(db => {
+      const row = selectJournal(db, opKey);
+      if (!row || row.state !== 'reserved') throw Error('hub_journal_not_reserved');
+      db.prepare(`INSERT INTO hub_existing_disposition(op_key,disposition) VALUES(?,?)
+        ON CONFLICT(op_key) DO UPDATE SET disposition=excluded.disposition`)
+        .run(opKey, JSON.stringify(disposition));
+      if (disposition.state === 'terminal' || disposition.state === 'abandoned') {
+        this.advance(db, opKey, ['reserved'], 'abandoned', { outcome: 'hub_existing_terminal' });
+        this.advance(db, opKey, ['abandoned'], 'acknowledged', { units: 0 });
+      }
+    });
+  }
+  existingDisposition(opKey: string): { state: string; version?: number; nativeTurn?: string; outcome?: string } | undefined {
+    return this.database(db => {
+      const row = db.prepare('SELECT disposition FROM hub_existing_disposition WHERE op_key=?').get(key(opKey, 'operation')) as { disposition: string } | undefined;
+      return row ? JSON.parse(row.disposition) : undefined;
     });
   }
   /** Correlated provider evidence that the native turn exists. */
@@ -535,7 +590,8 @@ export class HubInterlockStore {
    */
   recoverDeadReservations(self: JournalOwner, alive: (pid: number) => boolean): number {
     return this.transaction(db => {
-      const rows = db.prepare("SELECT op_key, owner_pid, owner_instance FROM hub_dispatch_journal WHERE state='reserved'").all() as
+      const rows = db.prepare(`SELECT op_key, owner_pid, owner_instance FROM hub_dispatch_journal WHERE state='reserved'
+        AND op_key NOT IN (SELECT op_key FROM hub_existing_disposition)`).all() as
         { op_key: string; owner_pid: number; owner_instance: string }[];
       const dead = rows.filter(row => row.owner_instance !== self.instance && row.owner_pid !== self.pid && !alive(row.owner_pid));
       for (const row of dead) this.advance(db, row.op_key, ['reserved'], 'unknown');

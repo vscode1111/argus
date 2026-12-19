@@ -30,8 +30,10 @@ export function hubDataDir(): string | undefined { return process.env.ARGUS_HUB_
 /** Non-secret discovery: port, instance, protocols, pid, start time. Anything else is treated as no daemon. */
 export function readDiscovery(dataDir: string): HubDiscovery | undefined {
   try {
-    const value = JSON.parse(fs.readFileSync(path.join(dataDir, DISCOVERY_FILE), 'utf8')) as Partial<HubDiscovery>;
-    if (!Number.isInteger(value.port) || typeof value.instance !== 'string' || !Array.isArray(value.protocols) || !value.protocols.length) return undefined;
+    const value = JSON.parse(fs.readFileSync(path.join(dataDir, DISCOVERY_FILE), 'utf8')) as Partial<HubDiscovery> | null;
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Number.isInteger(value.port) || value.port! < 1 || value.port! > 65535
+      || typeof value.instance !== 'string' || !value.instance || !Array.isArray(value.protocols) || !value.protocols.length
+      || value.protocols.some(protocol => !Number.isSafeInteger(protocol) || protocol < 1)) return undefined;
     return value as HubDiscovery;
   } catch { return undefined; }
 }
@@ -53,8 +55,9 @@ class Connection {
   seq = 0;
   eventSeq = 0;
   dead = false;
+  notified = false;
   readonly pending = new Map<number, Pending>();
-  constructor(readonly socket: Socket, readonly instance: string, readonly keys: SessionKeys, private readonly onEvent?: HubServiceOptions['onEvent']) {}
+  constructor(readonly socket: Socket, readonly instance: string, readonly port: number, readonly keys: SessionKeys, private readonly onEvent?: HubServiceOptions['onEvent']) {}
   fail(): void {
     this.dead = true;
     for (const entry of this.pending.values()) entry.reject(new HubOutcomeUnknown());
@@ -65,14 +68,19 @@ class Connection {
   line(line: string): void {
     let message: WireReply | WireEvent;
     try { message = JSON.parse(line); } catch { this.close(); return; }
+    if (!message || typeof message !== 'object' || Array.isArray(message) || !Object.prototype.hasOwnProperty.call(message, 'body')) {
+      this.close(); return;
+    }
     if (message.t === 'evt') {
-      if (message.i !== this.instance || message.seq !== this.eventSeq + 1 || !verifyEvent(this.keys, message)) { this.close(); return; }
+      if (typeof message.name !== 'string' || message.i !== this.instance
+        || message.seq !== this.eventSeq + 1 || !verifyEvent(this.keys, message)) { this.close(); return; }
       this.eventSeq++;
       this.onEvent?.(message.name, message.body);
       return;
     }
     const entry = message.t === 'rep' ? this.pending.get(message.seq) : undefined;
-    if (!entry || message.i !== this.instance || message.id !== entry.id || message.method !== entry.method || !verifyReply(this.keys, message)) {
+    if (!entry || message.t !== 'rep' || typeof message.ok !== 'boolean' || message.i !== this.instance
+      || message.id !== entry.id || message.method !== entry.method || !verifyReply(this.keys, message)) {
       this.close();
       return;
     }
@@ -97,7 +105,7 @@ class Connection {
 
 export class HubServiceClient {
   private connection?: Connection;
-  private connecting?: Promise<Connection>;
+  private connecting?: { discovery: HubDiscovery; promise: Promise<Connection> };
   private lastInstance?: string;
   constructor(private readonly options: HubServiceOptions) {}
 
@@ -106,26 +114,40 @@ export class HubServiceClient {
     const discovery = readDiscovery(this.options.data);
     if (!discovery) { this.drop(); throw new HubUnavailable(); }
     let connection = this.connection;
-    if (connection && (connection.dead || connection.instance !== discovery.instance)) { this.drop(); connection = undefined; }
+    if (connection && (connection.dead || connection.instance !== discovery.instance || connection.port !== discovery.port)) { this.drop(); connection = undefined; }
     connection ??= await this.open(discovery);
-    const reply = await connection.request(method, args, timeoutMs);
-    if (!reply.ok) {
-      const body = (reply.body ?? {}) as { code?: string; message?: string };
-      throw new HubRefusal(body.code ?? 'refused', body.message ?? 'Request refused');
+    const current = readDiscovery(this.options.data);
+    if (!current || current.instance !== discovery.instance || current.port !== discovery.port
+      || connection.instance !== current.instance || connection.port !== current.port) {
+      if (this.connection === connection) this.drop(); else connection.close();
+      throw new HubUnavailable();
     }
-    return reply.body;
-  }
-  close(): void { this.drop(); }
-  private drop(): void { this.connection?.close(); this.connection = undefined; }
-  private open(discovery: HubDiscovery): Promise<Connection> {
-    this.connecting ??= this.handshake(discovery).then(connection => {
-      this.connection = connection;
+    if (!connection.notified) {
+      connection.notified = true;
       const previous = this.lastInstance;
       this.lastInstance = connection.instance;
       this.options.onConnect?.(connection.instance, previous);
+    }
+    const reply = await connection.request(method, args, timeoutMs);
+    if (!reply.ok) {
+      const body = replyRecord(reply.body);
+      if (typeof body.code !== 'string' || !body.code || typeof body.message !== 'string') throw new HubOutcomeUnknown();
+      throw new HubRefusal(body.code, body.message);
+    }
+    return reply.body;
+  }
+  close(): void { this.connecting = undefined; this.drop(); }
+  private drop(): void { this.connection?.close(); this.connection = undefined; }
+  private open(discovery: HubDiscovery): Promise<Connection> {
+    const pending = this.connecting;
+    if (pending?.discovery.instance === discovery.instance && pending.discovery.port === discovery.port) return pending.promise;
+    const promise = this.handshake(discovery).then(connection => {
+      if (this.connecting?.promise !== promise) { connection.close(); throw new HubUnavailable(); }
+      this.connection = connection;
       return connection;
-    }).finally(() => { this.connecting = undefined; });
-    return this.connecting;
+    }).finally(() => { if (this.connecting?.promise === promise) this.connecting = undefined; });
+    this.connecting = { discovery, promise };
+    return promise;
   }
 
   private async handshake(discovery: HubDiscovery): Promise<Connection> {
@@ -155,15 +177,17 @@ export class HubServiceClient {
       // Nothing but the hello leaves this process before the server's MAC verifies.
       sendLine(socket, { t: 'hello', role: SERVICE_ROLE, endpoint: SERVICE_ENDPOINT, scope: SERVICE_SCOPE, surface: SERVICE_SURFACE, cn, protocol });
       const offer = await server;
+      if (!offer || typeof offer !== 'object' || Array.isArray(offer) || offer.t !== 'server' || offer.instance !== discovery.instance
+        || offer.protocol !== protocol || typeof offer.sn !== 'string' || !offer.sn) throw new HubUnavailable();
       const context: WireContext = { role: SERVICE_ROLE, endpoint: SERVICE_ENDPOINT, scope: SERVICE_SCOPE, surface: SERVICE_SURFACE,
-        instance: String(offer.instance), protocol: Number(offer.protocol), cn, sn: String(offer.sn) };
-      if (offer.t !== 'server' || context.instance !== discovery.instance || context.protocol !== protocol || typeof offer.sn !== 'string'
-        || !same(offer.mac, serverMac(key, context))) throw new HubUnavailable();
+        instance: discovery.instance, protocol, cn, sn: offer.sn };
+      if (!same(offer.mac, serverMac(key, context))) throw new HubUnavailable();
       const ready = next();
       sendLine(socket, { t: 'client', mac: clientMac(key, context) });
       const confirmation = await ready;
-      if (confirmation.t !== 'ready' || !same(confirmation.mac, readyMac(key, context))) throw new HubUnavailable();
-      const connection = new Connection(socket, context.instance, sessionKeys(key, context), this.options.onEvent);
+      if (!confirmation || typeof confirmation !== 'object' || Array.isArray(confirmation)
+        || confirmation.t !== 'ready' || !same(confirmation.mac, readyMac(key, context))) throw new HubUnavailable();
+      const connection = new Connection(socket, context.instance, discovery.port, sessionKeys(key, context), this.options.onEvent);
       onLine = line => connection.line(line);
       for (const line of early.splice(0)) connection.line(line);
       onEnd = () => connection.fail();
@@ -212,7 +236,14 @@ const bounded = (value: string | undefined, max: number): string | undefined => 
 
 /** Undefined when Argus cannot state this request in the Hub's terms (the generic path has no caller session). */
 export function admitArgs(company: string, request: HubAdmissionRequest): Record<string, unknown> | undefined {
-  if (request.principal !== 'agent' || !request.callerKey || request.bindingGeneration === undefined) return undefined;
+  if (request.bindingGeneration === undefined) return undefined;
+  if (request.principal === 'owner-ui') {
+    if (request.callerKey || request.launchId) return undefined;
+    return { company, operationKey: request.operationKey, digest: request.digest, identityKey: request.identityKey,
+      bindingGeneration: request.bindingGeneration, principal: 'owner-ui', kind: 'start',
+      ...(request.expectedMode !== undefined && { expectedMode: request.expectedMode }) };
+  }
+  if (request.principal !== 'agent' || !request.callerKey) return undefined;
   return { company, operationKey: request.operationKey, digest: request.digest, identityKey: request.identityKey,
     bindingGeneration: request.bindingGeneration, principal: 'agent', kind: 'start', callerKey: request.callerKey,
     ...(request.expectedMode !== undefined && { expectedMode: request.expectedMode }),
@@ -230,6 +261,21 @@ export function reportArgs(company: string, fact: HubFact): Record<string, unkno
 }
 export const lookupArgs = (company: string, operationKey: string): Record<string, unknown> => ({ company, operationKey });
 export const projectionArgs = (company: string): Record<string, unknown> => ({ company });
+
+function replyRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new HubOutcomeUnknown();
+  return value as Record<string, unknown>;
+}
+
+function dispositionReply(body: Record<string, unknown>, operationKey: string): HubDisposition {
+  const { state, version, nativeTurn, outcome } = body;
+  if (body.operationKey !== operationKey || !['unknown-key', 'authorized', 'admitted', 'abandoned', 'terminal'].includes(String(state))
+    || typeof state !== 'string' || state !== 'unknown-key' && (!Number.isSafeInteger(version) || (version as number) < 0)
+    || nativeTurn !== undefined && (typeof nativeTurn !== 'string' || !nativeTurn || nativeTurn.length > 160)
+    || outcome !== undefined && (typeof outcome !== 'string' || !outcome)
+    || state === 'terminal' && outcome === undefined) throw new HubOutcomeUnknown();
+  return body as unknown as HubDisposition;
+}
 
 /** Hub refusals that commit nothing and mean the call itself is wrong or switched off: logged apart from decisions. */
 export const DEFINITE_CALL_REFUSALS = ['unknown_method', 'invalid_arguments'];
@@ -257,7 +303,17 @@ export function serviceHub(client: Pick<HubServiceClient, 'call'>, options: Serv
       const args = admitArgs(company, request);
       // Nothing is sent: the Hub's admission knows only the agent principal with a caller session.
       if (!args) return { result: 'refused', code: HUB_UNSUPPORTED };
-      try { return await call('admit', args) as HubAdmissionReply; }
+      try {
+        const body = replyRecord(await call('admit', args));
+        if (body.result === 'authorized' && body.operationKey === request.operationKey
+          && typeof body.windowMs === 'number' && Number.isFinite(body.windowMs) && body.windowMs > 0
+          && Number.isSafeInteger(body.bindingGeneration) && (body.bindingGeneration as number) > 0) return body as unknown as HubAdmissionReply;
+        if (body.result === 'existing') {
+          const disposition = dispositionReply(body, request.operationKey);
+          if (disposition.state !== 'unknown-key') return { ...disposition, result: 'existing' };
+        }
+        throw new HubOutcomeUnknown();
+      }
       catch (error) { if (error instanceof HubRefusal) return { result: 'refused', code: error.code }; throw error; }
     },
     decide: async (transitionId, decision, expectedGeneration, context) => {
@@ -265,8 +321,12 @@ export function serviceHub(client: Pick<HubServiceClient, 'call'>, options: Serv
       if (!context || context.kind !== 'import') throw new HubRefusal(HUB_UNSUPPORTED, 'The Hub decides imports only');
       return await call('decide', decideArgs(company, transitionId, decision, expectedGeneration, context)) as HubDecision;
     },
-    report: async (fact: HubFact) => { await call('report', reportArgs(company, fact)); },
-    lookup: async operationKey => await call('lookup', lookupArgs(company, operationKey)) as HubDisposition,
+    report: async (fact: HubFact) => {
+      const body = replyRecord(await call('report', reportArgs(company, fact)));
+      if (body.operationKey !== fact.operationKey || typeof body.applied !== 'boolean' || !Number.isSafeInteger(body.version)
+        || body.state !== fact.state || (body.version as number) < fact.version) throw new HubOutcomeUnknown();
+    },
+    lookup: async operationKey => dispositionReply(replyRecord(await call('lookup', lookupArgs(company, operationKey))), operationKey),
     projection: async () => await call('team.projection', projectionArgs(company)) as HubProjection,
     observe: async args => await call('shadow.observe', args) as ShadowObserveReply,
   };

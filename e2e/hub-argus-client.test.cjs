@@ -41,7 +41,8 @@ function fakeDaemon({ key = randomBytes(32), instance = randomUUID(), serverKey,
         context = { role: message.role, endpoint: message.endpoint, scope: message.scope, surface: message.surface, instance: state.instance,
           protocol: message.protocol, cn: message.cn, sn: wire.nonce() };
         stage = 'proof';
-        wire.sendLine(socket, { t: 'server', instance: state.instance, sn: context.sn, protocol: context.protocol, mac: wire.serverMac(state.serverKey ?? state.key, context) });
+        wire.sendLine(socket, { t: 'server', instance: state.instance, sn: context.sn,
+          protocol: state.behavior.stringProtocol ? String(context.protocol) : context.protocol, mac: wire.serverMac(state.serverKey ?? state.key, context) });
       } else if (stage === 'proof') {
         if (!wire.same(message.mac, wire.clientMac(state.key, context))) { socket.destroy(); return; }
         keys = wire.sessionKeys(state.key, context); stage = 'open'; state.authenticated++;
@@ -52,13 +53,15 @@ function fakeDaemon({ key = randomBytes(32), instance = randomUUID(), serverKey,
         assert.ok(wire.verifyRequest(keys, message), 'the request MAC covers instance, sequence, id, method and the payload digest');
         assert.equal(message.seq, expected++, 'sequence numbers are consecutive');
         state.requests.push(message);
+        if (state.behavior.replyNull) { wire.sendLine(socket, null); return; }
         if (state.behavior.swallow === message.method) return;
         const handler = state.handlers[message.method];
         const result = handler ? handler(message.args) : { ok: false, body: { code: 'unknown_method', message: 'Unknown method' } };
         const instanceOut = state.behavior.replyInstance ?? state.instance;
         const sealKeys = state.behavior.replyKey ? wire.sessionKeys(state.behavior.replyKey, context) : keys;
         const seqOut = state.behavior.replySeq ?? message.seq;
-        wire.sendLine(socket, wire.sealReply(sealKeys, instanceOut, seqOut, message.id, message.method, result.ok, result.body));
+        wire.sendLine(socket, wire.sealReply(sealKeys, instanceOut, seqOut, message.id, message.method,
+          state.behavior.invalidOk ? 'yes' : result.ok, state.behavior.omitBody ? undefined : result.body));
       }
     }, () => {});
   });
@@ -72,6 +75,145 @@ function fakeDaemon({ key = randomBytes(32), instance = randomUUID(), serverKey,
   }));
 }
 const clientFor = (daemon, extra = {}) => new HubServiceClient({ data: daemon.data, keys: async () => daemon.key, callTimeoutMs: 400, connectTimeoutMs: 800, ...extra });
+
+test('a handshake rejects a quoted protocol before authenticating or sending a request', async () => {
+  const daemon = await fakeDaemon({ behavior: { stringProtocol: true }, handlers: { status: () => ({ ok: true, body: {} }) } });
+  const client = clientFor(daemon);
+  try {
+    await assert.rejects(client.call('status', {}), HubUnavailable);
+    assert.equal(daemon.authenticated, 0);
+    assert.deepEqual(daemon.requests, []);
+  } finally { client.close(); }
+});
+
+test('malformed admit and lookup bodies never supply authority or settle receipts', async () => {
+  const client = serviceHub({ call: async method => method === 'admit'
+    ? { result: 'authorized', operationKey: 'operation', bindingGeneration: 1, windowMs: '1000' }
+    : { operationKey: 'operation', state: 'terminal', version: 2 } }, { company: 'scub111g' });
+  await assert.rejects(client.admit({ operationKey: 'operation', identityKey: 'codex:one', bindingGeneration: 1,
+    expectedMode: 'edit', digest: 'digest', kind: 'start', principal: 'agent', callerKey: 'codex:super' }), HubOutcomeUnknown);
+  await assert.rejects(client.lookup('operation'), HubOutcomeUnknown);
+});
+
+test('invalid discovery ports refuse before key lookup and are definitely unavailable', async () => {
+  const data = fs.mkdtempSync(path.join(dir, 'bad-port-'));
+  let keys = 0;
+  const client = new HubServiceClient({ data, keys: async () => { keys++; return randomBytes(32); } });
+  try {
+    for (const port of [-1, 0, 65536]) {
+      fs.writeFileSync(path.join(data, 'daemon.json'), JSON.stringify({ port, instance: 'fixture', protocols: [1] }));
+      await assert.rejects(client.call('status', {}), HubUnavailable);
+    }
+    assert.equal(keys, 0);
+  } finally { client.close(); }
+});
+
+test('discovery rejects missing instance and invalid protocol values', () => {
+  const data = fs.mkdtempSync(path.join(dir, 'bad-discovery-'));
+  for (const value of [
+    { port: 1234, instance: '', protocols: [1] },
+    { port: 1234, instance: 'fixture', protocols: ['1'] },
+    { port: 1234, instance: 'fixture', protocols: [0] },
+  ]) {
+    fs.writeFileSync(path.join(data, 'daemon.json'), JSON.stringify(value));
+    assert.equal(readDiscovery(data), undefined);
+  }
+});
+
+test('a discovery change while a handshake waits never sends requests to the old instance', async () => {
+  const key = randomBytes(32);
+  const old = await fakeDaemon({ key, handlers: { status: () => ({ ok: true, body: {} }) } });
+  const replacement = await fakeDaemon({ key, handlers: { status: () => ({ ok: true, body: {} }) } });
+  let release, started;
+  const connected = [];
+  const hold = new Promise(resolve => { release = resolve; });
+  const waiting = new Promise(resolve => { started = resolve; });
+  const client = clientFor(old, { keys: async () => { started(); await hold; return key; },
+    onConnect: instance => connected.push(instance) });
+  try {
+    const first = client.call('status', { request: 'first' }).catch(error => error);
+    await waiting;
+    fs.writeFileSync(path.join(old.data, 'daemon.json'), JSON.stringify({
+      port: replacement.port, instance: replacement.instance, protocols: [1], pid: process.pid, startedAt: 'fixture',
+    }));
+    const second = client.call('status', { request: 'second' }).catch(error => error);
+    release();
+    const [stale, fresh] = await Promise.all([first, second]);
+    assert.ok(stale instanceof HubUnavailable);
+    assert.deepEqual(fresh, {});
+    assert.equal(old.requests.length, 0);
+    assert.equal(replacement.requests.length, 1);
+    assert.deepEqual(connected, [replacement.instance]);
+  } finally { release(); client.close(); }
+});
+
+test('a call for replacement discovery authenticates without waiting for the old handshake', async () => {
+  const key = randomBytes(32);
+  const old = await fakeDaemon({ key });
+  const next = await fakeDaemon({ key, handlers: { status: () => ({ ok: true, body: { current: true } }) } });
+  let started, release;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  let reads = 0;
+  const client = clientFor(old, { keys: async () => {
+    if (++reads === 1) { started(); await hold; }
+    return key;
+  } });
+  const stale = client.call('status', {}).catch(error => error);
+  try {
+    await waiting;
+    fs.copyFileSync(path.join(next.data, 'daemon.json'), path.join(old.data, 'daemon.json'));
+    const fresh = client.call('status', {});
+    // Release the old attempt on a separate timer so a broken implementation fails promptly.
+    const timer = setTimeout(release, 300);
+    try { assert.deepEqual(await fresh, { current: true }); } finally { clearTimeout(timer); }
+  } finally { release(); client.close(); await stale; }
+  assert.ok(await stale instanceof HubUnavailable);
+  assert.deepEqual(old.requests, []);
+  assert.equal(next.requests.length, 1);
+});
+
+test('a null reply closes the connection and yields an unknown outcome without crashing', async () => {
+  const daemon = await fakeDaemon({ behavior: { replyNull: true } });
+  const script = `const path=require('node:path');
+    const {HubServiceClient,HubOutcomeUnknown}=require(path.join(process.argv[1],'backend/hubService'));
+    const client=new HubServiceClient({data:process.argv[2],keys:async()=>Buffer.from(process.argv[3],'hex'),callTimeoutMs:1000});
+    client.call('status',{}).then(()=>process.exitCode=2,e=>{if(!(e instanceof HubOutcomeUnknown))process.exitCode=3;}).finally(()=>client.close());`;
+  const child = require('node:child_process').spawn(process.execPath, ['-e', script, out, daemon.data, daemon.key.toString('hex')],
+    { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  let stderr = '';
+  child.stderr.on('data', value => { stderr += value; });
+  const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
+  assert.equal(code, 0, stderr);
+});
+
+test('a changed discovery port reconnects even if the instance string is unchanged', async () => {
+  const key = randomBytes(32);
+  const instance = randomUUID();
+  const first = await fakeDaemon({ key, instance, handlers: { status: () => ({ ok: true, body: { peer: 'first' } }) } });
+  const second = await fakeDaemon({ key, instance, handlers: { status: () => ({ ok: true, body: { peer: 'second' } }) } });
+  const client = clientFor(first);
+  try {
+    assert.equal((await client.call('status', {})).peer, 'first');
+    fs.copyFileSync(path.join(second.data, 'daemon.json'), path.join(first.data, 'daemon.json'));
+    assert.equal((await client.call('status', {})).peer, 'second');
+    assert.equal(first.requests.length, 1);
+  } finally { client.close(); }
+});
+
+test('an authenticated reply with a nonboolean result is rejected as an unknown outcome', async () => {
+  const daemon = await fakeDaemon({ behavior: { invalidOk: true }, handlers: { status: () => ({ ok: true, body: {} }) } });
+  const client = clientFor(daemon);
+  try { await assert.rejects(client.call('status', {}), HubOutcomeUnknown); }
+  finally { client.close(); }
+});
+
+test('an authenticated reply missing its body is rejected as an unknown outcome', async () => {
+  const daemon = await fakeDaemon({ behavior: { omitBody: true }, handlers: { status: () => ({ ok: true, body: {} }) } });
+  const client = clientFor(daemon);
+  try { await assert.rejects(client.call('status', {}), HubOutcomeUnknown); }
+  finally { client.close(); }
+});
 
 test('handshake, then sealed requests: consecutive sequence, unique request IDs, method and payload digest', async () => {
   const daemon = await fakeDaemon({ handlers: { status: () => ({ ok: true, body: { fine: true } }) } });

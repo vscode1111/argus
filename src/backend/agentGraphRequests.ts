@@ -13,6 +13,8 @@ import { provider } from './providers/registry';
 import { readSessionTotals, type SessionTotals } from './sessionStats';
 import { checkApprovalRelationshipMutation, hasApprovalHost } from './managedApproval';
 import { liveRelay } from './liveRelay';
+import { hubInterlock, hubInterlockActive } from './hubInterlock';
+import { sameWorkspace } from './providers/store';
 
 interface Filter { company?: string; goal?: string }
 interface Revision { epoch: string; seq: number }
@@ -45,7 +47,9 @@ export class AgentGraphService {
   }
   capability() {
     const receipts = detachedReceipts(this.store.file);
+    const pilot = hubInterlockActive() && hubInterlock().store.companyMode('scub111g').mode !== 'legacy';
     return { version: 1, storeId: this.stored.storeId, orchestration: 1, ...(receipts && { detachedSend: 2 }),
+      ...(pilot && receipts && { teamAdapter: 1 }),
       ...(liveRelay(this.store)?.available() && { ownerRelay: 1 }),
       ...(receipts?.idleEnabled && { sendWhenIdle: 1 }),
       ...(this.store.sealedVersion && receipts ? { workerSlots: { version: 1, work: 1, review: 2 } } : {}),
@@ -111,9 +115,33 @@ export class AgentGraphService {
   }
   filter(snapshot: Omit<StoredGraph, 'nodes'> & { nodes: (StoredGraph['nodes'][number] & ReturnType<typeof projectAgentState> & { transcriptAt?: number | null; sessionTotals?: SessionTotals | null; workerSlot?: { key: string; focus?: string } })[]; revision: Revision }, filter: Filter = {}) {
     const matches = (company: string, goal: string) => (!filter.company || company === filter.company) && (!filter.goal || goal === filter.goal);
-    const scopes = snapshot.scopes.filter(s => matches(s.company, s.goal)).map(scope => scope.data?.orchestratorConfiguration ? { ...scope, data: { ...scope.data, coordinatorConfiguration: scope.data.orchestratorConfiguration } } : scope);
+    let scopes = snapshot.scopes.filter(s => matches(s.company, s.goal)).map(scope => scope.data?.orchestratorConfiguration ? { ...scope, data: { ...scope.data, coordinatorConfiguration: scope.data.orchestratorConfiguration } } : scope);
+    let eligibleNodes = snapshot.nodes;
+    if (matches('scub111g', filter.goal ?? '') && hubInterlockActive()) {
+      const store = hubInterlock().store;
+      if (store.companyMode('scub111g').mode !== 'legacy') {
+        const managed = new Map(store.companyNodes('scub111g').map(binding => [binding.identity.key, binding]));
+        const visible = new Set([...managed.values()].filter(binding => binding.node.role === 'super').map(binding => binding.identity.key));
+        scopes = scopes.flatMap(scope => {
+          if (scope.company !== 'scub111g') return [scope];
+          if (!scope.data) return [];
+          const workers = Object.fromEntries(Object.entries(scope.data.workers).flatMap(([key, worker]) => {
+            const binding = worker.sessionId && managed.get(worker.sessionId);
+            if (!binding || binding.node.team !== scope.goal || binding.node.nodeKey !== key || binding.node.role !== worker.role
+              || binding.identity.mode !== worker.mode || !binding.identity.mode || !binding.identity.selection
+              || !sameWorkspace(binding.node.workspace, worker.workspace)) return [];
+            const selection = binding.identity.selection;
+            if (selection.providerId !== worker.providerId || selection.model !== worker.model || selection.effort !== worker.effort) return [];
+            visible.add(binding.identity.key);
+            return [[key, { ...worker, thinking: selection.thinking, ...(binding.node.focus && { focus: binding.node.focus }) }]];
+          }));
+          return Object.keys(workers).length ? [{ ...scope, data: { ...scope.data, workers } }] : [];
+        });
+        eligibleNodes = eligibleNodes.filter(node => node.company !== 'scub111g' || visible.has(node.id));
+      }
+    }
     const members = new Set(scopes.flatMap(s => s.data ? [...Object.values(s.data.workers).map(w => w.sessionId), s.data.orchestratorConfiguration?.sessionId] : []).filter((id): id is string => typeof id === 'string'));
-    const nodes = snapshot.nodes.filter(n => matches(n.company, n.goal) || members.has(n.id)); const ids = new Set(nodes.map(n => n.id));
+    const nodes = eligibleNodes.filter(n => matches(n.company, n.goal) || members.has(n.id)); const ids = new Set(nodes.map(n => n.id));
     return { ...snapshot, nodes, edges: snapshot.edges.filter(e => ids.has(e.from) && ids.has(e.to)), scopes };
   }
   private send(ws: WebSocket, value: object) {

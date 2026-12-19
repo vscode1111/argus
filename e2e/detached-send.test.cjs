@@ -8,11 +8,12 @@ const { promisify } = require('node:util');
 const { homedir } = require('node:os');
 const { privateQuestionServer } = require('./fixtures/private-question-server.cjs');
 
-async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow) {
+async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot) {
   const server = await privateQuestionServer({
     providerPreload: path.join(__dirname, 'fixtures/delivery-spawn.cjs'),
     serverPreload: path.join(__dirname, shadow ? 'fixtures/detached-shadow.cjs' : 'fixtures/detached-rpc.cjs'),
     shadow,
+    pilot,
     captureIdentity: true,
     detachedOwner,
     managedApprovals,
@@ -44,13 +45,13 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
   const scope = { company: shadow ? 'scub111g' : 'inventory', goal: 'stock' };
   const worker = { role: 'work', workspace: server.dir, providerId: 'codex', model: 'inventory-model',
     effort: 'low', mode: 'edit', title: 'Stock', profile: 'normal', sessionId: null };
-  async function registerWorker(socket, bindingScope) {
-    assert.equal((await request(socket, { type: 'updateAgentScope', ...bindingScope, expectedRevision: 0, data: doc })).ok, true);
-    assert.equal((await request(socket, { type: 'reserveAgentTurn', ...bindingScope, key: 'worker', fresh: true, worker })).ok, true);
-    await request(socket, { type: 'configureSession', providerId: 'codex', model: worker.model, effort: worker.effort });
-    assert.equal((await request(socket, { type: 'linkAgents', ...bindingScope, key: 'worker', child: null,
-      parent: owner, parentProviderId, expectedRevision: 1, worker })).pending, true);
-    socket.send({ type: 'send', text: 'Prepare inventory' });
+  async function registerWorker(socket, bindingScope, key = 'worker', specification = worker, revision = 0) {
+    if (!revision) assert.equal((await request(socket, { type: 'updateAgentScope', ...bindingScope, expectedRevision: 0, data: doc })).ok, true);
+    assert.equal((await request(socket, { type: 'reserveAgentTurn', ...bindingScope, key, fresh: true, worker: specification })).ok, true);
+    await request(socket, { type: 'configureSession', providerId: 'codex', model: specification.model, effort: specification.effort });
+    assert.equal((await request(socket, { type: 'linkAgents', ...bindingScope, key, child: null,
+      parent: owner, parentProviderId, expectedRevision: revision || 1, worker: specification })).pending, true);
+    socket.send({ type: 'send', text: 'Prepare inventory', ...(pilot && { mode: specification.mode }) });
     const id = (await socket.wait(f => f.type === 'agentRegistration' && f.ok)).sessionId;
     await socket.wait(f => f.type === 'done');
     return id;
@@ -60,8 +61,170 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
   const operation = { ...scope, key: 'worker', sessionId: id, operationId: randomUUID(), agentToken: token,
     expectedStoreId: snapshot.storeId, expectedRevision: snapshot.scopes.find(s => s.goal === scope.goal).revision,
     expectedMode: worker.mode, observedGrants: snapshot.edges.filter(e => e.to === id).map(e => e.grantId) };
-  return { server, parent, client, request, operation, owner, registerWorker };
+  return { server, parent, client, request, operation, owner, registerWorker, worker };
 }
+
+test('S3a pinned controller admits Work and Review, refuses a cold outage and replays after rollback', {
+  skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build',
+}, async t => {
+  const build = path.resolve(process.env.HUB_S3A_BUILD_DIR);
+  const out = path.resolve(__dirname, '../out');
+  const { Ledger } = require(path.join(build, 'ledger.js'));
+  const { startDaemon } = require(path.join(build, 'daemon.js'));
+  const { readArgusGraph } = require(path.join(build, 'argus-graph.js'));
+  const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
+  const data = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 's3a-disposable-hub-'));
+  let daemon;
+  t.after(async () => { await daemon?.close(); fs.rmSync(data, { recursive: true, force: true }); });
+  const key = randomBytes(32);
+  const setup = await fixture(t, true, undefined, false, 'codex', { key, data }, true);
+  const { server, owner, operation, request, parent, registerWorker, worker } = setup;
+  const { company, goal } = operation;
+  const scopeToken = server.spawns.find(f => f.type === 'identity' && f.id === owner).scopeToken;
+  assert.equal((await request(parent, { type: 'registerAgentSuper', company, agentToken: scopeToken })).ok, true);
+  const review = await server.connect();
+  await registerWorker(review, { company, goal }, 'review', { ...worker, role: 'review', mode: 'plan' }, operation.expectedRevision);
+  const file = path.join(data, 'pilot-ledger.sqlite');
+  new Ledger(file, false, { create: true }).close();
+  const args = { data, ledgerPath: file, port: 0, registry: () => [company], keys: async () => key };
+  daemon = await startDaemon(args);
+  const confirmation = { quote: 'Use the isolated pilot inventory team.', quoteDate: '2026-12-18' };
+  const orchestration = daemon.ledger.orchestration;
+  const graph = readArgusGraph(path.join(server.dir, 'graph.sqlite'));
+  orchestration.teams.registerSuper(company, { sessionId: owner, provider: 'codex', workspace: server.dir, mode: 'edit',
+    model: worker.model, effort: worker.effort, thinking: true }, confirmation, graph);
+  const obligation = daemon.ledger.addObligation({ company, text: 'Inventory' }).id;
+  assert.equal(daemon.ledger.linkObligationGoal({ id: obligation, company, goal }), true);
+  orchestration.teams.confirmTeam(company, { obligationId: obligation, goal }, confirmation, graph);
+  for (const workerKey of ['worker', 'review']) orchestration.teams.importBinding(company, { obligationId: obligation, workerKey }, confirmation, graph);
+  orchestration.setMode(company, 'shadow', confirmation);
+  orchestration.setMode(company, 'pilot', confirmation);
+  const projection = orchestration.teams.projection(company);
+  const store = new HubInterlockStore(path.join(server.dir, 'interlock.sqlite'));
+  function adopt(binding) {
+    const id = binding.sessionId;
+    store.recordFirst(id, 'plain');
+    store.beginTransition(id, 'adopt', `adopt:${id}`, company);
+    store.resolveTransition(id, `adopt:${id}`, 'commit', { bindingGeneration: binding.bindingGeneration,
+      selection: binding.selection, mode: binding.mode, node: binding.node });
+  }
+  for (const binding of [projection.super, ...projection.teams[0].bindings]) adopt(binding);
+  store.setCompanyMode(company, 'hub', 1);
+  const controller = process.env.ARGUS_TEST_CONTROLLER || path.join(homedir(), '.agents', 'skills', 'orchestrate', 'scripts', 'control.js');
+  const control = async (action, workerKey, id) => {
+    try {
+      const { stdout } = await promisify(execFile)(process.execPath,
+        [controller, action, '--company', company, '--goal', goal, '--key', workerKey, '--operation-id', id,
+          ...(action === 'send' ? ['--detach', '--text', 'Check the pilot inventory'] : [])],
+        { cwd: server.dir, env: { ...process.env, ARGUS_AGENT_TOKEN: operation.agentToken,
+          ARGUS_DAEMON_FILE: path.join(server.dir, 'daemon.json'), ARGUS_ORCHESTRATOR_RUNS: path.join(server.dir, 'runs'),
+          ARGUS_PROJECTS_ROOT: server.dir }, windowsHide: true, timeout: 10000 });
+      return { exit: 0, receipt: JSON.parse(stdout) };
+    } catch (error) { return { exit: error.code, receipt: error.stdout?.trim() ? JSON.parse(error.stdout) : undefined, stderr: error.stderr }; }
+  };
+  const native = () => server.spawns.filter(frame => frame.type === 'nativeStart').length;
+  const before = native();
+  await daemon.close(); daemon = undefined;
+  const offline = await control('send', 'worker', 'pilot-work');
+  assert.equal(offline.receipt?.outcome, 'hub_unavailable', JSON.stringify(offline));
+  assert.equal(offline.exit, 2);
+  assert.equal(native(), before);
+  daemon = await startDaemon(args);
+  parent.frames.length = 0;
+  parent.send({ type: 'getServerInfo' });
+  assert.equal((await parent.wait(frame => frame.type === 'serverInfo')).capabilities.agentGraph.teamAdapter, 1);
+  const graphReply = await request(parent, { type: 'getAgentGraph' });
+  const pilotScope = graphReply.snapshot.scopes.find(scope => scope.company === company && scope.goal === goal);
+  assert.deepEqual(Object.keys(pilotScope.data.workers).sort(), ['review', 'worker']);
+  assert.equal(graphReply.snapshot.edges.filter(edge => edge.from === owner && edge.grantId).length, 2);
+  for (const [workerKey, id] of [['worker', 'pilot-work'], ['review', 'pilot-review']]) {
+    const sent = await control('send', workerKey, id);
+    assert.equal(sent.exit, 0, JSON.stringify(sent));
+    assert.ok(sent.receipt.turnId);
+    const deadline = Date.now() + 5000;
+    while (true) {
+      const report = server.spawns.find(frame => frame.type === 'shadowReply' && frame.method === 'report' && frame.args.state === 'terminal'
+        && frame.args.nativeTurn === sent.receipt.turnId);
+      if (report) break;
+      assert.ok(Date.now() < deadline, 'terminal fact reached the private Hub');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal((await control('receipt', workerKey, id)).receipt.status, 'terminal');
+  }
+  assert.equal(native(), before + 2);
+  const work = projection.teams[0].bindings.find(binding => binding.sessionId === operation.sessionId);
+  const reserveFence = path.join(server.dir, 'pilot-readopt-before-reserve');
+  fs.writeFileSync(reserveFence, work.sessionId);
+  const reAdopted = await control('send', 'worker', 'pilot-entry-readopt');
+  assert.equal(fs.existsSync(reserveFence), false);
+  assert.equal(reAdopted.receipt?.outcome, 'hub_identity_changed', JSON.stringify(reAdopted));
+  assert.equal(native(), before + 2);
+  for (const [id, refusal] of [['pilot-readopt-frame', 'hub_identity_changed'], ['pilot-stop-frame', 'hub_cancelled'],
+    ['pilot-regrant-frame', 'detached_binding_changed']]) {
+    const pause = path.join(server.dir, 'detached-pause'), ready = path.join(server.dir, 'detached-ready');
+    if (fs.existsSync(ready)) fs.unlinkSync(ready);
+    fs.writeFileSync(pause, '');
+    const sending = control('send', 'worker', id);
+    let stop;
+    try {
+      await until(() => fs.existsSync(ready));
+      if (refusal === 'hub_identity_changed') {
+        // An ordinary release is already blocked by the outstanding reservation.
+        // Inject a persisted version change to exercise the independent native-frame fence.
+        const { DatabaseSync } = require('node:sqlite');
+        const db = new DatabaseSync(store.file);
+        try { db.prepare('UPDATE hub_identity SET version=version+1 WHERE key=?').run(work.sessionId); }
+        finally { db.close(); }
+      } else if (refusal === 'hub_cancelled') {
+        const generation = store.cancellation(work.sessionId);
+        stop = request(setup.client, { type: 'stop' });
+        await until(() => store.cancellation(work.sessionId) > generation);
+      } else {
+        const edge = { parent: owner, child: work.sessionId, kind: 'delegates' };
+        assert.ok((await request(parent, { type: 'unlinkAgents', ...edge })).ok);
+        assert.ok((await request(parent, { type: 'linkAgents', ...edge })).ok);
+      }
+    } finally { fs.unlinkSync(pause); }
+    if (stop) assert.equal((await stop).type, 'sessionStopAccepted');
+    const refused = await sending;
+    assert.equal(refused.receipt?.outcome, refusal, JSON.stringify(refused));
+    assert.equal(native(), before + 2);
+  }
+  const holdAdmission = path.join(server.dir, 'pilot-hold-admission');
+  fs.writeFileSync(holdAdmission, '');
+  const stoppedDuringAdmission = control('send', 'review', 'pilot-stop-admission');
+  try {
+    await until(() => fs.existsSync(path.join(server.dir, 'pilot-admission-ready')));
+    const cancelled = await request(review, { type: 'stop' });
+    assert.equal(cancelled.type, 'sessionStopAccepted');
+  } finally { fs.unlinkSync(holdAdmission); }
+  const stopped = await stoppedDuringAdmission;
+  assert.equal(stopped.receipt?.outcome, 'hub_cancelled', JSON.stringify(stopped));
+  assert.equal(native(), before + 2);
+  parent.frames.length = 0;
+  parent.send({ type: 'send', mode: 'edit', text: 'Owner checks the isolated pilot' });
+  await parent.wait(frame => frame.type === 'done');
+  const ownerAdmit = server.spawns.find(frame => frame.type === 'shadowReply' && frame.method === 'admit' && frame.args.principal === 'owner-ui');
+  assert.equal(ownerAdmit?.reply.result, 'authorized');
+  await until(() => server.spawns.some(frame => frame.type === 'shadowReply' && frame.method === 'report'
+    && frame.args.operationKey === ownerAdmit.args.operationKey && frame.args.state === 'terminal'));
+  assert.equal(native(), before + 3);
+  store.setCompanyMode(company, 'frozen', 2);
+  daemon.ledger.orchestration.setMode(company, 'off', confirmation);
+  for (const binding of [projection.super, ...projection.teams[0].bindings]) {
+    const id = binding.sessionId;
+    store.beginTransition(id, 'release', `release:${id}`, company);
+    store.resolveTransition(id, `release:${id}`, 'commit');
+    assert.equal(store.managedNode(id), undefined);
+  }
+  store.setCompanyMode(company, 'legacy', 3);
+  assert.equal((await control('send', 'review', 'pilot-review')).receipt.status, 'terminal');
+  assert.equal(native(), before + 3);
+  const ordinary = await server.connect();
+  ordinary.send({ type: 'send', text: 'Verify ordinary capacity recovery' });
+  await ordinary.wait(frame => frame.type === 'done');
+  assert.ok(server.spawns.some(frame => frame.type === 'ordinaryCapacityWrite'));
+});
 
 function reviewSlotsFixture(setup) {
   const { server, parent, request, operation, owner } = setup;
@@ -1001,7 +1164,7 @@ test('A10 a managed observer keeps MCP responses named like commands and still g
 
 async function until(predicate) {
   const end = Date.now() + 5000;
-  while (!predicate()) {
+  while (!await predicate()) {
     assert.ok(Date.now() < end, 'fixture reached the expected boundary');
     await sleep(10);
   }
@@ -1138,6 +1301,7 @@ test('M2b exact Hub release records real detached sends, replays, occupancy, and
   // A contended evidence store cannot hold up the native terminal event or change the legacy receipt.
   const db = new DatabaseSync(path.join(server.dir, 'shadow.sqlite'));
   try {
+    db.exec('PRAGMA busy_timeout=1000');
     db.exec('BEGIN IMMEDIATE');
     client.send({ type: 'stop' });
     await client.wait(f => f.type === 'done' && f.interrupted);
@@ -2094,6 +2258,8 @@ test('A3 review cancelled preparation does not publish text as the empty catalog
   assert.equal((await request(parent, { ...operation, type: 'sendWhenIdle', text })).receipt.status, 'queued');
   await until(() => fs.existsSync(marker(server, 'ready')));
   const stop = request(client, { type: 'stop' });
+  await until(async () => (await request(parent, { type: 'getAgentGraph' })).snapshot.nodes
+    .some(node => node.id === operation.sessionId && node.userStopped));
   fs.unlinkSync(marker(server, 'pause'));
   assert.equal((await stop).type, 'sessionStopAccepted');
   await until(() => queueState(server, operation.operationId).state === 'cancelled');
