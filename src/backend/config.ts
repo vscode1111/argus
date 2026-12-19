@@ -11,6 +11,8 @@ function migrateConfig(): void {
 }
 
 export interface ArgusConfig {
+  /** Personal config only. An absent value leaves existing graph startup unchanged. */
+  detachedMode?: boolean;
   claudeVpnMode: ProviderVpnMode;
   codexVpnMode: ProviderVpnMode;
   defaultProvider: string;

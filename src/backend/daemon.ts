@@ -27,6 +27,9 @@ import {
 // `yarn daemon`); the extension is connect-only and never spawns its own server.
 
 const cfg = readConfig();
+const detachedMode = cfg.detachedMode === true;
+const detachedOwner = (process.env.ARGUS_DETACHED_OWNER ?? (detachedMode ? '1' : '0')) === '1';
+const exclusiveGraphLease = (process.env.ARGUS_TRANSFER_EXCLUSIVE ?? (detachedMode ? '1' : '0')) === '1';
 // Idle precedence: ARGUS_DAEMON_IDLE_MS env (used by e2e) > argus.json daemonIdleMs
 // > 10 min. Port precedence: ARGUS_DAEMON_PORT env > argus.json daemonPort > 3017.
 // The discovery file records the actual port, so the extension and the daemon-served
@@ -200,8 +203,8 @@ async function listen(attempt = 0): Promise<void> {
     const server = await startServer({
       port: PORT,
       workdayHubMcpConfig: process.env.ARGUS_WORKDAY_HUB_MCP_CONFIG,
-      detachedOwner: process.env.ARGUS_DETACHED_OWNER === '1',
-      exclusiveGraphLease: process.env.ARGUS_TRANSFER_EXCLUSIVE === '1',
+      detachedOwner,
+      exclusiveGraphLease,
       transferOperator: transferOperatorOptions(),
       dispatchSuper: !QUEUE_ONLY_SUPER,
       intakeSuper: QUEUE_ONLY_SUPER,

@@ -24,7 +24,7 @@ import { serveAgentScope } from './agentIdentity';
 import { createSuperNotify } from './superNotify';
 import { HOST_WORKER_AUTHORITY_PATH, HOST_WORKER_AUTHORITY_HEADER, loadHostWorkerAuthority } from './hostWorkerAuthority';
 import { TLSSocket } from 'node:tls';
-import { bindDetachedOwner } from './detachedOwner';
+import { bindDetachedOwner, detachedReceipts } from './detachedOwner';
 import { acquireGraphRuntimeLease, validProtectedGraphLease } from './graphRuntimeLease';
 import { agentGraphPath, bindAgentGraphPath, agentGraphService } from './agentGraphRequests';
 import { createTransferHttp, validateTransferOperator, type TransferOperatorOptions } from './agentTransferHttp';
@@ -146,6 +146,10 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   let graphDelivery: ReturnType<typeof startGraphDelivery> | undefined;
   let transferHttp: ReturnType<typeof createTransferHttp> | undefined;
   let runtimeReady = !transferOptions && !options.detachedOwner;
+  let detachedUnavailable = protectedMode ? 'receipt_store_unavailable' : 'exclusive_graph_required';
+  const detachedHealth = () => detachedReceipts(graphLease.canonical)
+    ? { state: 'ready' }
+    : { state: 'unavailable', reason: detachedUnavailable };
   const superNotify = createSuperNotify(nonce, () => graphDelivery?.delivery);
 
   // Serve the built webview directly over HTTP so a plain browser can use Argus at
@@ -211,7 +215,8 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       const addr = req.socket.remoteAddress ?? '';
       const local = addr === '::1' || addr === '127.0.0.1' || addr === '::ffff:127.0.0.1';
       res.writeHead(local ? 200 : 403, { 'Content-Type': 'application/json' });
-      res.end(local ? JSON.stringify({ configPath: CONFIG_PATH, pid: process.pid, https: httpsStatus }) : '');
+      res.end(local ? JSON.stringify({ configPath: CONFIG_PATH, pid: process.pid, https: httpsStatus,
+        ...(options.detachedOwner && { detached: detachedHealth() }) }) : '');
       return;
     }
     // Media playback. The token is the capability - it carries the path, so this route
@@ -716,7 +721,14 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
       catch (error) { httpServer.close(); fail(error as Error); return; }
       let releaseDetached: (() => void) | undefined;
       try {
-        if (options.detachedOwner && protectedMode) releaseDetached = bindDetachedOwner(graphLease);
+        if (options.detachedOwner && protectedMode) {
+          const binding = bindDetachedOwner(graphLease);
+          releaseDetached = binding.release;
+          if (binding.graphNotEmpty) detachedUnavailable = 'graph_not_empty';
+        }
+        if (options.detachedOwner && detachedHealth().state === 'unavailable') {
+          console.warn(`[argus-server] Detached mode unavailable: ${detachedUnavailable}`);
+        }
         if (transferOptions && workerAuthority) {
           if (options.detachedOwner && !validProtectedGraphLease(graphLease, graphLease.canonical)) throw Error('graph_transfer_authority_unavailable');
           transferHttp = createTransferHttp(transferOptions, workerAuthority, agentGraphService().store, graphLease);

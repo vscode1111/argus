@@ -22,15 +22,19 @@ function physical(file: string, links = 1n): string {
 
 // Provision the graph seal and its protection marker in the same transaction.
 // A missing ledger pin on a previously sealed v2 graph leaves streaming available.
-export function bindDetachedOwner(lease: GraphRuntimeLease): () => void {
+export function bindDetachedOwner(lease: GraphRuntimeLease): { release: () => void; graphNotEmpty: boolean } {
   if (owner) throw Error('detached_owner_unavailable');
   const file = lease.canonical;
   const anchor = file + '.owner-anchor';
   const ledger = file + '.detached.sqlite';
   let nextOwner: DetachedOwner | undefined;
+  let graphNotEmpty = false;
   lease.protect((graph, lockFile) => {
     const sealed = graph.prepare("SELECT 1 FROM sqlite_schema WHERE name='detached_owner'").get();
-    if (!sealed && graph.prepare("SELECT 1 FROM sqlite_schema WHERE name <> 'graph_runtime_mode'").get()) return false;
+    if (!sealed && graph.prepare("SELECT 1 FROM sqlite_schema WHERE name <> 'graph_runtime_mode'").get()) {
+      graphNotEmpty = true;
+      return false;
+    }
     if (!lockFile) throw Error('detached_owner_unavailable');
     const identity = physical(file);
     // The anchor is ONLY stat'ed, never opened as SQLite. It proves that this
@@ -72,5 +76,5 @@ export function bindDetachedOwner(lease: GraphRuntimeLease): () => void {
   if (nextOwner?.receipts && !nextOwner.receipts.recoverAtStartup()) nextOwner.receipts = undefined;
   nextOwner?.receipts?.enableIdle();
   owner = nextOwner;
-  return () => { owner = undefined; };
+  return { release: () => { owner = undefined; }, graphNotEmpty };
 }
