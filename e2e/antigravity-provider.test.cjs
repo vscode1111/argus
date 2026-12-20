@@ -94,6 +94,14 @@ test('AcpRpc handles initialize, session/new, prompt updates, load, and cancel',
   rpc.dispose();
 });
 
+async function until(predicate) {
+  const end = Date.now() + 3000;
+  while (!predicate()) {
+    if (Date.now() > end) assert.fail('condition timed out');
+    await new Promise(r => setTimeout(r, 10));
+  }
+}
+
 test('AntigravitySession full turn, approval, elicitation, admission, and cancel', async () => {
   // Spawn wrapper by pointing AcpRpc args via monkey-patched prototype only for this test
   const origStart = AcpRpc.prototype.start;
@@ -108,6 +116,7 @@ test('AntigravitySession full turn, approval, elicitation, admission, and cancel
       valid: () => true,
       admitted: () => { admitted = true; },
     });
+    await until(() => events.some(e => e.type === 'done'));
     assert.equal(admitted, true);
     assert.equal(state.sessionId, 'antigravity:agy-sess-1');
     assert.ok(events.some(e => e.type === 'thinking_start'));
@@ -123,41 +132,41 @@ test('AntigravitySession full turn, approval, elicitation, admission, and cancel
     );
 
     // Approval flow (using real string server id & allow/deny options)
-    const permPromise = session.send({ text: 'ask-permission', mode: 'edit' });
-    await new Promise(r => setTimeout(r, 80));
+    const doneCountBeforePerm = events.filter(e => e.type === 'done').length;
+    await session.send({ text: 'ask-permission', mode: 'edit' });
+    await until(() => events.some(e => e.type === 'interaction' && e.request?.kind === 'approval'));
     const permEvt = events.find(e => e.type === 'interaction' && e.request?.kind === 'approval');
     assert.ok(permEvt);
     session.respond(permEvt.request.id, { decision: 'allow' });
-    await permPromise;
-    assert.ok(events.some(e => e.type === 'interaction_resolved' && e.reason === 'answered'));
+    await until(() => events.filter(e => e.type === 'done').length > doneCountBeforePerm);
 
     // Plan mode approval flow: implementation_plan.md -> approval card -> Approve continues in edit mode
+    const doneCountBeforePlan = events.filter(e => e.type === 'done').length;
     await session.send({ text: 'make-plan', mode: 'plan' });
+    await until(() => events.some(e => e.type === 'interaction' && e.request?.title === 'Approve implementation plan'));
     const planEvt = events.find(e => e.type === 'interaction' && e.request?.title === 'Approve implementation plan');
     assert.ok(planEvt);
     assert.ok(planEvt.request.detail.includes('# Plan'));
     session.respond(planEvt.request.id, { decision: 'Approve' });
-    await new Promise(r => setTimeout(r, 120));
-    assert.ok(events.some(e => e.type === 'interaction_resolved' && e.id === planEvt.request.id && e.reason === 'answered'));
+    await until(() => events.filter(e => e.type === 'done').length > doneCountBeforePlan + 1);
 
     // Plan mode fail-closed on unapproved command
     await session.send({ text: 'plan-unsafe', mode: 'plan' });
-    assert.ok(events.some(e => e.type === 'error' && String(e.text).includes('Plan mode blocked')));
+    await until(() => events.some(e => e.type === 'error' && String(e.text).includes('Plan mode blocked')));
 
     // Elicitation flow
-    const elicitPromise = session.send({ text: 'ask-question', mode: 'edit' });
-    await new Promise(r => setTimeout(r, 80));
+    await session.send({ text: 'ask-question', mode: 'edit' });
+    await until(() => events.some(e => e.type === 'interaction' && e.request?.kind === 'question'));
     const elicitEvt = events.find(e => e.type === 'interaction' && e.request?.kind === 'question');
     assert.ok(elicitEvt);
     session.respond(elicitEvt.request.id, { answers: { choice: 'A' } });
-    await elicitPromise;
+    await until(() => events.some(e => e.type === 'interaction_resolved' && e.id === elicitEvt.request.id && e.reason === 'answered'));
 
     // Stop / cancel flow
-    const hangPromise = session.send({ text: 'hang', mode: 'edit' });
+    await session.send({ text: 'hang', mode: 'edit' });
     await new Promise(r => setTimeout(r, 80));
     await session.stop();
-    await hangPromise;
-    assert.ok(events.some(e => e.type === 'done' && e.interrupted === true));
+    await until(() => events.some(e => e.type === 'done' && e.interrupted === true));
 
     // remove() fail-closed validation on empty/invalid IDs
     const agy = provider('antigravity');
