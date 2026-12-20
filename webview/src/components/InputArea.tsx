@@ -59,6 +59,13 @@ const CLAUDE_MODES = [
   { value: 'plan', label: 'Plan', description: 'Read files and propose changes without editing them.' },
   { value: 'full-access', label: 'Full', description: 'Bypass Claude permission prompts for tool use.' },
 ] as const;
+const ANTIGRAVITY_MODES = [
+  { value: 'edit', label: 'Edit', description: 'Auto-approve workspace edits; ask before other actions.' },
+  { value: 'plan', label: 'Plan', description: 'Create an implementation plan and wait for approval.' },
+  { value: 'full-access', label: 'Full', description: 'Auto-approve all tool permission requests.' },
+] as const;
+const PROVIDER_MODES = { codex: CODEX_MODES, claude: CLAUDE_MODES, antigravity: ANTIGRAVITY_MODES } as const;
+const PROVIDER_NAMES: Record<string, string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 
 /** Up-one-level arrow for the picker's ".." row, matching FolderList's up affordance. */
 function UpIcon() {
@@ -716,8 +723,8 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
     }
   }
 
-  const modes = providerId === 'codex' ? CODEX_MODES : CLAUDE_MODES;
-  const providerName = providerId === 'codex' ? 'Codex' : 'Claude';
+  const modes = PROVIDER_MODES[providerId as keyof typeof PROVIDER_MODES] ?? CLAUDE_MODES;
+  const providerName = PROVIDER_NAMES[providerId] ?? 'Claude';
 
   return (
     <div className={styles.inputArea} ref={inputAreaRef}>

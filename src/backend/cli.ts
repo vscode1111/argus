@@ -11,6 +11,8 @@ export const CLAUDE_IMAGE_WIN = 'claude.exe';
 export const CLAUDE_PROC_POSIX = 'claude';
 export const CODEX_IMAGE_WIN = 'codex.exe';
 export const CODEX_PROC_POSIX = 'codex';
+export const ANTIGRAVITY_IMAGE_WIN = 'agy.exe';
+export const ANTIGRAVITY_PROC_POSIX = 'agy';
 
 let resolvedClaudeBin: string | null = null;
 export function resolveClaudeBin(): string {

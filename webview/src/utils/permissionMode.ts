@@ -1,7 +1,13 @@
 export type Mode = 'plan' | 'edit' | 'full-access';
 
+const MODE_KEYS: Record<string, string> = {
+  codex: 'argus.codexPermissionMode',
+  claude: 'argus.claudePermissionMode',
+  antigravity: 'argus.antigravityPermissionMode',
+};
+
 export function permissionModeKey(providerId: string): string {
-  return providerId === 'codex' ? 'argus.codexPermissionMode' : 'argus.claudePermissionMode';
+  return MODE_KEYS[providerId] ?? `argus.${providerId}PermissionMode`;
 }
 
 export function savedMode(providerId: string): Mode {

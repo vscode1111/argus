@@ -33,5 +33,25 @@ export function ProviderIcon({ providerId, label = false, active = false, size =
       title={title ?? (active ? 'Working now' : undefined)}
     />;
   }
+  if (providerId === 'antigravity') {
+    return <svg
+      className={[styles.icon, className].filter(Boolean).join(' ')}
+      data-provider-icon={providerId}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      role={label ? 'img' : undefined}
+      aria-label={label ? active ? 'Antigravity, working now' : 'Antigravity' : undefined}
+      aria-hidden={label ? undefined : true}
+      title={title ?? (active ? 'Working now' : undefined)}
+    >
+      <path d="M12 3l7 16-7-4-7 4 7-16z" />
+    </svg>;
+  }
   return null;
 }

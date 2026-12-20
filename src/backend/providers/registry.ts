@@ -2,6 +2,7 @@ import type { AgentProvider, AgentSession } from './types';
 import type { SessionState } from '../sessionState';
 import { claudeProvider, createClaudeSession } from './claude';
 import { codexProvider, CodexSession } from './codex';
+import { antigravityProvider } from './antigravity';
 import { saveSession, sessionRecord, selectionFor } from './store';
 import type { SuperRuntimeOwnership } from '../superRuntimeOwnership';
 import type { CodexOwnershipBinding } from './rpc';
@@ -9,7 +10,7 @@ import type { CodexOwnershipBinding } from './rpc';
 let registry: Map<string, AgentProvider> | undefined;
 function providerRegistry(): Map<string, AgentProvider> {
   // Provider modules can reach graph validation while their exports are still initializing.
-  return registry ??= new Map([claudeProvider, codexProvider].map(p => [p.descriptor.id, p]));
+  return registry ??= new Map([claudeProvider, codexProvider, antigravityProvider].map(p => [p.descriptor.id, p]));
 }
 let runtimeOwnership: SuperRuntimeOwnership | undefined;
 const ownedRuntimes = new WeakMap<SessionState, { binding: CodexOwnershipBinding; runtime: AgentSession }>();
