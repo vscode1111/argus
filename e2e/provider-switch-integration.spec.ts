@@ -17,9 +17,9 @@ test('provider switch, real reply and reload preserve the conversation', { tag: 
     const picker = page.getByRole('button', { name: 'Provider', exact: true });
     await picker.click();
     const options = page.getByRole('listbox', { name: 'Providers' }).getByRole('option');
-    await expect(options).toHaveCount(2);
-    await expect(options.locator('[data-provider-icon]')).toHaveCount(2);
-    const alternative = page.getByRole('listbox', { name: 'Providers' }).getByRole('option', { selected: false });
+    await expect(options).toHaveCount(3);
+    await expect(options.locator('[data-provider-icon]')).toHaveCount(3);
+    const alternative = page.getByRole('listbox', { name: 'Providers' }).getByRole('option', { name: 'Codex' });
     const alternativeLabel = await alternative.textContent();
     await alternative.click();
     await expect(picker).toContainText(alternativeLabel!);

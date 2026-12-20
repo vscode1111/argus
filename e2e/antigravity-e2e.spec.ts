@@ -7,6 +7,14 @@ import { waitForApp } from './helpers';
 const fixture = path.resolve(__dirname, 'fixtures', 'antigravity-acp-server.cjs');
 
 async function startIsolatedBackend(tempDir: string) {
+  const prevEnv = {
+    ARGUS_CONFIG: process.env.ARGUS_CONFIG,
+    ARGUS_AUTH_FILE: process.env.ARGUS_AUTH_FILE,
+    ARGUS_STATS_FILE: process.env.ARGUS_STATS_FILE,
+    ARGUS_DAEMON_FILE: process.env.ARGUS_DAEMON_FILE,
+    ARGUS_USAGE_POLL: process.env.ARGUS_USAGE_POLL,
+    ARGUS_AGY_BIN: process.env.ARGUS_AGY_BIN,
+  };
   process.env.ARGUS_CONFIG = path.join(tempDir, 'argus.json');
   process.env.ARGUS_AUTH_FILE = path.join(tempDir, 'auth.json');
   process.env.ARGUS_STATS_FILE = path.join(tempDir, 'stats.jsonl');
@@ -38,6 +46,11 @@ async function startIsolatedBackend(tempDir: string) {
     nonce: server.nonce,
     close: async () => {
       AcpRpc.prototype.start = origStart;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      try { require('../out/backend/channel').destroyChannel(path.join(tempDir, 'workspace')); } catch {}
       server.close();
     },
   };

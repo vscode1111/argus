@@ -60,7 +60,7 @@ test('a rename from another client updates the open session header', { tag: ['@s
     await expect(openDialog.locator(`[data-session-id="${sessionId}"]`)).toContainText('Updated conversation');
   } finally {
     ws?.close();
-    fs.rmSync(transcript, { force: true });
-    fs.rmSync(workspace, { recursive: true, force: true });
+    try { fs.rmSync(transcript, { force: true, maxRetries: 15, retryDelay: 100 }); } catch {}
+    try { fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }); } catch {}
   }
 });

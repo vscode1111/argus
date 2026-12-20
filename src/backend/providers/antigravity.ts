@@ -22,7 +22,7 @@ const execFileAsync = promisify(execFile);
 function execAgy(args: string[]) {
   const bin = resolveAntigravityBinary();
   const shell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
-  return execFileAsync(bin, args, { timeout: 15_000, windowsHide: true, shell });
+  return execFileAsync(bin, args, { timeout: 30_000, windowsHide: true, shell });
 }
 
 const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'];

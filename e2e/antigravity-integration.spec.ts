@@ -10,6 +10,13 @@ test('antigravity live integration: session create, reply, approval, and clean e
   const wsDir = path.join(tempDir, 'workspace');
   fs.mkdirSync(wsDir, { recursive: true });
 
+  const prevEnv = {
+    ARGUS_CONFIG: process.env.ARGUS_CONFIG,
+    ARGUS_AUTH_FILE: process.env.ARGUS_AUTH_FILE,
+    ARGUS_STATS_FILE: process.env.ARGUS_STATS_FILE,
+    ARGUS_DAEMON_FILE: process.env.ARGUS_DAEMON_FILE,
+    ARGUS_USAGE_POLL: process.env.ARGUS_USAGE_POLL,
+  };
   process.env.ARGUS_CONFIG = path.join(tempDir, 'argus.json');
   process.env.ARGUS_AUTH_FILE = path.join(tempDir, 'auth.json');
   process.env.ARGUS_STATS_FILE = path.join(tempDir, 'stats.jsonl');
@@ -32,7 +39,7 @@ test('antigravity live integration: session create, reply, approval, and clean e
     await dialog.getByRole('button', { name: 'Provider' }).click();
     await dialog.getByRole('option', { name: 'Antigravity' }).click();
     await dialog.getByRole('button', { name: 'Models', exact: true }).click();
-    await expect(dialog.getByText('Gemini Hydrogen (Low)')).toBeVisible({ timeout: 15_000 });
+    await expect(dialog.getByText('Gemini Hydrogen (Low)')).toBeVisible({ timeout: 25_000 });
     await dialog.getByText('Gemini Hydrogen (Low)').click();
     await dialog.getByRole('button', { name: 'Close' }).click();
 
@@ -59,6 +66,11 @@ test('antigravity live integration: session create, reply, approval, and clean e
     await expect(page.getByRole('button', { name: 'Decline' })).toHaveCount(0, { timeout: 15_000 });
     await expect(composer).toBeEnabled({ timeout: 20_000 });
   } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    try { require('../out/backend/channel').destroyChannel(wsDir); } catch {}
     server.close();
     const bin = resolveAntigravityBinary();
     for (const sid of createdSessionIds) {

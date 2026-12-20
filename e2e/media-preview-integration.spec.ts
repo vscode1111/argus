@@ -94,7 +94,7 @@ test.beforeAll(() => {
 });
 
 test.afterAll(() => {
-  fs.rmSync(workspace, { recursive: true, force: true });
+  try { fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }); } catch {}
 });
 
 async function getNonce(): Promise<string> {

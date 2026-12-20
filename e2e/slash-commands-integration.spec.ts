@@ -13,7 +13,8 @@ test.describe('slash commands (integration)', () => {
   const priorHome = process.env[homeVariable];
   const priorUsagePoll = process.env.ARGUS_USAGE_POLL;
 
-  test.beforeAll(async () => {
+  test.beforeAll(async ({ browser }) => {
+    void browser;
     fixtureHome = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-slash-home-'));
     const commands = path.join(fixtureHome, '.claude', 'commands');
     const skill = path.join(fixtureHome, '.claude', 'skills', 'quality-check');
@@ -34,7 +35,9 @@ test.describe('slash commands (integration)', () => {
     server?.close();
     if (priorHome === undefined) delete process.env[homeVariable]; else process.env[homeVariable] = priorHome;
     if (priorUsagePoll === undefined) delete process.env.ARGUS_USAGE_POLL; else process.env.ARGUS_USAGE_POLL = priorUsagePoll;
-    if (fixtureHome) fs.rmSync(fixtureHome, { recursive: true, force: true });
+    if (fixtureHome) {
+      try { fs.rmSync(fixtureHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+    }
   });
 
   test.beforeEach(async ({ page }) => {
@@ -56,7 +59,10 @@ test.describe('slash commands (integration)', () => {
   });
 
   test.afterEach(() => {
-    if (workspace) fs.rmSync(workspace, { recursive: true, force: true });
+    try { (require('../out/backend/channel') as { destroyChannel?: (dir: string) => void }).destroyChannel?.(workspace); } catch {}
+    if (workspace) {
+      try { fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+    }
   });
 
   test('typing "/" loads real skills from server', { tag: ["@claude"] }, async ({ page }) => {
