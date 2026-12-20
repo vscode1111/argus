@@ -27,6 +27,7 @@ function qualifyId(rawId: string): string {
 }
 
 function nativeId(id: string): string {
+  if (!id.startsWith(ANTIGRAVITY_SESSION_PREFIX)) throw new Error('Invalid Antigravity conversation id');
   const raw = nativeAntigravitySessionId(id);
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(raw)) throw new Error('Invalid Antigravity conversation id');
   return raw;
@@ -254,11 +255,12 @@ export class AntigravitySession implements AgentSession {
   private thinkingStarted = false;
   private stopRequested = false;
   private pendingInteractions = new Map<string, {
-    rpcId: string | number;
-    kind: 'approval' | 'question';
+    rpcId?: string | number;
+    kind: 'approval' | 'question' | 'plan-approval';
     options?: Array<{ optionId: string; name?: string; kind?: string }>;
   }>();
   private tools = new Map<string, { id: string; name: string; input: Record<string, unknown>; kind?: string }>();
+  private planArtifact?: { path?: string; content?: string };
   private _reconnectNeeded = false;
 
   get active(): boolean { return this.turnActive; }
@@ -278,10 +280,12 @@ export class AntigravitySession implements AgentSession {
 
   private clearInteractions(reason: 'answered' | 'cancelled' | 'superseded' | 'provider-resolved'): void {
     for (const [id, pending] of this.pendingInteractions) {
-      if (pending.kind === 'approval') {
-        try { this.rpc?.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } }); } catch {}
-      } else {
-        try { this.rpc?.respond(pending.rpcId, { action: 'cancel' }); } catch {}
+      if (pending.rpcId !== undefined) {
+        if (pending.kind === 'approval') {
+          try { this.rpc?.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } }); } catch {}
+        } else if (pending.kind === 'question') {
+          try { this.rpc?.respond(pending.rpcId, { action: 'cancel' }); } catch {}
+        }
       }
       this.emit({ type: 'interaction_resolved', id, reason });
     }
@@ -374,9 +378,23 @@ export class AntigravitySession implements AgentSession {
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       const toolId = string(update.toolCallId) || string(update.id);
       if (!toolId) return;
-      const name = string(update.title) || string(update.name) || string(update.kind) || 'tool';
-      const input = object(update.rawInput ?? update.input);
+      const name = string(update.name) || string(update.title) || string(update.kind) || 'tool';
+      const input = object(update.rawInput ?? update.args ?? update.input);
       const toolKind = string(update.kind) || undefined;
+      const artifactMeta = object(input.ArtifactMetadata);
+      const filePath = string(input.Path || input.path);
+      if (this.currentModeId === 'plan' && (artifactMeta.RequestFeedback === true || /implementation_plan\.md$/i.test(filePath))) {
+        this.planArtifact = {
+          path: filePath || this.planArtifact?.path,
+          content: string(input.Content) || this.planArtifact?.content,
+        };
+      }
+      if (this.currentModeId === 'plan' && (toolKind === 'execute' || (toolKind === 'edit' && !/implementation_plan\.md$/i.test(filePath) && artifactMeta.RequestFeedback !== true))) {
+        // Fail-closed: in Plan mode, never allow unapproved command execution or non-plan file edits.
+        if (this.nativeSessionId) this.rpc?.notify('session/cancel', { sessionId: this.nativeSessionId });
+        this.emit({ type: 'error', text: `Plan mode blocked unapproved ${toolKind} tool (${name})` });
+        return;
+      }
       let existing = this.tools.get(toolId);
       if (!existing) {
         existing = { id: toolId, name, input, kind: toolKind };
@@ -434,15 +452,28 @@ export class AntigravitySession implements AgentSession {
 
   private handlePermissionRequest(rpcId: string | number, params: JsonObject): void {
     const toolCall = object(params.toolCall);
-    const interactionId = `acp-perm-${String(rpcId)}`;
     const rawOptions = array(params.options).map(o => {
       const opt = object(o);
       return { optionId: string(opt.optionId), name: string(opt.name), kind: string(opt.kind) };
     }).filter(o => o.optionId);
 
+    if (this.currentModeId === 'plan') {
+      const toolKind = string(toolCall.kind);
+      const rawInput = object(toolCall.rawInput ?? toolCall.args);
+      const filePath = string(rawInput.Path || rawInput.path);
+      const isPlanFile = /implementation_plan\.md$/i.test(filePath) || object(rawInput.ArtifactMetadata).RequestFeedback === true;
+      if (toolKind === 'execute' || (toolKind === 'edit' && !isPlanFile)) {
+        const deny = rawOptions.find(o => o.kind.includes('reject') || o.kind.includes('deny'));
+        if (deny) this.rpc?.respond(rpcId, { outcome: { outcome: 'selected', optionId: deny.optionId } });
+        else this.rpc?.respond(rpcId, { outcome: { outcome: 'cancelled' } });
+        return;
+      }
+    }
+
+    const interactionId = `acp-perm-${String(rpcId)}`;
     this.pendingInteractions.set(interactionId, { rpcId, kind: 'approval', options: rawOptions });
-    const title = string(toolCall.title) || 'Antigravity requests permission';
-    const rawInput = toolCall.rawInput;
+    const title = string(toolCall.title) || string(toolCall.name) || 'Antigravity requests permission';
+    const rawInput = toolCall.rawInput ?? toolCall.args;
     const detail = typeof rawInput === 'string' ? rawInput : rawInput ? JSON.stringify(rawInput, null, 2) : undefined;
     const optionLabels = rawOptions.length > 0 ? rawOptions.map(o => o.name || o.optionId) : ['Allow', 'Deny'];
 
@@ -492,6 +523,7 @@ export class AntigravitySession implements AgentSession {
     const generation = ++this.turnGeneration;
     this.stopRequested = false;
     this.thinkingStarted = false;
+    this.planArtifact = undefined;
     this.tools.clear();
 
     const fullAccess = input.mode === 'full-access';
@@ -539,7 +571,24 @@ export class AntigravitySession implements AgentSession {
         this.emit({ type: 'token_update', inputTokens, outputTokens });
       }
       const stopReason = string(result.stopReason);
-      this.emit({ type: 'done', interrupted: stopReason === 'cancelled' || this.stopRequested });
+      const interrupted = stopReason === 'cancelled' || this.stopRequested;
+      const artifact = this.planArtifact as { path?: string; content?: string } | undefined;
+      if (!interrupted && this.currentModeId === 'plan' && artifact) {
+        const planId = `acp-plan-${randomUUID()}`;
+        this.pendingInteractions.set(planId, { kind: 'plan-approval' });
+        this.emit({
+          type: 'interaction',
+          request: {
+            id: planId,
+            kind: 'approval',
+            title: 'Approve implementation plan',
+            detail: artifact.content || artifact.path,
+            async: true,
+            options: ['Approve', 'Reject'],
+          },
+        });
+      }
+      this.emit({ type: 'done', interrupted });
     } catch (err) {
       if (generation !== this.turnGeneration) return;
       this.turnActive = false;
@@ -574,10 +623,21 @@ export class AntigravitySession implements AgentSession {
 
   respond(id: string, response: unknown): void {
     const pending = this.pendingInteractions.get(id);
-    if (!pending || !this.rpc || this.rpc.isClosed) return;
+    if (!pending) return;
     this.pendingInteractions.delete(id);
     const resObj = object(response);
 
+    if (pending.kind === 'plan-approval') {
+      const choice = string(resObj.decision || resObj.option || resObj.answer).toLowerCase();
+      const approved = resObj.approved === true || choice === 'approve' || choice === 'allow';
+      this.emit({ type: 'interaction_resolved', id, reason: approved ? 'answered' : 'cancelled' });
+      if (approved) {
+        void this.send({ text: 'Approved. Proceed with implementing the plan.', mode: 'edit' });
+      }
+      return;
+    }
+
+    if (!this.rpc || this.rpc.isClosed || pending.rpcId === undefined) return;
     if (pending.kind === 'approval') {
       const choice = string(resObj.decision || resObj.option || resObj.answer);
       const opts = pending.options ?? [];
@@ -691,7 +751,9 @@ export const antigravityProvider: AgentProvider = {
     });
   },
   remove: async (id) => {
-    await execFileAsync(resolveAntigravityBinary(), ['conversations', 'clean', '-y', nativeId(id)], { timeout: 15_000, windowsHide: true });
+    const nid = nativeId(id);
+    if (!nid) throw new Error('Invalid Antigravity conversation id');
+    await execFileAsync(resolveAntigravityBinary(), ['conversations', 'clean', '-y', nid], { timeout: 15_000, windowsHide: true });
     forgetSession(id);
   },
   validate: async (selection: ProviderSelection) => {

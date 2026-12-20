@@ -97,7 +97,11 @@ export class AcpRpc {
 
     const result = await this.request('initialize', {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        elicitation: { form: {} },
+      },
       clientInfo: { name: 'argus', version: readServerVersion() || '0.0.0' },
     });
     this.capabilities = object(result.agentCapabilities);

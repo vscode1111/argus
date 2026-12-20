@@ -111,7 +111,7 @@ test('AntigravitySession full turn, approval, elicitation, admission, and cancel
     assert.equal(admitted, true);
     assert.equal(state.sessionId, 'antigravity:agy-sess-1');
     assert.ok(events.some(e => e.type === 'thinking_start'));
-    assert.ok(events.some(e => e.type === 'text_chunk' && e.text === 'Hello from Antigravity'));
+    assert.ok(events.some(e => e.type === 'text_chunk' && e.text === 'Hello from Antigravity (accept-edits)'));
     assert.ok(events.some(e => e.type === 'tool_end' && e.call.result === 'ok'));
     assert.ok(events.some(e => e.type === 'contextUsage' && e.percent === 1));
     assert.ok(events.some(e => e.type === 'done' && !e.interrupted));
@@ -122,14 +122,27 @@ test('AntigravitySession full turn, approval, elicitation, admission, and cancel
       AdmissionCancelled,
     );
 
-    // Approval flow
+    // Approval flow (using real string server id & allow/deny options)
     const permPromise = session.send({ text: 'ask-permission', mode: 'edit' });
     await new Promise(r => setTimeout(r, 80));
     const permEvt = events.find(e => e.type === 'interaction' && e.request?.kind === 'approval');
     assert.ok(permEvt);
-    session.respond(permEvt.request.id, { decision: 'allow-once' });
+    session.respond(permEvt.request.id, { decision: 'allow' });
     await permPromise;
     assert.ok(events.some(e => e.type === 'interaction_resolved' && e.reason === 'answered'));
+
+    // Plan mode approval flow: implementation_plan.md -> approval card -> Approve continues in edit mode
+    await session.send({ text: 'make-plan', mode: 'plan' });
+    const planEvt = events.find(e => e.type === 'interaction' && e.request?.title === 'Approve implementation plan');
+    assert.ok(planEvt);
+    assert.ok(planEvt.request.detail.includes('# Plan'));
+    session.respond(planEvt.request.id, { decision: 'Approve' });
+    await new Promise(r => setTimeout(r, 120));
+    assert.ok(events.some(e => e.type === 'interaction_resolved' && e.id === planEvt.request.id && e.reason === 'answered'));
+
+    // Plan mode fail-closed on unapproved command
+    await session.send({ text: 'plan-unsafe', mode: 'plan' });
+    assert.ok(events.some(e => e.type === 'error' && String(e.text).includes('Plan mode blocked')));
 
     // Elicitation flow
     const elicitPromise = session.send({ text: 'ask-question', mode: 'edit' });
@@ -145,6 +158,12 @@ test('AntigravitySession full turn, approval, elicitation, admission, and cancel
     await session.stop();
     await hangPromise;
     assert.ok(events.some(e => e.type === 'done' && e.interrupted === true));
+
+    // remove() fail-closed validation on empty/invalid IDs
+    const agy = provider('antigravity');
+    for (const badId of ['', 'antigravity:', 'antigravity:../bad', 'claude:123', '1234']) {
+      await assert.rejects(() => agy.remove(badId, dir), /Invalid Antigravity conversation id/);
+    }
   } finally {
     AcpRpc.prototype.start = origStart;
   }

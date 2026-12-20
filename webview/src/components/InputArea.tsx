@@ -60,9 +60,9 @@ const CLAUDE_MODES = [
   { value: 'full-access', label: 'Full', description: 'Bypass Claude permission prompts for tool use.' },
 ] as const;
 const ANTIGRAVITY_MODES = [
-  { value: 'edit', label: 'Edit', description: 'Auto-approve workspace edits; ask before other actions.' },
-  { value: 'plan', label: 'Plan', description: 'Create an implementation plan and wait for approval.' },
-  { value: 'full-access', label: 'Full', description: 'Auto-approve all tool permission requests.' },
+  { value: 'edit', label: 'Edit', description: 'Auto-approve workspace edits; ask before terminal commands.' },
+  { value: 'plan', label: 'Plan', description: 'Create an implementation plan and ask for approval before editing.' },
+  { value: 'full-access', label: 'Full', description: 'Auto-approve all tool permission requests without prompting.' },
 ] as const;
 const PROVIDER_MODES = { codex: CODEX_MODES, claude: CLAUDE_MODES, antigravity: ANTIGRAVITY_MODES } as const;
 const PROVIDER_NAMES: Record<string, string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
