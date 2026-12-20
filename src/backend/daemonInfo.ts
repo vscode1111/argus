@@ -13,21 +13,25 @@ const LEGACY_DAEMON_FILE = path.join(LEGACY_ARGUS_DIR, 'argus-daemon.json');
 const startupFile = DAEMON_FILE + '.startup-error';
 const startupReason = /^(?:graph_runtime_(?!busy$)|graph_schema_|detached_)[a-z_]+$/;
 
-export function writeDaemonStartupRefusal(attempt: string | undefined, reason: string): void {
+export function writeDaemonStartupRefusal(attempt: string | undefined, reason: string, launcherPid?: number): void {
   if (!attempt || !/^[a-f0-9-]{36}$/.test(attempt) || !startupReason.test(reason)) return;
   try {
     fs.mkdirSync(path.dirname(startupFile), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(startupFile, JSON.stringify({ attempt, pid: process.pid, reason }), { mode: 0o600 });
+    fs.writeFileSync(`${startupFile}.${attempt}`, JSON.stringify({ attempt, pid: process.pid, reason, launcherPid }), { mode: 0o600 });
   } catch { /* Startup must still refuse if the diagnostic file is unavailable. */ }
 }
 
 export function readDaemonStartupRefusal(attempt: string, pid: number | undefined): string | undefined {
-  try {
-    const record = JSON.parse(fs.readFileSync(startupFile, 'utf8'));
-    if (record.attempt === attempt && record.pid === pid && typeof record.reason === 'string' && startupReason.test(record.reason)) {
-      return record.reason;
-    }
-  } catch { /* An older daemon, or a different startup attempt. */ }
+  if (!/^[a-f0-9-]{36}$/.test(attempt)) return;
+  for (const file of [`${startupFile}.${attempt}`, startupFile]) {
+    try {
+      const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (record.attempt === attempt && record.pid === pid && typeof record.reason === 'string' && startupReason.test(record.reason)) {
+        try { fs.unlinkSync(file); } catch { /* Best-effort diagnostic cleanup. */ }
+        return record.reason;
+      }
+    } catch { /* An older daemon, or a different startup attempt. */ }
+  }
 }
 
 /** Path the registration is read from right now (current file, else the legacy one). */
@@ -63,6 +67,22 @@ export function readDaemonInfo(): DaemonInfo | undefined {
 export function writeDaemonInfo(info: DaemonInfo): void {
   fs.mkdirSync(path.dirname(DAEMON_FILE), { recursive: true, mode: 0o700 });
   fs.writeFileSync(DAEMON_FILE, JSON.stringify(info, null, 2) + '\n', { mode: 0o600 });
+  try { fs.unlinkSync(startupFile); } catch { /* No legacy diagnostic to clean up. */ }
+  try {
+    const prefix = path.basename(startupFile) + '.';
+    for (const name of fs.readdirSync(path.dirname(startupFile))) {
+      if (!name.startsWith(prefix) || !/^[a-f0-9-]{36}$/.test(name.slice(prefix.length))) continue;
+      const file = path.join(path.dirname(startupFile), name);
+      try {
+        const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!Number.isSafeInteger(record.launcherPid) || record.launcherPid <= 0) continue;
+        try { process.kill(record.launcherPid, 0); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ESRCH') fs.unlinkSync(file);
+        }
+      } catch { /* An unreadable or changing diagnostic is left for its reader. */ }
+    }
+  } catch { /* Registration must not fail because diagnostic cleanup failed. */ }
 }
 
 // Remove the discovery file. Pass `onlyIfPid` to make the removal ownership-aware:

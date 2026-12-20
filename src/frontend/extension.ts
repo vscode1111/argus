@@ -77,7 +77,8 @@ function spawnDaemon(extensionPath: string, force: boolean): void {
     // ARGUS_DAEMON_FORCE_START so a restart's replacement skips the single-instance
     // guard and retries the port while the old one releases it.
     const attempt = randomUUID();
-    const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1', ARGUS_DAEMON_STARTUP_ATTEMPT: attempt };
+    const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1', ARGUS_DAEMON_STARTUP_ATTEMPT: attempt,
+      ARGUS_DAEMON_STARTUP_LAUNCHER: String(process.pid) };
     if (force) env.ARGUS_DAEMON_FORCE_START = '1';
     const child = spawn(process.execPath, [daemonJs], {
       cwd: extensionPath,

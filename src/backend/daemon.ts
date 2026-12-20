@@ -75,6 +75,8 @@ const FORCE_START = process.env.ARGUS_DAEMON_FORCE_START === '1';
 delete process.env.ARGUS_DAEMON_FORCE_START;
 const startupAttempt = process.env.ARGUS_DAEMON_STARTUP_ATTEMPT;
 delete process.env.ARGUS_DAEMON_STARTUP_ATTEMPT;
+const startupLauncher = Number(process.env.ARGUS_DAEMON_STARTUP_LAUNCHER);
+delete process.env.ARGUS_DAEMON_STARTUP_LAUNCHER;
 
 
 // One client's bad message must not take the whole machine's Argus down with it. This
@@ -271,7 +273,7 @@ async function listen(attempt = 0): Promise<void> {
       }
       console.error(`[argus-daemon] port ${PORT} already in use; ${hint} Exiting.`);
     } else {
-      writeDaemonStartupRefusal(startupAttempt, e.message);
+      writeDaemonStartupRefusal(startupAttempt, e.message, startupLauncher);
       console.error('[argus-daemon] failed to start:', e);
     }
     process.exit(1);

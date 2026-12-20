@@ -92,6 +92,59 @@ async function fixture(t, parent = os.tmpdir()) {
   return { root, graph, registration, config, port, env, settings, launch, stop, health, adoptedPids, cleanup };
 }
 
+test('daemon startup recovers a frozen journal only when the interlock is enabled', async t => {
+  const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
+  const enabled = await fixture(t);
+  const dbPath = path.join(enabled.root, 'hub-interlock.sqlite');
+  enabled.settings({ hubInterlock: true });
+  const store = new HubInterlockStore(dbPath);
+  const identity = 'codex:startup-recovery';
+  store.recordFirst(identity, 'plain');
+  store.beginTransition(identity, 'adopt', 'startup-adopt', 'scub111g');
+  store.resolveTransition(identity, 'startup-adopt', 'commit', {
+    bindingGeneration: 1,
+    selection: { providerId: 'codex', model: 'test', effort: 'medium', thinking: true },
+    mode: 'edit',
+  });
+  store.setCompanyMode('scub111g', 'frozen', 1);
+  store.reserve('startup-recovery', identity, 'digest', { pid: process.pid, instance: 'fixture' });
+  store.markUnknown('startup-recovery');
+  const preload = path.join(enabled.root, 'hub-double.cjs');
+  fs.writeFileSync(preload, `
+    const Module = require('node:module');
+    console.warn = (...args) => process.stderr.write(args.join(' ') + '\\n');
+    const load = Module._load;
+    Module._load = function(request, parent, main) {
+      const value = load.apply(this, arguments);
+      if (request === './hubService') {
+        value.hubDataDir = () => process.env.ARGUS_TEST_RUNTIME_HOME;
+        value.serviceHub = () => ({
+          lookup: async operationKey => ({ operationKey, state: 'unknown-key' }),
+          report: async () => {},
+          admit: async () => { require('node:fs').writeFileSync(require('node:path').join(process.env.ARGUS_TEST_RUNTIME_HOME, 'unexpected-admission'), ''); },
+        });
+      }
+      return value;
+    };
+  `);
+  const child = enabled.launch({ NODE_OPTIONS: `--require="${preload.replaceAll('\\', '/')}"` });
+  try {
+    await enabled.health(child.pid);
+    await until(() => store.journal('startup-recovery').state === 'acknowledged');
+  } catch (error) {
+    t.diagnostic(child.diagnostics);
+    throw error;
+  }
+  assert.equal(store.usedUnits(), 0);
+  assert.equal(fs.existsSync(path.join(enabled.root, 'unexpected-admission')), false);
+
+  const disabled = await fixture(t);
+  disabled.settings({ hubInterlock: false });
+  const offChild = disabled.launch();
+  await disabled.health(offChild.pid);
+  assert.equal(fs.existsSync(path.join(disabled.root, 'hub-interlock.sqlite')), false);
+});
+
 test('personal config seals a fresh graph and a restart needs no detached environment flags', async t => {
   const f = await fixture(t);
   f.settings({ detachedMode: true });
@@ -178,6 +231,110 @@ async function ownerCommand(f, key, ...args) {
   assert.ok(stdout, stderr);
   return { ...JSON.parse(stdout), exitCode: code };
 }
+
+test('frozen copied admission drains through a daemon restart before owner release', async t => {
+  const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
+  const { DetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  const f = await fixture(t);
+  f.settings({ detachedMode: true, hubInterlock: true });
+  const ownerKey = randomBytes(32).toString('hex');
+  const sessionId = 'codex:frozen-rollback-worker';
+  const operationId = 'frozen-rollback-operation';
+  const opKey = 'op:frozen-rollback-operation';
+  const turnId = 'frozen-rollback-turn';
+  const stateFile = path.join(f.root, 'hub-state');
+  const admissionFile = path.join(f.root, 'unexpected-admission');
+  const nativeFile = path.join(f.root, 'native-turn-starts');
+  const controlFile = path.join(f.root, 'native-recorder-control');
+  fs.writeFileSync(stateFile, 'admitted');
+  const preload = path.join(f.root, 'rollback-hub.cjs');
+  fs.writeFileSync(preload, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const Module = require('node:module');
+    require(${JSON.stringify(privateHome)});
+    const { AppServerRpc } = require(${JSON.stringify(path.join(out, 'backend/providers/rpc'))});
+    const write = AppServerRpc.prototype.write;
+    AppServerRpc.prototype.write = function(message, beforeWrite, afterWrite) {
+      return write.call(this, message, beforeWrite, () => {
+        if (message.method === 'turn/start') fs.appendFileSync(process.env.ARGUS_TEST_NATIVE_RECORD, 'turn/start\\n');
+        afterWrite?.();
+      });
+    };
+    const load = Module._load;
+    Module._load = function(request, parent, main) {
+      const value = load.apply(this, arguments);
+      if (request === './hubService') {
+        value.hubDataDir = () => process.env.ARGUS_TEST_RUNTIME_HOME;
+        value.serviceHub = () => ({
+          lookup: async operationKey => ({ operationKey, state: fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'),
+            nativeTurn: ${JSON.stringify(turnId)}, outcome: 'success', version: 3 }),
+          report: async () => {},
+          admit: async () => { fs.writeFileSync(${JSON.stringify(admissionFile)}, ''); },
+        });
+      }
+      if (request === './hubInterlock' && process.env.S3A_TEST_DISABLE_RECOVERY === '1') {
+        value.HubInterlock.prototype.recoverPilotAtStartup = async () => {};
+      }
+      return value;
+    };
+  `);
+  const control = require('node:child_process').execFileSync(process.execPath, ['--require', preload, '-e', `
+    const { AppServerRpc } = require(${JSON.stringify(path.join(out, 'backend/providers/rpc'))});
+    const rpc = new AppServerRpc('fixture');
+    rpc.proc = { stdin: { writable: true, write: frame => { process.stdout.write(frame); return true; } } };
+    rpc.write({ method: 'turn/start' });
+  `], { env: { ...f.env, ARGUS_TEST_NATIVE_RECORD: controlFile }, encoding: 'utf8' });
+  assert.equal(JSON.parse(control).method, 'turn/start');
+  assert.equal(fs.readFileSync(controlFile, 'utf8'), 'turn/start\n');
+  const options = { ARGUS_S3A_OWNER_KEY: ownerKey, ARGUS_TEST_NATIVE_RECORD: nativeFile,
+    NODE_OPTIONS: `--require="${preload.replaceAll('\\', '/')}"` };
+  let child = f.launch(options);
+  await f.health(child.pid);
+  const store = new HubInterlockStore(path.join(f.root, 'hub-interlock.sqlite'));
+  store.recordFirst(sessionId, 'plain');
+  store.beginTransition(sessionId, 'adopt', 'rollback-adopt', 'scub111g');
+  store.resolveTransition(sessionId, 'rollback-adopt', 'commit', {
+    bindingGeneration: 1,
+    selection: { providerId: 'codex', model: 'test', effort: 'medium', thinking: true },
+    mode: 'edit',
+  });
+  store.setCompanyMode('scub111g', 'hub', 1);
+  const ledgerPath = f.graph + '.detached.sqlite';
+  const db = new DatabaseSync(ledgerPath, { readOnly: true });
+  const ledgerId = db.prepare('SELECT id FROM detached_ledger').get().id;
+  db.close();
+  const legacy = new DetachedReceipts(ledgerPath, ledgerId, () => true);
+  store.reserve(opKey, sessionId, 'hub-digest', { pid: process.pid, instance: 'fixture' }, 'legacy-digest', undefined,
+    { operationId, binding: 'binding', revision: 1 });
+  store.recordExistingDisposition(opKey, { state: 'admitted', nativeTurn: turnId, version: 2 });
+  store.confirmLegacyFence(opKey, () => {
+    legacy.preserveHubReceipt({ operationId, status: 'admitted', turnId }, sessionId, 'binding', 1, 'legacy-digest');
+    return true;
+  });
+  assert.equal(legacy.lookup(operationId, 'binding').status, 'admitted');
+  assert.equal((await ownerCommand(f, ownerKey, 'freeze')).ok, true);
+  fs.writeFileSync(stateFile, 'terminal');
+  const refused = await ownerCommand(f, ownerKey, 'release', sessionId);
+  assert.equal(refused.code, 'hub_transition_outstanding');
+  assert.deepEqual(refused.outstanding, [{ operationKey: opKey, operationId, sessionId, state: 'reserved' }]);
+  const firstPid = child.pid;
+  await f.stop(child);
+  child = f.launch(options);
+  assert.notEqual(child.pid, firstPid);
+  await f.health(child.pid);
+  assert.equal(store.companyMode('scub111g').mode, 'frozen');
+  await until(() => legacy.lookup(operationId, 'binding').status === 'terminal');
+  assert.equal(fs.existsSync(nativeFile), false);
+  const terminal = legacy.lookup(operationId, 'binding');
+  assert.deepEqual([terminal.operationId, terminal.turnId, terminal.outcome], [operationId, turnId, 'success']);
+  const released = await ownerCommand(f, ownerKey, 'release', sessionId);
+  assert.equal(released.ok, true);
+  assert.equal(released.identity.state, 'plain');
+  assert.equal(store.usedUnits(), 0);
+  assert.equal(fs.existsSync(admissionFile), false);
+  assert.equal(fs.existsSync(nativeFile), false);
+});
 
 test('personal config supplies Hub discovery and owner status with no environment override', async t => {
   const f = await fixture(t);
@@ -809,8 +966,35 @@ test('compiled extension names a sealed graph refusal and both recovery options'
   const extension = path.join(out, 'frontend/extension.js');
   const notices = [];
   const spawned = [];
+  const refusals = [];
+  const startupOverlay = path.join(f.root, 'startup-source.cjs');
+  fs.writeFileSync(startupOverlay, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const ts = require(${JSON.stringify(path.join(__dirname, '../node_modules/typescript'))});
+    const load = require.extensions['.js'];
+    const files = new Map([
+      [${JSON.stringify(path.join(out, 'backend/daemon.js'))}, ${JSON.stringify(path.join(__dirname, '../src/backend/daemon.ts'))}],
+      [${JSON.stringify(path.join(out, 'backend/daemonInfo.js'))}, ${JSON.stringify(path.join(__dirname, '../src/backend/daemonInfo.ts'))}],
+    ]);
+    require.extensions['.js'] = (module, filename) => {
+      const sourceFile = files.get(filename);
+      if (!sourceFile) return load(module, filename);
+      let source = fs.readFileSync(sourceFile, 'utf8');
+      if (filename.endsWith(path.join('backend', 'daemon.js')) && process.env.S3A_TEST_DROP_DAEMON === '1') {
+        const original = 'writeDaemonStartupRefusal(startupAttempt, e.message, startupLauncher)';
+        if (!source.includes(original)) throw Error('daemon mutation target missing');
+        source = source.replace(original, 'writeDaemonStartupRefusal(startupAttempt, e.message)');
+      }
+      module._compile(ts.transpileModule(source, { compilerOptions: {
+        module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true,
+      } }).outputText, filename);
+    };
+  `);
   const originalDiscovery = process.env.ARGUS_DAEMON_FILE;
   process.env.ARGUS_DAEMON_FILE = f.registration;
+  const infoFilename = require.resolve(path.join(out, 'backend/daemonInfo'));
+  const previousInfo = require.cache[infoFilename];
   modules._load = function(name, parent, ...rest) {
     if (name === 'vscode') return { window: {
       createOutputChannel: () => ({ appendLine() {} }),
@@ -820,23 +1004,54 @@ test('compiled extension names a sealed graph refusal and both recovery options'
     return load.call(this, name, parent, ...rest);
   };
   cp.spawn = (command, args, options) => {
-    const proc = originalSpawn(command, ['--require', privateHome, ...args], { ...options, env: {
+    const attempt = options.env.ARGUS_DAEMON_STARTUP_ATTEMPT;
+    const refusalFile = `${f.registration}.startup-error.${attempt}`;
+    const proc = originalSpawn(command, ['--require', privateHome, '--require', startupOverlay, ...args], { ...options, env: {
       ...f.env, ARGUS_DAEMON_STARTUP_ATTEMPT: options.env.ARGUS_DAEMON_STARTUP_ATTEMPT,
+      ARGUS_DAEMON_STARTUP_LAUNCHER: options.env.ARGUS_DAEMON_STARTUP_LAUNCHER,
     } });
+    proc.once('exit', () => {
+      try { refusals.push(JSON.parse(fs.readFileSync(refusalFile, 'utf8'))); }
+      catch (error) { refusals.push({ error: error.message }); }
+    });
     spawned.push(proc);
     return proc;
   };
   f.cleanup.push(async () => {
     modules._load = load;
     cp.spawn = originalSpawn;
+    if (previousInfo) require.cache[infoFilename] = previousInfo;
+    else delete require.cache[infoFilename];
     if (originalDiscovery === undefined) delete process.env.ARGUS_DAEMON_FILE;
     else process.env.ARGUS_DAEMON_FILE = originalDiscovery;
     for (const process of spawned) await f.stop(process);
   });
-  await require(extension).ensureDaemon(path.dirname(out));
+  let extensionSource = fs.readFileSync(path.join(__dirname, '../src/frontend/extension.ts'), 'utf8');
+  if (process.env.S3A_TEST_DROP_EXTENSION === '1') {
+    const original = 'ARGUS_DAEMON_STARTUP_LAUNCHER: String(process.pid)';
+    assert.ok(extensionSource.includes(original), 'extension mutation target exists');
+    extensionSource = extensionSource.replace(original, 'ARGUS_DAEMON_STARTUP_LAUNCHER: undefined');
+  }
+  const ts = require('typescript');
+  const infoModule = new modules.Module(infoFilename, module);
+  infoModule.filename = infoFilename;
+  infoModule.paths = modules._nodeModulePaths(path.dirname(infoFilename));
+  require.cache[infoFilename] = infoModule;
+  infoModule._compile(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/backend/daemonInfo.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true },
+  }).outputText, infoFilename);
+  const extensionModule = new modules.Module(extension, module);
+  extensionModule.filename = extension;
+  extensionModule.paths = modules._nodeModulePaths(path.dirname(extension));
+  extensionModule._compile(ts.transpileModule(extensionSource, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true,
+  } }).outputText, extension);
+  await extensionModule.exports.ensureDaemon(path.dirname(out));
   await until(() => spawned[0]?.exitCode === 1);
+  assert.equal(refusals[0]?.launcherPid, process.pid, 'startup refusal records the launching host PID');
   const reported = await until(() => notices[0], 1000).catch(() => '(no startup reason surfaced by VS Code)');
   assert.match(reported, /graph_runtime_protected.*Restore detached mode.*restore the former graph family/);
+  assert.equal(fs.existsSync(`${f.registration}.startup-error.${refusals[0].attempt}`), false);
 });
 
 const rehearsal = process.platform === 'win32' && process.env.ARGUS_GRAPH_SNAPSHOT && process.env.HUB_S3A_BUILD_DIR &&

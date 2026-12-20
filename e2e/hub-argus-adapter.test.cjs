@@ -161,6 +161,75 @@ for (const startup of [true, false]) test(`round 2: terminal proof settles and m
   assert.equal(fresh.usedUnits(), 0);
 });
 
+test('an older lookup reply returns the terminal receipt recorded by a newer reply', async () => {
+  const { createHash } = require('node:crypto');
+  const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  const operationId = 'ordered-recovery';
+  const opKey = 'op:' + createHash('sha256').update('detached:' + operationId).digest('hex').slice(0, 48);
+  const replies = [];
+  const { store, adapter } = fixture({ hub: { lookup: () => new Promise(resolve => replies.push(resolve)) } });
+  const file = storeFile();
+  provisionDetachedReceipts(file, 'ordered');
+  const legacy = new DetachedReceipts(file, 'ordered', () => true);
+  const save = (receipt, digest) => legacy.preserveHubReceipt(receipt, WORK, 'binding', 1, digest);
+  store.reserve(opKey, WORK, 'hub-digest', OWNER, 'legacy-digest', undefined, { operationId, binding: 'binding', revision: 1 });
+  store.markUnknown(opKey);
+  const msg = { type: 'getDetachedReceipt', company: COMPANY, goal: 'task-1', key: 'work', sessionId: WORK, agentToken: 'token-super', operationId };
+  const older = adapter.getDetachedReceipt(msg, save);
+  const newer = adapter.getDetachedReceipt(msg, save);
+  assert.equal(replies.length, 2);
+  replies[1]({ operationKey: opKey, state: 'terminal', nativeTurn: 'remote-turn', outcome: 'success', version: 4 });
+  const recorded = await newer;
+  replies[0]({ operationKey: opKey, state: 'admitted', nativeTurn: 'remote-turn', version: 3 });
+  assert.deepEqual(await older, recorded);
+  assert.equal(recorded.status, 'terminal');
+  assert.equal(legacy.lookup(operationId, 'binding', 'legacy-digest').status, 'terminal');
+  assert.equal(store.usedUnits(), 0);
+});
+
+test('frozen rollback lists a copied admission until restart recovery mirrors its terminal receipt', async t => {
+  const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  let hubState = 'admitted';
+  const { store, adapter, client, calls } = fixture({ hub: {
+    admit: async request => ({ result: 'existing', operationKey: request.operationKey, state: 'admitted', version: 2, nativeTurn: 'turn-remote' }),
+    lookup: async operationKey => hubState === 'admitted'
+      ? { operationKey, state: 'admitted', version: 2, nativeTurn: 'turn-remote' }
+      : { operationKey, state: 'terminal', version: 3, nativeTurn: 'turn-remote', outcome: 'success' },
+  } });
+  const file = storeFile();
+  provisionDetachedReceipts(file, 'frozen');
+  const legacy = new DetachedReceipts(file, 'frozen', () => true);
+  const save = (receipt, digest) => legacy.preserveHubReceipt(receipt, WORK, 'binding', 1, digest);
+  const receipt = await send(adapter, store, {}, {
+    binding: 'binding', stopped: () => false, validate() {}, legacyDigest: 'legacy-digest', legacyRevision: 1,
+    preserveReceipt: save, dispatch: async () => assert.fail('existing admission must not dispatch'),
+  });
+  assert.equal(receipt.status, 'admitted');
+  store.setCompanyMode(COMPANY, 'frozen', 2);
+  hubState = 'terminal';
+  const ownerKey = require('node:crypto').randomBytes(32).toString('hex');
+  process.env.ARGUS_S3A_OWNER_KEY = ownerKey;
+  const { createHubPilotOperator } = require(path.join(out, 'backend/hubPilotOperator'));
+  const { installHubInterlockForTest } = require(path.join(out, 'backend/hubInterlock'));
+  installHubInterlockForTest(new HubInterlock({ store, evidenceOf: () => ({ kind: 'none' }) }));
+  t.after(() => installHubInterlockForTest(undefined));
+  const operator = createHubPilotOperator();
+  const refused = await operator(JSON.stringify({ type: 's3aPilot', action: 'release', sessionId: WORK, ownerKey }));
+  assert.equal(refused.code, 'hub_transition_outstanding');
+  const outstanding = store.outstandingOperations(COMPANY, WORK);
+  assert.equal(outstanding.length, 1);
+  assert.equal(outstanding[0].operationId, 'op-1');
+  assert.equal(outstanding[0].sessionId, WORK);
+  assert.deepEqual(refused.outstanding, outstanding);
+  const reopened = new HubInterlockStore(store.file);
+  await HubAdapter.reconcile(reopened, client, COMPANY, undefined, undefined, undefined,
+    (value, record, context) => legacy.preserveHubReceipt(value, record.identityKey, context.binding, context.revision, context.digest));
+  assert.equal(legacy.lookup('op-1', 'binding').status, 'terminal');
+  assert.equal(reopened.releasePilotBinding(WORK, COMPANY).state, 'plain');
+  assert.equal(reopened.usedUnits(), 0);
+  assert.equal(calls.dispatch.length, 0);
+});
+
 for (const applied of [true, false]) test(`round 1: released worker terminal acknowledgement after reopening (Hub applied=${applied})`, async () => {
   let attempts = 0;
   let disposition = 'admitted';

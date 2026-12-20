@@ -164,6 +164,45 @@ const CLAUDE_A = 'claude:22222222-2222-4222-8222-222222222222';
 const CLAUDE_B = 'claude:33333333-3333-4333-8333-333333333333';
 const CLAUDE_C = 'claude:44444444-4444-4444-8444-444444444444';
 
+for (const readopt of [false, true]) {
+  test(`owner start refuses a supervisor changed during reconciliation (re-adopt=${readopt})`, async () => {
+    const store = new HubInterlockStore(storeFile());
+    const sessionId = readopt ? 'codex:owner-readopt' : 'codex:owner-release';
+    makeManaged(store, sessionId, SELECTION, 'edit');
+    store.setCompanyMode('acme', 'hub', 1);
+    const double = hubDouble();
+    const peer = new HubInterlockStore(store.file);
+    let reconciled = 0;
+    interlock(store, double.client, { pilotCompany: 'acme', reconcilePilot: async () => {
+      reconciled++;
+      peer.beginTransition(sessionId, 'release', 'release-during-reconcile', 'acme');
+      peer.resolveTransition(sessionId, 'release-during-reconcile', 'commit');
+      if (readopt) {
+        peer.beginTransition(sessionId, 'adopt', 'readopt-during-reconcile', 'acme');
+        peer.resolveTransition(sessionId, 'readopt-during-reconcile', 'commit', {
+          bindingGeneration: 7, selection: SELECTION, mode: 'edit',
+        });
+      }
+    } });
+    const codex = codexSession({ sessionId });
+    await assert.rejects(codex.runtime.send(ownerSend('owner start after a peer transition')),
+      error => error.code === 'hub_identity_changed');
+    assert.equal(reconciled, 1);
+    assert.equal(double.admits.length, 0);
+    assert.equal(codex.turnStarts(), 0);
+    const reopened = new HubInterlockStore(store.file);
+    assert.equal(reopened.usedUnits(), 0);
+    assert.equal(reopened.unsettled('acme').length, 0);
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(store.file, { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT count(*) AS count FROM hub_dispatch_journal').get().count, 0);
+    } finally {
+      db.close();
+    }
+  });
+}
+
 // --- switch off -------------------------------------------------------------------------
 
 test('switch off by test override: no store is created and a plain Codex send writes once', async () => {

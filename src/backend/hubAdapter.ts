@@ -483,6 +483,11 @@ export class HubAdapter {
     if (record.state !== 'unknown') return receiptOf(operationId, record);
     let disposition: HubDisposition;
     try { disposition = await this.withTimeout(this.deps.hub.lookup(opKey)); } catch { return receiptOf(operationId, record); }
+    const latestDisposition = this.deps.store.existingDisposition(opKey);
+    if (latestDisposition && (latestDisposition.state === 'terminal' || latestDisposition.state === 'abandoned'
+      || (latestDisposition.version ?? 0) > (disposition.version ?? 0))) {
+      return this.preserve(opKey, operationId, preserve);
+    }
     if (disposition.operationKey !== opKey) return receiptOf(operationId, record);
     if (disposition.state === 'admitted' || disposition.state === 'terminal') {
       this.deps.store.recordExistingDisposition(opKey, disposition);
