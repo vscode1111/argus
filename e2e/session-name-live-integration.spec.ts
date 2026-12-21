@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+const { removeFixtures } = require('./fixtures/remove-fixtures.cjs');
 
 test('a rename from another client updates the open session header', { tag: ['@shared'] }, async ({ page }) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-session-name-'));
@@ -21,6 +22,7 @@ test('a rename from another client updates the open session header', { tag: ['@s
   ].join('\n') + '\n');
 
   let ws: WebSocket | undefined;
+  let failure: unknown;
   try {
     await page.goto('/?dir=' + encodeURIComponent(workspace));
     await expect(page.getByPlaceholder('Ask Argus')).toBeVisible();
@@ -58,9 +60,19 @@ test('a rename from another client updates the open session header', { tag: ['@s
     await renamed;
     await expect(page.locator('button.sessionNameBtn')).toHaveText('Updated conversation', { timeout: 3_000 });
     await expect(openDialog.locator(`[data-session-id="${sessionId}"]`)).toContainText('Updated conversation');
+  } catch (error) {
+    failure = error;
   } finally {
-    ws?.close();
-    try { fs.rmSync(transcript, { force: true, maxRetries: 15, retryDelay: 100 }); } catch {}
-    try { fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }); } catch {}
+    const errors: unknown[] = [];
+    if (ws && ws.readyState !== WebSocket.CLOSED) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => { ws!.terminate(); reject(new Error('WebSocket close timed out')); }, 5000);
+          ws!.once('close', () => { clearTimeout(timer); resolve(); });
+          ws!.close();
+        });
+      } catch (error) { errors.push(error); }
+    }
+    await removeFixtures([transcript, workspace], [...(failure !== undefined ? [failure] : []), ...errors]);
   }
 });

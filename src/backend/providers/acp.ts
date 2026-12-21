@@ -100,7 +100,6 @@ export class AcpRpc {
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
-        elicitation: { form: {} },
       },
       clientInfo: { name: 'argus', version: readServerVersion() || '0.0.0' },
     });
@@ -155,6 +154,7 @@ export class AcpRpc {
   }
 
   private receive(message: JsonObject): void {
+    if (this.closed) return;
     if (typeof message.method === 'string') {
       const id = typeof message.id === 'number' || typeof message.id === 'string' ? message.id : undefined;
       this.onMessage(message.method, object(message.params), id);
@@ -190,11 +190,11 @@ export class AcpRpc {
       p.reject(new Error('Antigravity ACP connection closed'));
     }
     this.pending.clear();
-    if (this.proc) {
+    if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null) {
       if (graceful) {
         try { this.proc.stdin.end(); } catch {}
       } else if (nonBlocking && process.platform === 'win32' && this.proc.pid) {
-        execFile('taskkill', ['/T', '/F', '/PID', String(this.proc.pid)], { windowsHide: true }, () => {});
+        execFile('taskkill', ['/T', '/F', '/PID', String(this.proc.pid)], { windowsHide: true, timeout: 5000 }, () => {});
       } else {
         killProc(this.proc);
       }

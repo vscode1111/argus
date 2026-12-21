@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { ensureBuilt, ensureCompiled } from './daemonHelpers';
 import type { ArgusServer } from '../src/backend';
+const { removeFixtures } = require('./fixtures/remove-fixtures.cjs');
 
 test.describe('slash commands (integration)', () => {
   let workspace: string;
@@ -31,12 +32,16 @@ test.describe('slash commands (integration)', () => {
     server = await startServer({ port: 0 });
   });
 
-  test.afterAll(() => {
-    server?.close();
+  test.afterAll(async () => {
+    if (server) {
+      const closed = new Promise<void>(resolve => server.httpServer.once('close', resolve));
+      server.close();
+      await closed;
+    }
     if (priorHome === undefined) delete process.env[homeVariable]; else process.env[homeVariable] = priorHome;
     if (priorUsagePoll === undefined) delete process.env.ARGUS_USAGE_POLL; else process.env.ARGUS_USAGE_POLL = priorUsagePoll;
     if (fixtureHome) {
-      try { fs.rmSync(fixtureHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+      await removeFixtures([fixtureHome]);
     }
   });
 
@@ -58,10 +63,10 @@ test.describe('slash commands (integration)', () => {
     await expect(page.getByPlaceholder('Ask Argus')).toBeVisible();
   });
 
-  test.afterEach(() => {
+  test.afterEach(async () => {
     try { (require('../out/backend/channel') as { destroyChannel?: (dir: string) => void }).destroyChannel?.(workspace); } catch {}
     if (workspace) {
-      try { fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+      await removeFixtures([workspace]);
     }
   });
 

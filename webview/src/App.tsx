@@ -214,7 +214,9 @@ function AppInner() {
     const matchesSelection = (page: { id?: string; selectionRequestId?: string }) => !pendingSessionId.current ||
       page.id === pendingSessionId.current && (pendingSelectionRequest.current === null || page.selectionRequestId === pendingSelectionRequest.current);
     const confirmPage = (page: { id?: string; selectionRequestId?: string }) =>
-      window.dispatchEvent(new MessageEvent('message', { data: { ...page, type: 'sessionReplayApplied' } }));
+      window.dispatchEvent(new MessageEvent('message', { data: {
+        ...page, type: 'sessionReplayApplied', changedConversation: !!page.id && page.id !== sessionIdRef.current,
+      } }));
     function handleMessage(event: MessageEvent) {
       const data = event.data;
       if (data?.type === 'replay_start') {

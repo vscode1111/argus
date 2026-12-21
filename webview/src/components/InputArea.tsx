@@ -61,7 +61,6 @@ const CLAUDE_MODES = [
 ] as const;
 const ANTIGRAVITY_MODES = [
   { value: 'edit', label: 'Edit', description: 'Auto-approve workspace edits; ask before terminal commands.' },
-  { value: 'plan', label: 'Plan', description: 'Create an implementation plan and ask for approval before editing.' },
   { value: 'full-access', label: 'Full', description: 'Auto-approve all tool permission requests without prompting.' },
 ] as const;
 const PROVIDER_MODES = { codex: CODEX_MODES, claude: CLAUDE_MODES, antigravity: ANTIGRAVITY_MODES } as const;
@@ -126,6 +125,8 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
   const [historyPosition, setHistoryPosition] = useState(-1);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [images, setImages] = useState<ImageAttachment[]>(() => draft?.current.images ?? []);
+  const [submitting, setSubmitting] = useState(false);
+  const submittedDraft = useRef<{ text: string; images: ImageAttachment[] } | null>(null);
   const [pasteError, setPasteError] = useState<string | null>(null);
   const pasteErrorTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
@@ -194,9 +195,34 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
     return () => document.removeEventListener('pointerdown', closeOutside);
   }, [modeMenuOpen]);
 
-  // Listen for skills and modelList messages
   useEffect(() => {
+    let replaying = false;
     function handleMessage(e: MessageEvent) {
+      const submitted = submittedDraft.current;
+      const type = e.data?.type;
+      if (type === 'replay_start') replaying = true;
+      if (type === 'replay_end' || (type === 'ws_status' && !e.data.connected)) replaying = false;
+      if (submitted && type === 'sessionReplayApplied' && e.data.changedConversation) {
+        submittedDraft.current = null;
+        setSubmitting(false);
+      } else if (submitted && !replaying) {
+        const accepted = type === 'thinking_start' || type === 'done' ||
+          (type === 'clear' && submitted.text.trim() === '/clear');
+        if (accepted || type === 'clear' || type === 'error' || (type === 'providerNotice' && e.data.error === true)) {
+          submittedDraft.current = null;
+          setSubmitting(false);
+          if (accepted) {
+            const el = textareaRef.current;
+            if (el && el.value === submitted.text) {
+              el.value = '';
+              el.style.height = 'auto';
+              setText('');
+              setSlashQuery(null);
+            }
+            setImages(current => current.filter(image => !submitted.images.includes(image)));
+          }
+        }
+      }
       if (['skills', 'modelList'].includes(e.data?.type) && (e.data.providerId || 'claude') !== providerId) return;
       if (e.data?.type === 'skills') {
         setSkills(e.data.skills ?? []);
@@ -272,7 +298,10 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
     }
   }, [prefill, draft]);
 
+  const sendBlocked = providerId === 'antigravity' && (submitting || isStreaming || mode === 'plan');
+
   function send() {
+    if (sendBlocked || (providerId === 'antigravity' && submittedDraft.current)) return;
     const el = textareaRef.current;
     if (!el) return;
     const text = el.value.trim();
@@ -286,12 +315,17 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
     historyIndex.current = -1;
     setHistoryPosition(-1);
     savedDraft.current = '';
-    el.value = '';
-    el.style.height = 'auto';
-    setText('');
-    setSlashQuery(null);
+    if (providerId === 'antigravity') {
+      submittedDraft.current = { text: el.value, images };
+      setSubmitting(true);
+    } else {
+      el.value = '';
+      el.style.height = 'auto';
+      setText('');
+      setSlashQuery(null);
+      setImages([]);
+    }
     postMessage({ type: 'send', text, images: images.length > 0 ? images : undefined, mode });
-    setImages([]);
     onSend?.(text);
     if (!isVsCode && typeof Notification !== 'undefined' && Notification.permission === 'default') {
       Notification.requestPermission();
@@ -1012,7 +1046,7 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
                   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setModeMenuOpen(true); }
                 }}
               >
-                {modes.find(option => option.value === mode)?.label}
+                {providerId === 'antigravity' && mode === 'plan' ? 'Plan unavailable' : modes.find(option => option.value === mode)?.label}
               </button>
               {modeMenuOpen && (
                 <div
@@ -1102,7 +1136,7 @@ export function InputArea({ draft, providerId = 'claude', isStreaming, prefill, 
               <path d="m3 17 6-6 4 4 3-3 5 5" />
             </svg>
           </button>
-          <button className={styles.btnSend} onClick={send} title="Send" aria-label="Send">
+          <button className={styles.btnSend} onClick={send} title="Send" aria-label="Send" disabled={sendBlocked}>
             <svg width="16" height="20" viewBox="0 0 16 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
               <path d="M8 17V3M8 3L3.5 7.5M8 3L12.5 7.5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"/>
             </svg>

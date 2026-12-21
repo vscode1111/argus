@@ -47,7 +47,8 @@ export function runtime(state: SessionState): AgentSession {
 export function persistSelection(state: SessionState): void {
   if (!state.sessionId) return;
   const previous = sessionRecord(state.sessionId, state.workspaceDir);
-  saveSession({ id: state.sessionId, cwd: state.workspaceDir, selection: { ...state.selection }, title: previous?.title || state.lastMessage?.text.slice(0, 100) || '', updatedAt: Date.now() });
+  if (state.selection.providerId === 'antigravity' && !previous?.antigravityVerified) return;
+  saveSession({ ...previous, id: state.sessionId, cwd: state.workspaceDir, selection: { ...state.selection }, title: previous?.title || state.lastMessage?.text.slice(0, 100) || '', updatedAt: Date.now() });
 }
 export function restoreSelection(state: SessionState, id: string): void {
   if (state.sessionId !== id || state.selection.providerId !== providerForSession(id).descriptor.id || state.runtime?.reconnectNeeded) {

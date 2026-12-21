@@ -7,8 +7,7 @@ import { promisify } from 'util';
 import type { ProviderInteraction, ProviderModel, ProviderSelection } from '../../shared/provider';
 import { ANTIGRAVITY_SESSION_PREFIX, nativeAntigravitySessionId } from '../../shared/sessionId';
 import type { AccountInfo, RateLimitInfo } from '../accountUsage';
-import { STOP_FAILURE_KIND } from '../errorRetry';
-import { commitHubWrite, hubInterlockEnabled, routeHubSend, type HubWriteGate } from '../hubInterlock';
+import { hubInterlockEnabled, routeHubSend } from '../hubInterlock';
 import type { SessionState } from '../sessionState';
 import type { ReplayMessage, SessionSummary } from '../sessions';
 import { AcpRpc } from './acp';
@@ -21,21 +20,32 @@ const execFileAsync = promisify(execFile);
 
 function execAgy(args: string[]) {
   const bin = resolveAntigravityBinary();
-  const shell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
-  return execFileAsync(bin, args, { timeout: 30_000, windowsHide: true, shell });
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) throw new Error('Antigravity requires a native executable');
+  return execFileAsync(bin, args, { timeout: 30_000, windowsHide: true, shell: false });
+}
+
+function requireOwnership(id: string, cwd: string) {
+  nativeId(id);
+  const record = cwd ? sessionRecord(id, cwd) : undefined;
+  if (record?.selection.providerId !== 'antigravity' || !record.antigravityVerified) {
+    throw new Error('Antigravity conversation is not owned by this workspace');
+  }
+  return record;
 }
 
 const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'];
 const DEFAULT_MODEL_ID = 'gemini-4-neon-high';
 
 function qualifyId(rawId: string): string {
-  return rawId.startsWith(ANTIGRAVITY_SESSION_PREFIX) ? rawId : `${ANTIGRAVITY_SESSION_PREFIX}${rawId}`;
+  const id = rawId.startsWith(ANTIGRAVITY_SESSION_PREFIX) ? rawId : `${ANTIGRAVITY_SESSION_PREFIX}${rawId}`;
+  nativeId(id);
+  return id;
 }
 
 function nativeId(id: string): string {
   if (!id.startsWith(ANTIGRAVITY_SESSION_PREFIX)) throw new Error('Invalid Antigravity conversation id');
   const raw = nativeAntigravitySessionId(id);
-  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(raw)) throw new Error('Invalid Antigravity conversation id');
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) throw new Error('Invalid Antigravity conversation id');
   return raw;
 }
 
@@ -58,7 +68,7 @@ export function parseAgyModelsOutput(stdout: string): { models: ProviderModel[];
     models.push({
       id,
       displayName,
-      efforts: EFFORT_LEVELS,
+      efforts: EFFORT_LEVELS.filter(effort => id.endsWith('-' + effort)),
       inputKinds: ['text', 'image'],
       isDefault: id === DEFAULT_MODEL_ID,
     });
@@ -253,23 +263,28 @@ function buildReplayMessagesFromUpdates(updates: JsonObject[]): ReplayMessage[] 
 
 export class AntigravitySession implements AgentSession {
   private rpc?: AcpRpc;
+  private rpcReady?: Promise<AcpRpc>;
   private nativeSessionId?: string;
-  private currentModeId = 'default';
+  private nativeSettings: JsonObject = {};
+  private disposed = false;
+  private stopping?: { promise: Promise<void>; resolve: () => void; timer: NodeJS.Timeout };
   private launchedFullAccess = false;
   private turnActive = false;
+  private preparing = false;
   private turnGeneration = 0;
   private thinkingStarted = false;
   private stopRequested = false;
   private pendingInteractions = new Map<string, {
-    rpcId?: string | number;
-    kind: 'approval' | 'question' | 'plan-approval';
+    rpcId: string | number;
+    rpc: AcpRpc;
+    generation: number;
+    sessionId: string;
     options?: Array<{ optionId: string; name?: string; kind?: string }>;
   }>();
   private tools = new Map<string, { id: string; name: string; input: Record<string, unknown>; kind?: string }>();
-  private planArtifact?: { path?: string; content?: string };
   private _reconnectNeeded = false;
 
-  get active(): boolean { return this.turnActive; }
+  get active(): boolean { return this.preparing || this.turnActive; }
   get pid(): number | undefined { return this.rpc?.pid; }
   get reconnectNeeded(): boolean { return this._reconnectNeeded; }
 
@@ -285,14 +300,7 @@ export class AntigravitySession implements AgentSession {
   }
 
   private clearInteractions(reason: 'answered' | 'cancelled' | 'superseded' | 'provider-resolved'): void {
-    for (const [id, pending] of this.pendingInteractions) {
-      if (pending.rpcId !== undefined) {
-        if (pending.kind === 'approval') {
-          try { this.rpc?.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } }); } catch {}
-        } else if (pending.kind === 'question') {
-          try { this.rpc?.respond(pending.rpcId, { action: 'cancel' }); } catch {}
-        }
-      }
+    for (const id of this.pendingInteractions.keys()) {
       this.emit({ type: 'interaction_resolved', id, reason });
     }
     if (this.pendingInteractions.size > 0) this.emit({ type: 'interaction', request: null });
@@ -301,7 +309,7 @@ export class AntigravitySession implements AgentSession {
 
   private async ensureRpc(fullAccess: boolean): Promise<AcpRpc> {
     if (this.rpc && !this.rpc.isClosed && this.launchedFullAccess === fullAccess) {
-      return this.rpc;
+      return this.rpcReady ?? this.rpc;
     }
     if (this.rpc) {
       this.rpc.dispose();
@@ -313,38 +321,75 @@ export class AntigravitySession implements AgentSession {
 
     const rpc = new AcpRpc(resolveAntigravityBinary(), args, this.state.workspaceDir, this.state);
     this.rpc = rpc;
-    rpc.onMessage = (method, params, id) => this.handleServerMessage(method, params, id);
+    rpc.onMessage = (method, params, id) => {
+      if (this.rpc !== rpc || rpc.isClosed) return;
+      const sessionId = string(params.sessionId);
+      if (this.stopRequested || (sessionId && sessionId !== this.nativeSessionId)
+        || (method === 'session/update' && !sessionId)
+        || (method === 'session/request_permission' && (!this.turnActive || !sessionId))) {
+        if (id !== undefined) rpc.reject(id);
+        return;
+      }
+      this.handleServerMessage(method, params, id);
+    };
     rpc.onFailure = (error) => {
       if (this.rpc !== rpc) return;
-      this.clearInteractions('cancelled');
-      if (this.turnActive) {
-        this.turnActive = false;
-        this.emit({ type: 'error', text: error.message });
-      }
+      if (this.turnActive) this.finishTurn(rpc, this.turnGeneration, undefined, error);
       this._reconnectNeeded = true;
     };
 
-    await rpc.start();
+    const ready = (async () => {
+      try {
+        const generation = this.turnGeneration;
+        const current = () => {
+          if (this.rpc !== rpc || rpc.isClosed || this.disposed || this.stopRequested || generation !== this.turnGeneration) throw new AdmissionCancelled();
+        };
+        await rpc.start();
+        current();
 
-    if (this.nativeSessionId) {
-      await rpc.request('session/load', {
-        sessionId: this.nativeSessionId,
-        cwd: this.state.workspaceDir,
-        mcpServers: [],
-      });
-    } else {
-      const res = await rpc.request('session/new', {
-        cwd: this.state.workspaceDir,
-        mcpServers: [],
-      });
-      const sid = string(res.sessionId);
-      if (!sid) throw new Error('Antigravity ACP did not return a sessionId');
-      this.nativeSessionId = sid;
-      const qualified = qualifyId(sid);
-      this.state.sessionId = qualified;
-      this.emit({ type: 'sessionId', id: qualified });
+        if (this.nativeSessionId) {
+          requireOwnership(qualifyId(this.nativeSessionId), this.state.workspaceDir);
+          const settings = await rpc.request('session/load', {
+            sessionId: this.nativeSessionId,
+            cwd: this.state.workspaceDir,
+            mcpServers: [],
+          });
+          current();
+          this.nativeSettings = settings;
+        } else {
+          const res = await rpc.request('session/new', {
+            cwd: this.state.workspaceDir,
+            mcpServers: [],
+          });
+          current();
+          this.nativeSettings = res;
+          const sid = string(res.sessionId);
+          if (!sid) throw new Error('Antigravity ACP did not return a sessionId');
+          const qualified = qualifyId(sid);
+          const existing = sessionRecord(qualified);
+          if (existing?.antigravityVerified && !sameWorkspace(existing.cwd, this.state.workspaceDir)) {
+            throw new Error('Antigravity conversation is not owned by this workspace');
+          }
+          saveSession({ id: qualified, cwd: this.state.workspaceDir, selection: { ...this.state.selection },
+            title: 'Antigravity session', updatedAt: Date.now(), antigravityVerified: true });
+          this.nativeSessionId = nativeId(qualified);
+          this.state.sessionId = qualified;
+          this.emit({ type: 'sessionId', id: qualified });
+        }
+        current();
+        return rpc;
+      } catch (error) {
+        if (this.rpc === rpc) this.rpc = undefined;
+        rpc.dispose();
+        throw error;
+      }
+    })();
+    this.rpcReady = ready;
+    try {
+      return await ready;
+    } finally {
+      if (this.rpcReady === ready) this.rpcReady = undefined;
     }
-    return rpc;
   }
 
   private handleServerMessage(method: string, params: JsonObject, id?: string | number): void {
@@ -357,7 +402,7 @@ export class AntigravitySession implements AgentSession {
       return;
     }
     if (id !== undefined && (method === 'elicitation/create' || method === 'session/elicit')) {
-      this.handleElicitationRequest(id, params);
+      this.rpc?.reject(id);
       return;
     }
     if (id !== undefined) {
@@ -388,20 +433,6 @@ export class AntigravitySession implements AgentSession {
       const name = string(update.name) || string(update.title) || string(update.kind) || 'tool';
       const input = object(update.rawInput ?? update.args ?? update.input);
       const toolKind = string(update.kind) || undefined;
-      const artifactMeta = object(input.ArtifactMetadata);
-      const filePath = string(input.Path || input.path);
-      if (this.currentModeId === 'plan' && (artifactMeta.RequestFeedback === true || /implementation_plan\.md$/i.test(filePath))) {
-        this.planArtifact = {
-          path: filePath || this.planArtifact?.path,
-          content: string(input.Content) || this.planArtifact?.content,
-        };
-      }
-      if (this.currentModeId === 'plan' && (toolKind === 'execute' || (toolKind === 'edit' && !/implementation_plan\.md$/i.test(filePath) && artifactMeta.RequestFeedback !== true))) {
-        // Fail-closed: in Plan mode, never allow unapproved command execution or non-plan file edits.
-        if (this.nativeSessionId) this.rpc?.notify('session/cancel', { sessionId: this.nativeSessionId });
-        this.emit({ type: 'error', text: `Plan mode blocked unapproved ${toolKind} tool (${name})` });
-        return;
-      }
       let existing = this.tools.get(toolId);
       if (!existing) {
         existing = { id: toolId, name, input, kind: toolKind };
@@ -446,10 +477,9 @@ export class AntigravitySession implements AgentSession {
       const title = string(update.title);
       if (title && this.state.sessionId) {
         const prev = sessionRecord(this.state.sessionId, this.state.workspaceDir);
+        if (!prev?.antigravityVerified) return;
         saveSession({
-          id: this.state.sessionId,
-          cwd: this.state.workspaceDir,
-          selection: prev?.selection ?? { ...this.state.selection },
+          ...prev,
           title,
           updatedAt: Date.now(),
         });
@@ -464,21 +494,11 @@ export class AntigravitySession implements AgentSession {
       return { optionId: string(opt.optionId), name: string(opt.name), kind: string(opt.kind) };
     }).filter(o => o.optionId);
 
-    if (this.currentModeId === 'plan') {
-      const toolKind = string(toolCall.kind);
-      const rawInput = object(toolCall.rawInput ?? toolCall.args);
-      const filePath = string(rawInput.Path || rawInput.path);
-      const isPlanFile = /implementation_plan\.md$/i.test(filePath) || object(rawInput.ArtifactMetadata).RequestFeedback === true;
-      if (toolKind === 'execute' || (toolKind === 'edit' && !isPlanFile)) {
-        const deny = rawOptions.find(o => o.kind.includes('reject') || o.kind.includes('deny'));
-        if (deny) this.rpc?.respond(rpcId, { outcome: { outcome: 'selected', optionId: deny.optionId } });
-        else this.rpc?.respond(rpcId, { outcome: { outcome: 'cancelled' } });
-        return;
-      }
-    }
-
-    const interactionId = `acp-perm-${String(rpcId)}`;
-    this.pendingInteractions.set(interactionId, { rpcId, kind: 'approval', options: rawOptions });
+    const rpc = this.rpc;
+    const sessionId = this.nativeSessionId;
+    if (!rpc || !sessionId) return;
+    const interactionId = randomUUID();
+    this.pendingInteractions.set(interactionId, { rpcId, rpc, generation: this.turnGeneration, sessionId, options: rawOptions });
     const title = string(toolCall.title) || string(toolCall.name) || 'Antigravity requests permission';
     const rawInput = toolCall.rawInput ?? toolCall.args;
     const detail = typeof rawInput === 'string' ? rawInput : rawInput ? JSON.stringify(rawInput, null, 2) : undefined;
@@ -493,42 +513,37 @@ export class AntigravitySession implements AgentSession {
     this.emit({ type: 'interaction', request });
   }
 
-  private handleElicitationRequest(rpcId: string | number, params: JsonObject): void {
-    const interactionId = `acp-elicit-${String(rpcId)}`;
-    this.pendingInteractions.set(interactionId, { rpcId, kind: 'question' });
-    const message = string(params.message) || 'Antigravity has a question';
-    const schema = object(params.requestedSchema);
-    const props = object(schema.properties);
-    const questions = Object.entries(props).map(([key, val]) => {
-      const field = object(val);
-      const options = array(field.enum).map(v => String(v));
-      return {
-        id: key,
-        question: string(field.description) || string(field.title) || key,
-        options,
-      };
-    });
-    const request: ProviderInteraction = {
-      id: interactionId,
-      kind: 'question',
-      title: message,
-      questions: questions.length > 0 ? questions : [{ id: 'answer', question: message, options: [] }],
-    };
-    this.emit({ type: 'interaction', request });
-  }
-
   async send(input: TurnInput, admission?: SendAdmission): Promise<void> {
-    const useInterlock = hubInterlockEnabled();
-    const hubRoute = useInterlock ? routeHubSend(this.state, input, { admission, active: this.turnActive }) : { managed: false as const };
-    let gate: HubWriteGate | undefined;
-    if ('local' in hubRoute && !hubRoute.local) {
-      gate = await hubRoute.admit();
-    }
-
+    if (this.disposed) throw new AdmissionCancelled();
+    if (this.preparing || this.turnActive) throw new Error('Antigravity is already preparing or running a turn');
+    this.preparing = true;
     const generation = ++this.turnGeneration;
     this.stopRequested = false;
+    try {
+      await this.sendPrepared(input, admission, generation);
+    } catch (error) {
+      if (this.turnGeneration !== generation) throw new AdmissionCancelled();
+      this.retire();
+      throw error;
+    } finally {
+      if (this.turnGeneration === generation) this.preparing = false;
+    }
+  }
+
+  private async sendPrepared(input: TurnInput, admission: SendAdmission | undefined, generation: number): Promise<void> {
+    if (input.mode === 'plan') {
+      throw new Error('Antigravity Plan mode is unavailable because its pre-execution boundary is not verified');
+    }
+    const selection = { ...this.state.selection };
+    const checkRoute = () => {
+      if (!hubInterlockEnabled()) return;
+      const route = routeHubSend(this.state, input, { admission, active: this.turnActive });
+      if (!route.local) throw new Error('Antigravity managed routes are unsupported');
+      route.veto();
+    };
+    checkRoute();
+
     this.thinkingStarted = false;
-    this.planArtifact = undefined;
     this.tools.clear();
 
     const fullAccess = input.mode === 'full-access';
@@ -537,15 +552,41 @@ export class AntigravitySession implements AgentSession {
     const rpc = await this.ensureRpc(fullAccess);
     if (generation !== this.turnGeneration || this.stopRequested) throw new AdmissionCancelled();
 
-    if (this.nativeSessionId && targetMode !== this.currentModeId) {
-      await rpc.request('session/set_mode', { sessionId: this.nativeSessionId, modeId: targetMode }).catch(() => {});
-      this.currentModeId = targetMode;
+    if (this.nativeSessionId) {
+      await rpc.request('session/set_mode', { sessionId: this.nativeSessionId, modeId: targetMode });
+      if (generation !== this.turnGeneration || this.stopRequested || this.rpc !== rpc) throw new AdmissionCancelled();
     }
 
-    const model = this.state.selection.model;
-    if (this.nativeSessionId && model) {
-      await rpc.request('session/set_model', { sessionId: this.nativeSessionId, modelId: model }).catch(() => {});
+    const explicitModel = selection.model;
+    const model = explicitModel || string(object(this.nativeSettings.models).currentModelId);
+    const modelFamily = model.replace(/-(low|medium|high|xhigh)$/, '');
+    const nativeEffort = array(this.nativeSettings.configOptions).map(object).find(option => option.id === 'thought_level');
+    const reportedEffort = string(nativeEffort?.currentValue);
+    const useNativeDefaults = !explicitModel && !selection.effort;
+    const effort = useNativeDefaults
+      ? reportedEffort
+      : selection.effort || model.match(/-(low|medium|high|xhigh)$/)?.[1] || reportedEffort;
+    if (!model || !EFFORT_LEVELS.includes(effort)) throw new Error('Antigravity model or effort could not be confirmed');
+    if (this.nativeSessionId && explicitModel) {
+      await rpc.request('session/set_model', { sessionId: this.nativeSessionId, modelId: model });
+      if (generation !== this.turnGeneration || this.stopRequested || this.rpc !== rpc) throw new AdmissionCancelled();
     }
+    if (this.nativeSessionId && !useNativeDefaults) {
+      const result = await rpc.request('session/set_config_option', {
+        sessionId: this.nativeSessionId, configId: 'thought_level', value: effort,
+      });
+      const configured = array(result.configOptions).map(object).find(option => option.id === 'thought_level');
+      if (configured?.currentValue !== effort) throw new Error('Antigravity effort could not be confirmed');
+      const configuredModel = array(result.configOptions).map(object).find(option => option.id === 'model');
+      if (configuredModel?.currentValue !== model && configuredModel?.currentValue !== modelFamily) {
+        throw new Error('Antigravity model could not be confirmed');
+      }
+    }
+
+    const sessionId = this.nativeSessionId;
+    const current = () => generation === this.turnGeneration && !this.stopRequested && this.rpc === rpc
+      && !!sessionId && this.nativeSessionId === sessionId && this.state.sessionId === qualifyId(sessionId);
+    if (!current()) throw new AdmissionCancelled();
 
     const promptBlocks: JsonObject[] = [];
     if (input.text) promptBlocks.push({ type: 'text', text: input.text });
@@ -560,16 +601,18 @@ export class AntigravitySession implements AgentSession {
     await new Promise<void>((resolveWrite, rejectWrite) => {
       let wrote = false;
       const promptPromise = rpc.request('session/prompt', {
-        sessionId: this.nativeSessionId!,
+        sessionId,
         prompt: promptBlocks,
       }, {
         timeoutMs: 0,
         beforeWrite: () => {
-          if (gate) commitHubWrite(gate, gate.kind, () => checkAdmission(admission, true));
-          else checkAdmission(admission, true);
+          if (!current()) throw new AdmissionCancelled();
+          checkRoute();
+          checkAdmission(admission, true);
         },
         afterWrite: () => {
           wrote = true;
+          this.preparing = false;
           if (!this.thinkingStarted) {
             this.thinkingStarted = true;
             this.emit({ type: 'thinking_start' });
@@ -577,125 +620,119 @@ export class AntigravitySession implements AgentSession {
           resolveWrite();
         },
       });
+
       promptPromise.then(
-        (result) => {
-          if (generation !== this.turnGeneration) return;
-          this.turnActive = false;
-          this.clearInteractions('provider-resolved');
-          const usage = object(result.usage);
-          const inputTokens = typeof usage.inputTokens === 'number' ? usage.inputTokens : 0;
-          const outputTokens = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0;
-          if (inputTokens > 0 || outputTokens > 0) {
-            this.emit({ type: 'token_update', inputTokens, outputTokens });
-          }
-          const stopReason = string(result.stopReason);
-          const interrupted = stopReason === 'cancelled' || this.stopRequested;
-          const artifact = this.planArtifact as { path?: string; content?: string } | undefined;
-          if (!interrupted && this.currentModeId === 'plan' && artifact) {
-            const planId = `acp-plan-${randomUUID()}`;
-            this.pendingInteractions.set(planId, { kind: 'plan-approval' });
-            this.emit({
-              type: 'interaction',
-              request: {
-                id: planId,
-                kind: 'approval',
-                title: 'Approve implementation plan',
-                detail: artifact.content || artifact.path,
-                options: ['accept', 'decline'],
-              },
-            });
-          }
-          this.emit({ type: 'done', interrupted });
-        },
-        (err) => {
+        result => this.finishTurn(rpc, generation, result),
+        error => {
           if (!wrote) {
-            this.turnActive = false;
-            rejectWrite(err);
+            if (this.rpc === rpc && this.turnGeneration === generation) this.turnActive = false;
+            rejectWrite(error);
             return;
           }
-          if (generation !== this.turnGeneration) return;
-          this.turnActive = false;
-          this.clearInteractions('cancelled');
-          if (!(err instanceof AdmissionCancelled)) {
-            this.emit({ type: 'error', text: err instanceof Error ? err.message : 'Antigravity turn failed' });
-          }
+          this.finishTurn(rpc, generation, undefined, error);
         },
       );
     });
   }
 
-  async stop(): Promise<void> {
-    this.stopRequested = true;
-    this.clearInteractions('cancelled');
-    if (this.rpc && !this.rpc.isClosed && this.nativeSessionId && this.turnActive) {
-      this.rpc.notify('session/cancel', { sessionId: this.nativeSessionId });
-      await new Promise<void>(resolve => {
-        const timer = setTimeout(() => {
-          if (this.turnActive) {
-            this.turnActive = false;
-            this.rpc?.dispose();
-            this.emit({ type: 'error', text: 'Stopped Antigravity turn', errorKind: STOP_FAILURE_KIND });
-          }
-          resolve();
-        }, 2000);
-        const check = setInterval(() => {
-          if (!this.turnActive) { clearInterval(check); clearTimeout(timer); resolve(); }
-        }, 50);
-      });
-    } else {
-      this.turnActive = false;
+  private retire(): void {
+    const rpc = this.rpc;
+    this.rpc = undefined;
+    this.rpcReady = undefined;
+    rpc?.dispose(true);
+  }
+
+  private settleStop(): void {
+    const stopping = this.stopping;
+    this.stopping = undefined;
+    if (stopping) {
+      clearTimeout(stopping.timer);
+      stopping.resolve();
     }
+  }
+
+  private finishTurn(rpc: AcpRpc, generation: number, result?: JsonObject, error?: unknown): void {
+    if (!this.turnActive || this.rpc !== rpc || generation !== this.turnGeneration) return;
+    const interrupted = this.stopRequested || result?.stopReason === 'cancelled';
+    this.turnActive = false;
+    this.clearInteractions(interrupted || error ? 'cancelled' : 'provider-resolved');
+    this.retire();
+    this.settleStop();
+    if (error && !interrupted) {
+      this.emit({ type: 'error', text: error instanceof Error ? error.message : 'Antigravity turn failed' });
+      return;
+    }
+    const usage = object(result?.usage);
+    const inputTokens = typeof usage.inputTokens === 'number' ? usage.inputTokens : 0;
+    const outputTokens = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0;
+    if (inputTokens || outputTokens) this.emit({ type: 'token_update', inputTokens, outputTokens });
+    this.emit({ type: 'done', interrupted });
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopping) return this.stopping.promise;
+    this.stopRequested = true;
+    const rpc = this.rpc;
+    const sessionId = this.nativeSessionId;
+    const generation = this.turnGeneration;
+    if (!this.turnActive || !rpc || !sessionId) {
+      this.turnGeneration++;
+      this.preparing = false;
+      this.turnActive = false;
+      this.clearInteractions('cancelled');
+      this.retire();
+      return;
+    }
+    for (const pending of this.pendingInteractions.values()) {
+      if (pending.rpc === rpc && pending.generation === generation) {
+        try { rpc.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } }); } catch { /* Cancel still retires the worker. */ }
+      }
+    }
+    this.clearInteractions('cancelled');
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    const timer = setTimeout(() => this.finishTurn(rpc, generation), 2000);
+    this.stopping = { promise, resolve, timer };
+    try { rpc.notify('session/cancel', { sessionId }); }
+    catch { this.finishTurn(rpc, generation); }
+    return promise;
+  }
+
+  cancelPreparation(): void {
+    if (this.preparing && !this.turnActive) void this.stop();
   }
 
   respond(id: string, response: unknown): void {
     const pending = this.pendingInteractions.get(id);
-    if (!pending) return;
+    if (!pending || this.stopRequested || !this.turnActive || pending.rpc !== this.rpc
+      || pending.rpc.isClosed || pending.generation !== this.turnGeneration || pending.sessionId !== this.nativeSessionId) {
+      throw new Error('Antigravity approval has expired');
+    }
+    const answer = object(response);
+    const choice = string(answer.decision || answer.option || answer.answer);
+    const options = pending.options ?? [];
+    const allow = answer.approved === true || ['accept', 'allow', 'approve'].includes(choice.toLowerCase());
+    const matched = options.find(option => option.optionId === choice)
+      ?? options.find(option => allow ? option.kind?.startsWith('allow') : option.kind?.startsWith('reject'));
     this.pendingInteractions.delete(id);
-    const resObj = object(response);
-
-    if (pending.kind === 'plan-approval') {
-      const choice = string(resObj.decision || resObj.option || resObj.answer).toLowerCase();
-      const approved = resObj.approved === true || choice === 'accept' || choice === 'approve' || choice === 'allow';
-      this.emit({ type: 'interaction', request: null });
-      this.emit({ type: 'interaction_resolved', id, reason: approved ? 'answered' : 'cancelled' });
-      if (approved) {
-        void this.send({ text: 'Approved. Proceed with implementing the plan.', mode: 'edit' });
-      }
-      return;
-    }
-
-    if (!this.rpc || this.rpc.isClosed || pending.rpcId === undefined) return;
-    if (pending.kind === 'approval') {
-      const choice = string(resObj.decision || resObj.option || resObj.answer);
-      const lower = choice.toLowerCase();
-      const opts = pending.options ?? [];
-      const isAllow = resObj.approved === true || lower === 'accept' || lower.includes('allow') || lower.includes('approve');
-      const matched = opts.find(o => o.optionId === choice || o.name === choice)
-        ?? (isAllow ? (opts.find(o => o.kind?.includes('allow')) ?? opts[0]) : opts.find(o => o.kind?.includes('reject') || o.kind?.includes('deny')));
-      if (matched) {
-        this.rpc.respond(pending.rpcId, { outcome: { outcome: 'selected', optionId: matched.optionId } });
-      } else {
-        this.rpc.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } });
-      }
-      this.emit({ type: 'interaction', request: null });
-      this.emit({ type: 'interaction_resolved', id, reason: 'answered' });
-      return;
-    }
-
-    const answers = object(resObj.answers ?? resObj);
-    this.rpc.respond(pending.rpcId, { action: 'accept', content: answers });
+    pending.rpc.respond(pending.rpcId, { outcome: matched
+      ? { outcome: 'selected', optionId: matched.optionId } : { outcome: 'cancelled' } });
     this.emit({ type: 'interaction', request: null });
     this.emit({ type: 'interaction_resolved', id, reason: 'answered' });
   }
 
   dispose(): void {
+    this.disposed = true;
     this.turnGeneration++;
+    this.preparing = false;
     this.turnActive = false;
     this.clearInteractions('cancelled');
-    this.rpc?.dispose();
-    this.rpc = undefined;
+    this.retire();
+    this.settleStop();
   }
 }
+
+const pendingInventories = new Set<Set<string>>();
 
 export const antigravityProvider: AgentProvider = {
   descriptor: {
@@ -723,24 +760,29 @@ export const antigravityProvider: AgentProvider = {
     return list;
   },
   list: async (cwd) => {
-    const stored = records().filter(r => r.selection.providerId === 'antigravity' && sameWorkspace(r.cwd, cwd));
     const byId = new Map<string, SessionSummary>();
-    for (const r of stored) {
+    for (const r of records({ migrate: false })) {
+      if (r.selection.providerId !== 'antigravity' || !r.antigravityVerified || !sameWorkspace(r.cwd, cwd)) continue;
       byId.set(r.id, { id: r.id, title: r.title || 'Antigravity session', lastPrompt: r.title || '', updatedAt: r.updatedAt, lines: 0 });
     }
+    const removed = new Set<string>();
+    pendingInventories.add(removed);
     try {
       const res = await withAcp(cwd, rpc => rpc.request('session/list', { cwd }), true);
       for (const raw of array(res.sessions)) {
         const s = object(raw);
         const sid = string(s.sessionId);
-        if (!sid) continue;
-        const id = qualifyId(sid);
+        if (!sid || typeof s.cwd !== 'string' || !path.isAbsolute(s.cwd) || !sameWorkspace(s.cwd, cwd)) continue;
+        let id: string;
+        try { id = qualifyId(sid); } catch { continue; }
+        const existing = byId.get(id);
+        if (!existing) continue;
         const updatedMs = Date.parse(string(s.updatedAt)) || Date.now();
-        const title = byId.get(id)?.title || string(s.title) || 'Antigravity session';
-        byId.set(id, { id, title, lastPrompt: title, updatedAt: updatedMs, lines: 0 });
+        byId.set(id, { ...existing, updatedAt: updatedMs });
       }
     } catch { /* fallback to local Argus records */ }
-    return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    finally { pendingInventories.delete(removed); }
+    return [...byId.values()].filter(row => !removed.has(row.id)).sort((a, b) => b.updatedAt - a.updatedAt);
   },
   listTitles: async (cwd, ids) => {
     const wanted = new Set(ids);
@@ -754,10 +796,11 @@ export const antigravityProvider: AgentProvider = {
   },
   load: async (id, cwd) => {
     const nid = nativeId(id);
+    requireOwnership(id, cwd);
     const updates: JsonObject[] = [];
     const rpc = new AcpRpc(resolveAntigravityBinary(), ['acp', '--process-per-session'], cwd);
     rpc.onMessage = (method, params, rpcId) => {
-      if (method === 'session/update') updates.push(object(params.update));
+      if (method === 'session/update' && params.sessionId === nid) updates.push(object(params.update));
       else if (rpcId !== undefined) rpc.reject(rpcId);
     };
     try {
@@ -770,22 +813,18 @@ export const antigravityProvider: AgentProvider = {
     return buildReplayMessagesFromUpdates(updates);
   },
   rename: async (id, cwd, title) => {
-    const prev = sessionRecord(id, cwd);
-    saveSession({
-      id,
-      cwd,
-      selection: prev?.selection ?? { providerId: 'antigravity', model: DEFAULT_MODEL_ID, effort: 'high', thinking: false },
-      title,
-      updatedAt: Date.now(),
-    });
+    const previous = requireOwnership(id, cwd);
+    saveSession({ ...previous, title, updatedAt: Date.now() });
   },
-  remove: async (id) => {
+  remove: async (id, cwd) => {
     const nid = nativeId(id);
-    if (!nid) throw new Error('Invalid Antigravity conversation id');
+    requireOwnership(id, cwd);
     await execAgy(['conversations', 'clean', '-y', nid]);
     forgetSession(id);
+    for (const pending of pendingInventories) pending.add(id);
   },
   validate: async (selection: ProviderSelection) => {
+    if (selection.effort && !EFFORT_LEVELS.includes(selection.effort)) throw new Error('Antigravity effort is unavailable');
     if (selection.model && !/^[a-zA-Z0-9._:/-]{1,128}$/.test(selection.model)) {
       throw new Error('Invalid Antigravity model id');
     }

@@ -11,17 +11,20 @@ export interface SessionRecord {
   selection: ProviderSelection;
   title: string;
   updatedAt: number;
+  antigravityVerified?: true;
 }
 
 // Metadata only. Native transcripts and credentials stay with their owning runtime.
 const file = path.join(path.dirname(CONFIG_PATH), 'argus-provider-sessions.json');
+const legacyFile = path.join(LEGACY_ARGUS_DIR, 'argus-provider-sessions.json');
 function migrateRecords(): void {
-  if (!process.env.ARGUS_CONFIG) migrateLegacyFile(file, path.join(LEGACY_ARGUS_DIR, 'argus-provider-sessions.json'));
+  if (!process.env.ARGUS_CONFIG) migrateLegacyFile(file, legacyFile);
 }
-export function records(): SessionRecord[] {
+export function records({ migrate = true } = {}): SessionRecord[] {
   try {
-    migrateRecords();
-    const data: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (migrate) migrateRecords();
+    const source = !migrate && !process.env.ARGUS_CONFIG && !fs.existsSync(file) ? legacyFile : file;
+    const data: unknown = JSON.parse(fs.readFileSync(source, 'utf8'));
     if (!Array.isArray(data)) return [];
     return data.filter((r): r is SessionRecord => !!r && typeof r.id === 'string'
       && typeof r.cwd === 'string' && typeof r.title === 'string' && typeof r.updatedAt === 'number'
