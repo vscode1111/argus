@@ -212,6 +212,7 @@ export class DetachedReceipts {
     this.database(db => {
       db.exec('BEGIN IMMEDIATE');
       try {
+        if (this.isOwnerSettled(db, receipt.operationId)) throw Error('receipt_hub_conflict');
         if (!(db.prepare('PRAGMA table_info(detached_send_v1)').all() as { name: string }[]).some(c => c.name === 'hub_receipt')) {
           db.exec('ALTER TABLE detached_send_v1 ADD COLUMN hub_receipt TEXT');
         }
@@ -237,6 +238,7 @@ export class DetachedReceipts {
       const row = db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(operation) as Row | undefined;
       if (!row || row.binding !== binding) throw Error('receipt_unavailable');
       if (digest !== undefined && row.digest !== digest) throw Error('receipt_payload_conflict');
+      if (row.status === 'terminal' && this.isOwnerSettled(db, operation)) return this.settledReceipt(row);
       if (row.hub_receipt) return { version: 1, sessionId: row.session, ...JSON.parse(row.hub_receipt) } as
         { version: number; sessionId: string; operationId: string; status: string; turnId?: string; outcome?: string };
       const idle = this.idleEnabled
@@ -245,8 +247,60 @@ export class DetachedReceipts {
       const pending = idle && idle.state !== 'dispatched' ? idle.state : undefined;
       const status = pending ?? (row.boot !== incarnation && row.status === 'prepared' ? 'not-dispatched'
         : row.boot !== incarnation && row.status === 'admitted' ? 'outcome-unknown' : row.status);
-      return { version: 1, operationId: row.operation, sessionId: row.session, assignmentRevision: row.revision, status, turnId: row.native, outcome: row.outcome };
+      return this.localReceipt(row, status);
     }, 'read');
+  }
+
+  private localReceipt(row: Row, status: string = row.status) {
+    return { version: 1, operationId: row.operation, sessionId: row.session, assignmentRevision: row.revision,
+      status, turnId: row.native || null, outcome: row.outcome };
+  }
+
+  private settledReceipt(row: Row) {
+    return { ...this.localReceipt(row), ownerSettled: true as const };
+  }
+
+  private isOwnerSettled(db: ReceiptDatabase, operation: string): boolean {
+    return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='detached_owner_settlement'").get()
+      && !!db.prepare('SELECT 1 FROM detached_owner_settlement WHERE operation=?').get(operation);
+  }
+
+  private settlementCandidate(db: ReceiptDatabase, operation: string) {
+    const row = db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(operation) as Row | undefined;
+    if (!row) throw Error('detached_settle_not_found');
+    if (row.status !== 'admitted' && row.status !== 'dispatch-unknown') throw Error('detached_settle_status');
+    if (row.boot === incarnation) throw Error('detached_settle_current_boot');
+    if (row.hub_receipt != null) throw Error('detached_settle_hub_receipt');
+    return row;
+  }
+
+  staleSettlementCandidate(operation: string) {
+    return this.database(db => this.settlementCandidate(db, operation), 'read');
+  }
+
+  settleStale(expected: Row, quote: string, quoteDate: string, checkTarget: () => void) {
+    return this.database(db => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const operation = expected.operation;
+        const row = this.settlementCandidate(db, operation);
+        if (row.session !== expected.session || row.boot !== expected.boot || row.status !== expected.status
+          || row.native !== expected.native || row.binding !== expected.binding || row.digest !== expected.digest
+          || row.revision !== expected.revision) throw Error('detached_settle_row_changed');
+        checkTarget();
+        db.exec(`CREATE TABLE IF NOT EXISTS detached_owner_settlement (
+          operation TEXT PRIMARY KEY, previous_status TEXT NOT NULL, native TEXT,
+          quote TEXT NOT NULL, quote_date TEXT NOT NULL, settled_at INTEGER NOT NULL
+        )`);
+        db.prepare('INSERT INTO detached_owner_settlement VALUES (?,?,?,?,?,?)')
+          .run(operation, row.status, row.native, quote, quoteDate, Date.now());
+        // Terminal rows need a non-null native field. An empty value records the lack of native proof.
+        db.prepare("UPDATE detached_send_v1 SET status='terminal',native=COALESCE(native,''),outcome='interrupted' WHERE operation=?")
+          .run(operation);
+        db.exec('COMMIT');
+        return this.settledReceipt({ ...row, status: 'terminal', outcome: 'interrupted' });
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    });
   }
 
   beforeWrite(operation: string) {

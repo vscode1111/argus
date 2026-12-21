@@ -11,9 +11,16 @@ import { graphFamilyOutstanding } from './graphFamily';
 import { pendingGraphDelivery, resumeGraphDelivery, scheduledRetry } from './agentDelivery';
 import { dirname, join } from 'node:path';
 import { CONFIG_PATH, hubDiagnostics, refreshHubVaultProof } from './config';
+import { CodexSession } from './providers/codex';
 
 const company = 'scub111g';
 const keyPattern = /^[0-9a-f]{64}$/;
+
+function calendarDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
 
 // The regular discovery nonce is also available to agent tools. The owner supplies a separate
 // key when starting the daemon. Consume it before the server can spawn a provider or helper.
@@ -100,16 +107,51 @@ export function createHubPilotOperator() {
       } catch { return fail('graph_window_marker_unavailable'); }
     }
     if (action !== 'status' && action !== 'freeze' && action !== 'hub' && action !== 'legacy'
-      && action !== 'import' && action !== 'release') return fail('hub_pilot_invalid_request');
+      && action !== 'import' && action !== 'release' && action !== 'settle-detached') return fail('hub_pilot_invalid_request');
     if ((action === 'import' || action === 'release')
       && (typeof sessionId !== 'string' || !/^(codex|claude):[\w-]{1,128}$/.test(sessionId))) return fail('hub_pilot_invalid_request');
     if (action === 'import' && (!Number.isSafeInteger(bindingGeneration) || (bindingGeneration as number) < 1)) {
       return fail('hub_pilot_invalid_request');
     }
+    if (action === 'settle-detached' && hubInterlockEnabled()) return fail('detached_settle_interlock_enabled');
     if (mutating && action !== 'status') return fail('hub_pilot_operator_busy');
     if (action !== 'status' && graphDraining()) return fail('graph_window_draining');
     if (action !== 'status') mutating = true;
     try {
+      if (action === 'settle-detached') {
+        const { operationId, quote, quoteDate } = request;
+        if (typeof operationId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(operationId)) return fail('hub_pilot_invalid_request');
+        if (typeof quote === 'string' && /["\p{Cc}]/u.test(quote)) return fail('detached_settle_quote_invalid');
+        if (typeof quote !== 'string' || !quote.trim()) return fail('detached_settle_quote_required');
+        if (!calendarDate(quoteDate)) return fail('detached_settle_bad_date');
+        const receipts = detachedReceipts(agentGraphPath());
+        if (!receipts) return fail('detached_owner_unavailable');
+        const candidate = receipts.staleSettlementCandidate(operationId);
+        const { session } = candidate;
+        const checkTarget = () => {
+          const evidence = graphEvidence(session);
+          if (evidence.kind !== 'company' || evidence.company !== company) throw Error('detached_settle_target_unproven');
+          const targets = listAgentStates().filter(state => state.sessionId === session);
+          if (targets.some(state => state.pendingInputs || state.runtime?.active
+            || state.currentProc && !state.cliDone || state.stopping || state.interaction || scheduledRetry(state)
+            || state.pendingBgTasks.size || state.pendingFollowUp || state.pendingFollowUpScheduled)) {
+            throw Error('detached_settle_target_busy');
+          }
+          const runtime = targets[0]?.runtime;
+          if (targets.length !== 1 || !(runtime instanceof CodexSession)) throw Error('detached_settle_target_unproven');
+          return runtime;
+        };
+        const target = checkTarget();
+        const receipt = await target.withSettlementIdleProof(session, verify => {
+          if (graphDraining()) throw Error('graph_window_draining');
+          if (hubInterlockEnabled()) throw Error('detached_settle_interlock_enabled');
+          return receipts.settleStale(candidate, quote, quoteDate, () => {
+            if (checkTarget() !== target) throw Error('detached_settle_target_unproven');
+            verify();
+          });
+        });
+        return { ok: true, receipt };
+      }
       const store = hubInterlockEnabled() ? hubInterlock().store : undefined;
       if (action === 'status') return { ok: true, status: status(store) };
       if (!store) return fail('hub_interlock_disabled');

@@ -30,7 +30,25 @@ if (process.env.ARGUS_HUB_INTERLOCK_DB) {
   };
 }
 const request = AppServerRpc.prototype.request;
+const settlementRpcs = new Map();
+const settlementProbe = setInterval(() => {
+  if (!setting('settlement-active')) return;
+  const threadId = fs.readFileSync(file('settlement-active'), 'utf8');
+  const rpc = settlementRpcs.get(threadId);
+  if (!rpc) return;
+  fs.unlinkSync(file('settlement-active'));
+  rpc.onMessage('thread/status/changed', { threadId, status: { type: 'active' } });
+  rpc.onMessage('turn/started', { threadId, turn: { id: 'observed-turn', status: 'inProgress' } });
+  fs.writeFileSync(file('settlement-observed'), '');
+}, 20);
+settlementProbe.unref();
 AppServerRpc.prototype.request = async function(method, params, before, after, proof) {
+  if (method === 'turn/start' && setting('settlement-idle')) settlementRpcs.set(params.threadId, this);
+  if (method === 'thread/read' && settlementRpcs.get(params.threadId) === this && setting('settlement-idle')) {
+    fs.writeFileSync(file('settlement-read'), '');
+    while (setting('settlement-hold')) await new Promise(resolve => setTimeout(resolve, 5));
+    return { thread: { id: params.threadId, cwd: root, status: { type: 'idle' } } };
+  }
   if (method === 'thread/start' && setting('slot-start-hold')) {
     fs.writeFileSync(file('slot-start-ready'), '');
     while (setting('slot-start-hold')) await new Promise(resolve => setTimeout(resolve, 5));

@@ -9,7 +9,7 @@ const { homedir } = require('node:os');
 const { privateQuestionServer } = require('./fixtures/private-question-server.cjs');
 const { WebSocket } = require('ws');
 
-async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot, pilotOwnerKey) {
+async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot, pilotOwnerKey, company) {
   const server = await privateQuestionServer({
     providerPreload: path.join(__dirname, 'fixtures/delivery-spawn.cjs'),
     serverPreload: path.join(__dirname, shadow ? 'fixtures/detached-shadow.cjs' : 'fixtures/detached-rpc.cjs'),
@@ -44,7 +44,7 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
   }
   const doc = { version: 1, goal: { title: 'Inventory', status: 'active', profile: 'normal',
     profileRevision: 1, createdAt: 1, updatedAt: 1 }, workers: {}, reviewCycles: [] };
-  const scope = { company: shadow ? 'scub111g' : 'inventory', goal: 'stock' };
+  const scope = { company: company ?? (shadow ? 'scub111g' : 'inventory'), goal: 'stock' };
   const worker = { role: 'work', workspace: server.dir, providerId: 'codex', model: 'inventory-model',
     effort: 'low', mode: 'edit', title: 'Stock', profile: 'normal', sessionId: null };
   async function registerWorker(socket, bindingScope, key = 'worker', specification = worker, revision = 0, parentId = owner) {
@@ -183,6 +183,217 @@ test('S3a cutover status works with both switches off and reports the latched sh
   assert.deepEqual((await pilotWire(server, status)).status, first.status);
   assert.equal((await pilotWire(server, { ...status, action: 'freeze' })).code, 'hub_interlock_disabled');
   assert.equal(fs.existsSync(path.join(server.dir, 'hub-interlock.sqlite')), false);
+});
+
+for (const previous of ['admitted', 'dispatch-unknown']) {
+  test(`S3a owner settles a stale ${previous} detached send exactly once`, async t => {
+    const ownerKey = randomBytes(32).toString('hex');
+    const { server, parent, client, operation, request } = await fixture(t, true, undefined, false, 'claude', undefined, false, ownerKey, 'scub111g');
+    fs.writeFileSync(marker(server, 'settlement-idle'), '');
+    const op = (extra = {}) => pilotWire(server, { action: 'settle-detached', ownerKey, operationId: operation.operationId,
+      quote: 'Close the stale inventory turn.', quoteDate: '2024-02-29', ...extra });
+    const lookup = async () => (await request(parent, { ...operation, type: 'getDetachedReceipt' })).receipt;
+    const send = (operationId, text) => request(parent, { ...operation, operationId, type: 'sendDetached', text });
+    assert.ok((await send(operation.operationId, 'Prepare inventory')).receipt?.turnId);
+    await until(() => fs.existsSync(marker(server, 'terminal')));
+    const original = await lookup();
+    assert.equal(original.status, 'terminal');
+
+    const { DatabaseSync } = require('node:sqlite');
+    function receiptDb(action) {
+      const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'));
+      try { return action(db); } finally { db.close(); }
+    }
+    const row = () => ({ ...receiptDb(db => db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(operation.operationId)) });
+    const native = previous === 'admitted' ? original.turnId : null;
+    receiptDb(db => db.prepare('UPDATE detached_send_v1 SET status=?, native=?, outcome=NULL WHERE operation=?')
+      .run(previous, native, operation.operationId));
+    const current = row();
+    const unchanged = async (code, extra) => {
+      const before = row();
+      assert.equal((await op(extra)).code, code);
+      assert.deepEqual(row(), before);
+    };
+    await unchanged('detached_settle_current_boot');
+    receiptDb(db => db.prepare('UPDATE detached_send_v1 SET boot=? WHERE operation=?').run('prior-fixture-boot', operation.operationId));
+    assert.notEqual(row().boot, current.boot);
+    await unchanged('detached_settle_not_found', { operationId: randomUUID() });
+    await unchanged('detached_settle_quote_required', { quote: '   ' });
+    await unchanged('detached_settle_bad_date', { quoteDate: '2025-02-29' });
+    await unchanged('hub_pilot_owner_required', { agentToken: operation.agentToken });
+    await unchanged('hub_pilot_owner_required', { ownerKey: undefined });
+
+    if (previous === 'admitted') {
+      await beginStreaming(client, 'Hold inventory');
+      await unchanged('detached_settle_target_busy');
+      client.send({ type: 'stop' });
+      await client.wait(frame => frame.type === 'done');
+    }
+    assert.equal((await send(randomUUID(), 'Blocked by stale inventory')).error?.code, 'receipt_unresolved_dispatch');
+    const before = writes(server);
+    assert.equal((await lookup()).status, previous === 'admitted' ? 'outcome-unknown' : 'dispatch-unknown');
+    const cli = spawn(process.execPath, [path.resolve(__dirname, '../scripts/hub-pilot.js'), 'settle-detached', operation.operationId,
+      '--quote', 'Close the stale inventory turn.', '--quote-date', '2024-02-29'], {
+      env: { ...process.env, ARGUS_DAEMON_FILE: path.join(server.dir, 'daemon.json') }, windowsHide: true,
+    });
+    cli.stdin.end(ownerKey + '\n');
+    let stdout = '', stderr = '';
+    cli.stdout.on('data', chunk => { stdout += chunk; });
+    cli.stderr.on('data', chunk => { stderr += chunk; });
+    const exit = await new Promise((resolve, reject) => { cli.once('error', reject); cli.once('close', resolve); });
+    assert.equal(exit, 0, stderr || stdout);
+    assert.ok(fs.existsSync(marker(server, 'settlement-read')));
+    const settled = await lookup();
+    assert.deepEqual(settled, { ...original, status: 'terminal', turnId: native, outcome: 'interrupted', ownerSettled: true });
+    assert.deepEqual(await lookup(), settled);
+    if (process.platform === 'win32' && process.env.ARGUS_TEST_SETTLEMENT_RUNBOOK) {
+      const doc = fs.readFileSync(process.env.ARGUS_TEST_SETTLEMENT_RUNBOOK, 'utf8');
+      const block = /```powershell\r?\n(\$SettlementReceiptChecked = \$false[\s\S]*?)\r?\n```/.exec(doc)?.[1];
+      assert.ok(block, 'the runbook supplies an executable authorized lookup');
+      const script = path.join(server.dir, 'settlement-lookup.ps1');
+      fs.writeFileSync(script, [
+        'param($S3aNodeExe,$PilotDiscovery,$ReviewWorkspace,$PilotGoal,$SettlementWorkerKey,$SettlementSessionId,$StaleDetachedId,$NativeId)',
+        '$SettledTurnId = if ($NativeId -ne "missing-native-id") { $NativeId } else { $null }',
+        block,
+        'if (!$SettlementReceiptChecked) { exit 1 }',
+      ].join('\r\n'));
+      const env = { ...process.env, ARGUS_AGENT_TOKEN: operation.agentToken, ARGUS_DAEMON_FILE: path.join(server.dir, 'daemon.json') };
+      const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script,
+        process.execPath, path.join(server.dir, 'daemon.json'), server.dir, operation.goal, operation.key,
+        operation.sessionId, operation.operationId];
+      const options = { env, cwd: server.dir, windowsHide: true };
+      await promisify(execFile)('powershell.exe', [...args, native ?? 'missing-native-id'], options);
+      await assert.rejects(promisify(execFile)('powershell.exe', [...args, 'different-turn'], options),
+        error => error.code === 1 && error.stderr.includes('Review receipt did not match the owner settlement'));
+    }
+    assert.deepEqual((await send(operation.operationId, 'Prepare inventory')).receipt, settled);
+    await unchanged('detached_settle_status');
+    const audit = receiptDb(db => db.prepare('SELECT * FROM detached_owner_settlement WHERE operation=?').all(operation.operationId));
+    assert.equal(audit.length, 1);
+    assert.deepEqual({ ...audit[0], settled_at: undefined }, { operation: operation.operationId, previous_status: previous,
+      native, quote: 'Close the stale inventory turn.', quote_date: '2024-02-29', settled_at: undefined });
+    assert.ok(Number.isSafeInteger(audit[0].settled_at) && audit[0].settled_at <= Date.now());
+    assert.equal(writes(server), before);
+    assert.ok((await send(randomUUID(), 'Resume inventory review')).receipt?.turnId);
+    assert.equal(writes(server), before + 1);
+    assert.equal(fs.existsSync(path.join(server.dir, 'interlock.sqlite')), false);
+  });
+}
+
+async function staleSettlementFixture(t, interlock = false) {
+  const ownerKey = randomBytes(32).toString('hex');
+  const { server, parent, client, operation, request } = await fixture(t, true, undefined, false, 'claude', undefined, interlock, ownerKey, 'scub111g');
+  fs.writeFileSync(marker(server, 'settlement-idle'), '');
+  const reply = await request(parent, { ...operation, type: 'sendDetached', text: 'Prepare inventory' });
+  assert.ok(reply.receipt?.turnId, JSON.stringify(reply));
+  await until(() => fs.existsSync(marker(server, 'terminal')));
+  const { DatabaseSync } = require('node:sqlite');
+  const dbAction = action => {
+    const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'));
+    try { db.exec('PRAGMA busy_timeout=1000'); return action(db); } finally { db.close(); }
+  };
+  await until(() => dbAction(db => db.prepare('SELECT status FROM detached_send_v1 WHERE operation=?').get(operation.operationId)).status === 'terminal');
+  dbAction(db => db.prepare("UPDATE detached_send_v1 SET boot='prior-boot',status='admitted',outcome=NULL WHERE operation=?").run(operation.operationId));
+  const snapshot = () => dbAction(db => ({
+    row: db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(operation.operationId),
+    audit: db.prepare("SELECT 1 FROM sqlite_schema WHERE name='detached_owner_settlement'").get()
+      ? db.prepare('SELECT * FROM detached_owner_settlement').all() : [],
+  }));
+  const settle = (extra = {}) => pilotWire(server, { action: 'settle-detached', ownerKey, operationId: operation.operationId,
+    quote: 'Close the stale inventory turn.', quoteDate: '2024-02-29', ...extra });
+  const refuses = async code => {
+    const before = snapshot();
+    assert.equal((await settle()).code, code);
+    assert.deepEqual(snapshot(), before);
+  };
+  return { server, client, operation, snapshot, refuses, settle, ownerKey, dbAction };
+}
+
+test('S3a settlement refuses observed native activity even when the runtime is locally inactive', async t => {
+  const { server, operation, refuses } = await staleSettlementFixture(t);
+  fs.writeFileSync(marker(server, 'settlement-active'), operation.sessionId.slice('codex:'.length));
+  await until(() => fs.existsSync(marker(server, 'settlement-observed')));
+  await refuses('detached_settle_target_busy');
+});
+
+test('S3a settlement refuses a cold graph-only target after a private restart', async t => {
+  const { server, refuses } = await staleSettlementFixture(t);
+  await server.restart();
+  await refuses('detached_settle_target_unproven');
+});
+
+test('S3a settlement fences starts during the idle read and rechecks the row before auditing', async t => {
+  const { server, client, operation, snapshot, settle, dbAction } = await staleSettlementFixture(t);
+  fs.writeFileSync(marker(server, 'settlement-hold'), '');
+  fs.writeFileSync(marker(server, 'count-attempts'), '');
+  const pending = settle();
+  try {
+    await until(() => fs.existsSync(marker(server, 'settlement-read')));
+    client.send({ type: 'send', text: 'Do not start a competing inventory review' });
+    await client.wait(frame => frame.type === 'providerNotice' && frame.message === 'detached_settle_target_busy');
+    assert.equal(fs.existsSync(marker(server, 'attempts')), false);
+    dbAction(db => db.prepare("UPDATE detached_send_v1 SET boot='different-prior-boot' WHERE operation=?").run(operation.operationId));
+    const before = snapshot();
+    fs.unlinkSync(marker(server, 'settlement-hold'));
+    assert.equal((await pending).code, 'detached_settle_row_changed');
+    assert.deepEqual(snapshot(), before);
+  } finally {
+    fs.rmSync(marker(server, 'settlement-hold'), { force: true });
+    await pending;
+  }
+});
+
+for (const mode of ['legacy', 'frozen', 'hub', 'replacement']) {
+  test(`S3a settlement refuses enabled interlock in ${mode} without reading the store`, async t => {
+    const { server, refuses } = await staleSettlementFixture(t, true);
+    const { HubInterlockStore } = require('../out/backend/hubInterlockStore');
+    const file = path.join(server.dir, 'interlock.sqlite');
+    new HubInterlockStore(file).setCompanyMode('scub111g', mode === 'replacement' ? 'hub' : mode, 1);
+    if (mode === 'replacement') {
+      fs.renameSync(file, file + '.prior');
+      assert.equal(new HubInterlockStore(file).lostState, true);
+    }
+    const before = fs.readFileSync(file);
+    await refuses('detached_settle_interlock_enabled');
+    assert.deepEqual(fs.readFileSync(file), before);
+  });
+}
+
+test('S3a settlement refuses a copied Hub receipt even with the interlock disabled', async t => {
+  const { operation, refuses, dbAction } = await staleSettlementFixture(t);
+  dbAction(db => {
+    db.exec('ALTER TABLE detached_send_v1 ADD COLUMN hub_receipt TEXT');
+    db.prepare('UPDATE detached_send_v1 SET hub_receipt=? WHERE operation=?').run('{"status":"admitted"}', operation.operationId);
+  });
+  await refuses('detached_settle_hub_receipt');
+});
+
+test('S3a settlement preserves PowerShell 5.1 quote text or refuses it without mutation', { skip: process.platform !== 'win32' }, async t => {
+  const { server, operation, ownerKey, snapshot } = await staleSettlementFixture(t);
+  const cli = path.resolve(__dirname, '../scripts/hub-pilot.js');
+  const script = '$env:SETTLEMENT_KEY | & $env:SETTLEMENT_NODE $env:SETTLEMENT_CLI settle-detached $env:SETTLEMENT_OP --quote-base64 $env:SETTLEMENT_QUOTE --quote-date 2024-02-29; exit $LASTEXITCODE';
+  async function invoke(quote) {
+    try {
+      const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        windowsHide: true, env: { ...process.env, ARGUS_DAEMON_FILE: path.join(server.dir, 'daemon.json'),
+          SETTLEMENT_NODE: process.execPath, SETTLEMENT_CLI: cli, SETTLEMENT_OP: operation.operationId,
+          SETTLEMENT_KEY: ownerKey, SETTLEMENT_QUOTE: Buffer.from(quote).toString('base64') },
+      });
+      return { exit: 0, ...JSON.parse(stdout) };
+    } catch (error) {
+      return { exit: error.code, ...JSON.parse(error.stdout || '{}') };
+    }
+  }
+  const before = snapshot();
+  assert.deepEqual(await invoke('Close "inventory" turn.'), { exit: 1, type: 's3aPilot', ok: false, code: 'detached_settle_quote_invalid' });
+  assert.deepEqual(snapshot(), before);
+  const quote = 'Закрыть проверку склада без повтора.';
+  for (const invalid of ['Line\nbreak', 'End\u007f']) {
+    assert.equal((await invoke(invalid)).code, 'detached_settle_quote_invalid');
+    assert.deepEqual(snapshot(), before);
+  }
+  assert.equal((await invoke(quote)).exit, 0);
+  assert.equal(snapshot().audit[0].quote, quote);
 });
 
 test('S3a cutover owner commands freeze, import, activate, report release blockers, and return to legacy', pilotBuild, async t => {

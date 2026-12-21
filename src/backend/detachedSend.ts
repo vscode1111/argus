@@ -179,6 +179,8 @@ async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, in
 async function shadowedDetached(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void, reserved: (id: string) => boolean) {
   const evidence: DetachedShadowEvidence = {};
   function publish(receipt?: Awaited<ReturnType<typeof detachedCommandOriginal>>, error?: unknown) {
+    // Owner settlement releases the local fence. It is not a native outcome observation.
+    if (receipt && 'ownerSettled' in receipt) return;
     if (msg.type === 'getDetachedReceipt' && !receipt) return;
     const key = typeof msg.operationId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(msg.operationId)
       ? 'detached:' + msg.operationId : undefined;

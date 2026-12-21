@@ -239,6 +239,7 @@ function sameSelection(a: ProviderSelection, b: ProviderSelection): boolean {
 }
 
 const CONFIGURATION_HISTORY_LIMIT = 64;
+const settlementReads = new Set<string>();
 
 export class CodexSession implements AgentSession {
   private threadId?: string;
@@ -247,6 +248,8 @@ export class CodexSession implements AgentSession {
   private busy = false;
   private stopping?: Promise<void>;
   private startPending?: Promise<void>;
+  private threadActivityRevision = 0;
+  private observedThreadBusy = false;
   private detached?: {
     hooks: NonNullable<SendAdmission['detached']>;
     turnId?: string;
@@ -333,6 +336,36 @@ export class CodexSession implements AgentSession {
       if (this.busy) this.fail(error);
       else this.dispose();
     };
+  }
+
+  async withSettlementIdleProof<T>(session: string, settle: (verify: () => void) => T): Promise<T> {
+    if (settlementReads.has(session)) throw Error('detached_settle_target_busy');
+    settlementReads.add(session);
+    const revision = this.threadActivityRevision;
+    const workspace = physicalWorkspaceIdentity(this.state.workspaceDir);
+    const deadline = performance.now() + 5000;
+    const verify = () => {
+      if (this.busy || this.startPending || this.stopping || this.observedThreadBusy) throw Error('detached_settle_target_busy');
+      if (!workspace || physicalWorkspaceIdentity(this.state.workspaceDir) !== workspace || this.state.sessionId !== session
+        || this.state.runtime !== this || this.liveRelayThread !== session || this.threadActivityRevision !== revision
+        || performance.now() >= deadline) throw Error('detached_settle_target_unproven');
+    };
+    try {
+      verify();
+      const id = nativeId(session);
+      let result: JsonObject;
+      try { result = await this.rpc.request('thread/read', { threadId: id, includeTurns: false }); }
+      catch { throw Error('detached_settle_target_unproven'); }
+      verify();
+      const thread = object(result.thread);
+      if (thread.id !== id || typeof thread.cwd !== 'string' || physicalWorkspaceIdentity(thread.cwd) !== workspace) {
+        throw Error('detached_settle_target_unproven');
+      }
+      const status = object(thread.status).type;
+      if (status === 'active') throw Error('detached_settle_target_busy');
+      if (status !== 'idle') throw Error('detached_settle_target_unproven');
+      return settle(verify);
+    } finally { settlementReads.delete(session); }
   }
 
   getSessionControl(): SessionControl {
@@ -476,6 +509,7 @@ export class CodexSession implements AgentSession {
   }
 
   private async sendTurn(input: TurnInput, admission?: SendAdmission, hubGate?: HubWriteGate, handoff?: ConfigurationOperation): Promise<void> {
+    this.checkSettlementFence();
     // Off, the body below runs exactly as before. On, a plain, legacy or fresh conversation runs it
     // too, with one identity veto at the native frame; managed work runs it once admitted.
     let localVeto: (() => void) | undefined;
@@ -671,8 +705,13 @@ export class CodexSession implements AgentSession {
   }
 
   private checkTurnStart(): void {
+    this.checkSettlementFence();
     if (this.closed) throw new AdmissionCancelled();
     if (this.stopping) throw new StoppedBeforeTurnWrite();
+  }
+
+  private checkSettlementFence(): void {
+    if (this.state.sessionId && settlementReads.has(this.state.sessionId)) throw Error('detached_settle_target_busy');
   }
 
   private announceInput(input: TurnInput) {
@@ -968,6 +1007,17 @@ export class CodexSession implements AgentSession {
 
   private receive(method: string, params: JsonObject, requestId?: string | number, allowLongBuildEvidence = true): void {
     if (this.closed) return;
+    if (this.threadId && params.threadId === this.threadId) {
+      if (method === 'thread/status/changed') {
+        this.threadActivityRevision++;
+        const status = object(params.status).type;
+        if (status === 'idle') this.observedThreadBusy = false;
+        else if (!this.busy) this.observedThreadBusy = true;
+      } else if (method === 'turn/started' || method === 'turn/completed') {
+        this.threadActivityRevision++;
+        if (method === 'turn/started' && !this.busy) this.observedThreadBusy = true;
+      }
+    }
     const resume = this.relayResumeStatus;
     if (resume && params.threadId === resume.thread &&
         (method === 'turn/started' || method === 'thread/status/changed' && object(params.status).type !== 'idle')) {

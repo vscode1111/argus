@@ -6,11 +6,20 @@ const { createInterface } = require('node:readline');
 async function main() {
   const [action, sessionId, generation, ...rest] = process.argv.slice(2);
   const bindingGeneration = action === 'import' && /^\d+$/.test(generation ?? '') ? Number(generation) : undefined;
+  const settle = action === 'settle-detached' && /^[A-Za-z0-9_-]{1,128}$/.test(sessionId ?? '')
+    && ['--quote', '--quote-base64'].includes(generation) && rest.length === 3 && rest[1] === '--quote-date';
+  let quote = rest[0];
+  if (settle && generation === '--quote-base64') {
+    const bytes = Buffer.from(quote, 'base64');
+    if (quote.length > 16384 || bytes.toString('base64') !== quote) throw Error('detached_settle_quote_invalid');
+    try { quote = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+    catch { throw Error('detached_settle_quote_invalid'); }
+  }
   const valid = ['status', 'vault-proof', 'freeze', 'hub', 'legacy', 'drain', 'resume-graph', 'graph-window-status'].includes(action) && !sessionId
     || action === 'abort-graph' && /^[\w-]{1,128}$/.test(sessionId ?? '') && generation === undefined
     || action === 'release' && sessionId && generation === undefined
     || action === 'import' && sessionId && Number.isSafeInteger(bindingGeneration) && bindingGeneration > 0;
-  if (!valid || rest.length) throw Error('Usage: node scripts/hub-pilot.js status|vault-proof|freeze|hub|legacy|drain|resume-graph|graph-window-status|abort-graph <store-id>|import <session> <generation>|release <session>');
+  if (!settle && (!valid || rest.length)) throw Error('Usage: node scripts/hub-pilot.js status|vault-proof|freeze|hub|legacy|drain|resume-graph|graph-window-status|abort-graph <store-id>|import <session> <generation>|release <session>|settle-detached <operationId> (--quote <text>|--quote-base64 <UTF-8 Base64>) --quote-date YYYY-MM-DD');
   if (process.stdin.isTTY) throw Error('Pass the owner key on stdin using a masked prompt');
   if (process.env.ARGUS_AGENT_TOKEN || process.env.ARGUS_AGENT_SCOPE_TOKEN) throw Error('hub_pilot_owner_required');
   const input = createInterface({ input: process.stdin, terminal: false });
@@ -31,7 +40,8 @@ async function main() {
       socket.close();
       reject(Error('Argus pilot command timed out. Read status before retrying.'));
     }, 20000);
-    socket.addEventListener('open', () => socket.send(JSON.stringify({ type: 's3aPilot', action, ownerKey, sessionId, bindingGeneration })));
+    const fields = settle ? { operationId: sessionId, quote, quoteDate: rest[2] } : { sessionId, bindingGeneration };
+    socket.addEventListener('open', () => socket.send(JSON.stringify({ type: 's3aPilot', action, ownerKey, ...fields })));
     socket.addEventListener('message', event => {
       const result = JSON.parse(event.data);
       if (result.type === 's3aPilot') resolve(result);
