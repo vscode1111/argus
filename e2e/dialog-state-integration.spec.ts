@@ -169,6 +169,7 @@ test.describe('dialog state persistence (integration)', () => {
     await expect(dialog).toHaveCount(0);
 
     dialog = await openAccount();
+    await expect.poll(() => dialog.boundingBox()).not.toBeNull();
     const reopened = await dialog.boundingBox();
     if (!reopened) throw new Error('no reopened box');
     expect(Math.abs(reopened.x - moved.x)).toBeLessThan(3);

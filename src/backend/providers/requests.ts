@@ -13,7 +13,7 @@ import { readConfig, writeConfig } from '../config';
 import type { ProviderSelection } from '../../shared/provider';
 import { deleteSessionStats, readSessionTaskKeys } from '../sessionStats';
 import { checkManagedApprovalAnswer, projectApproval } from '../managedApproval';
-import { filterHubVisible, hubInterlockEnabled, isHubHidden } from '../hubInterlock';
+import { filterHubVisible, hubInterlockEnabled, isHubHidden, routeHubSend } from '../hubInterlock';
 
 function saveDefaultSelection(selection: ProviderSelection): void {
   const config = readConfig();
@@ -31,6 +31,13 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
   const selection = viewing ? selectionFor(viewing, state.workspaceDir) : state.selection;
   if (!handled.has(type) && !(selection.providerId !== 'claude' && ['getUsageLimits', 'getUsageInsights', 'login', 'loginCode'].includes(type))) return false;
   const reply = (value: object) => { if (ws.readyState === 1) ws.send(JSON.stringify({ providerId: selection.providerId, requestId: msg.requestId, ...value })); };
+  const checkAntigravityAuthority = (providerId: string) => {
+    if (providerId !== 'antigravity' || !hubInterlockEnabled()) return;
+    const target = viewing ? { ...state, sessionId: viewing } : state;
+    const route = routeHubSend(target, { mode: 'edit' }, { active: false });
+    if (!route.local) throw new Error('Antigravity managed routes are unsupported');
+    route.veto();
+  };
   try {
     const p = provider(selection.providerId);
     if (type === 'getProviders') {
@@ -65,6 +72,7 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
       if (msg.providerId !== undefined && typeof msg.providerId !== 'string') throw new Error('Invalid provider');
       const providerId = string(msg.providerId) || state.selection.providerId;
       if (state.sessionId && providerId !== state.selection.providerId) throw new Error('An existing conversation cannot change provider');
+      checkAntigravityAuthority(providerId);
       const target = provider(providerId);
       const base = providerId === state.selection.providerId ? state.selection : defaultSelection(providerId);
       const next: ProviderSelection = {
@@ -80,6 +88,7 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
       authorize();
       if (channel.getClientState(ws) !== state || channel.getViewingSessionId(ws)) throw new Error('Conversation changed; try again');
       if (state.runtime?.active || state.currentProc && !state.cliDone) throw new Error('Wait for the active turn before configuring this conversation');
+      checkAntigravityAuthority(providerId);
       state.runtime?.dispose(); state.runtime = undefined;
       state.selection = next; persistSelection(state);
       state.broadcast(JSON.stringify(selectionMessage(state)));
@@ -105,6 +114,7 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
       reply({ type: 'providerNotice', message: 'Saved for new conversations' });
     } else if (['switchModel', 'switchEffort', 'switchThinking'].includes(type)) {
       if (msg.providerId !== undefined && msg.providerId !== selection.providerId) throw new Error('Provider selection changed; try again');
+      checkAntigravityAuthority(selection.providerId);
       const next = { ...selection };
       if (type === 'switchModel') { next.model = string(msg.model); next.effort = ''; }
       if (type === 'switchEffort') next.effort = string(msg.effort);
@@ -116,6 +126,7 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
       await p.validate(next);
       authorize();
       if (channel.getClientState(ws) !== state || (channel.getViewingSessionId(ws) || undefined) !== viewing) throw new Error('Conversation changed; try again');
+      checkAntigravityAuthority(selection.providerId);
       const detached = channel.detachToBrowsedSession(ws);
       if (detached) { state = detached; init(state); }
       state.errorRetry?.cancel(true);

@@ -374,8 +374,10 @@ test('cards show the turn time and tokens as a second line, ticking only while r
   const panel = page.getByRole('region', { name: 'Linked sessions' });
   const running = panel.getByRole('button', { name: /Stock worker/ }).getByTestId('turn-stats');
   const finished = panel.getByRole('button', { name: /Finished worker/ }).getByTestId('turn-stats');
-  await expect(running).toHaveText(/^442\.730 ↓ 191 ↑ 1\d+s \(\d+s\)$/);
-  const finishedStats = '1.200 ↓ 80 ↑ 3m 15s';
+  const [expectedRunningTokens, expectedFinishedTokens] = await page.evaluate(() => [(442730).toLocaleString(), (1200).toLocaleString()]);
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await expect(running).toHaveText(new RegExp(`^${esc(expectedRunningTokens)} ↓ 191 ↑ 1\\d+s \\(\\d+s\\)$`));
+  const finishedStats = `${expectedFinishedTokens} ↓ 80 ↑ 3m 15s`;
   await expect(finished).toHaveText(finishedStats);
   const first = await running.textContent();
   await expect.poll(() => running.textContent(), { timeout: 3000 }).not.toBe(first);

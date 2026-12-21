@@ -8,6 +8,7 @@
  * `nativeClaudeSessionId`.
  */
 export const CLAUDE_SESSION_PREFIX = 'claude:';
+export const ANTIGRAVITY_SESSION_PREFIX = 'antigravity:';
 const BARE_UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 /** A bare Claude UUID becomes `claude:<uuid>`; anything else is returned unchanged. */
@@ -22,6 +23,15 @@ export function nativeClaudeSessionId(id: string): string {
 
 export function isClaudeSessionId(id: string): boolean {
   return id.startsWith(CLAUDE_SESSION_PREFIX) || BARE_UUID.test(id);
+}
+
+/** The ID the Antigravity CLI uses. */
+export function nativeAntigravitySessionId(id: string): string {
+  return id.startsWith(ANTIGRAVITY_SESSION_PREFIX) ? id.slice(ANTIGRAVITY_SESSION_PREFIX.length) : id;
+}
+
+export function isAntigravitySessionId(id: string): boolean {
+  return id.startsWith(ANTIGRAVITY_SESSION_PREFIX);
 }
 
 export function sameSessionId(a: string | null | undefined, b: string | null | undefined): boolean {

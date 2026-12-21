@@ -99,8 +99,8 @@ test('account picker shows the initial Codex and GPT-6-Luna selection', { tag: [
   await expect(picker).toContainText('Codex');
   await picker.press('ArrowDown');
   const options = dialog.getByRole('listbox', { name: 'Providers' }).getByRole('option');
-  await expect(options).toHaveCount(2);
-  await expect(options.locator('[data-provider-icon]')).toHaveCount(2);
+  await expect(options).toHaveCount(3);
+  await expect(options.locator('[data-provider-icon]')).toHaveCount(3);
   for (const icon of await options.locator('[data-provider-icon]').all()) {
     await expect(icon).toBeVisible();
   }

@@ -299,15 +299,16 @@ export function attachClientHandlers(
       || hostDenied(msg.agentToken)) return;
     const s = channel.getClientState(ws);
     try { if (agentGraphService().isExpandedWorker(s.sessionId) && !hasApprovalHost(ws)) return; } catch { return; }
-    fenceHubStop(s);
+    s.runtime?.cancelPreparation?.();
+    if (hubInterlockEnabled()) fenceHubStop(s);
   };
   ws.on('message', (data: Buffer) => {
     let type = '';
     try { type = JSON.parse(data.toString()).type; } catch {}
     const queuedState = workerMutations.has(type) ? channel.getClientState(ws) : undefined;
     const finishQueued = queuedState && beginPendingInput(queuedState);
-    const tracksRetarget = hubInterlockEnabled() && retargeting.has(type);
-    if (type === 'stop' && hubInterlockEnabled()) fenceStopOnArrival(data);
+    const tracksRetarget = retargeting.has(type);
+    if (type === 'stop' && (hubInterlockEnabled() || queuedState?.runtime?.cancelPreparation)) fenceStopOnArrival(data);
     if (tracksRetarget) retargetsQueued++;
     const handle = async () => {
     // Resolve the session state fresh on every message so that after moveToNewSession

@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { ensureBuilt, ensureCompiled } from './daemonHelpers';
 import type { ArgusServer } from '../src/backend';
+const { removeFixtures } = require('./fixtures/remove-fixtures.cjs');
 
 test.describe('slash commands (integration)', () => {
   let workspace: string;
@@ -13,7 +14,8 @@ test.describe('slash commands (integration)', () => {
   const priorHome = process.env[homeVariable];
   const priorUsagePoll = process.env.ARGUS_USAGE_POLL;
 
-  test.beforeAll(async () => {
+  test.beforeAll(async ({ browser }) => {
+    void browser;
     fixtureHome = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-slash-home-'));
     const commands = path.join(fixtureHome, '.claude', 'commands');
     const skill = path.join(fixtureHome, '.claude', 'skills', 'quality-check');
@@ -30,11 +32,17 @@ test.describe('slash commands (integration)', () => {
     server = await startServer({ port: 0 });
   });
 
-  test.afterAll(() => {
-    server?.close();
+  test.afterAll(async () => {
+    if (server) {
+      const closed = new Promise<void>(resolve => server.httpServer.once('close', resolve));
+      server.close();
+      await closed;
+    }
     if (priorHome === undefined) delete process.env[homeVariable]; else process.env[homeVariable] = priorHome;
     if (priorUsagePoll === undefined) delete process.env.ARGUS_USAGE_POLL; else process.env.ARGUS_USAGE_POLL = priorUsagePoll;
-    if (fixtureHome) fs.rmSync(fixtureHome, { recursive: true, force: true });
+    if (fixtureHome) {
+      await removeFixtures([fixtureHome]);
+    }
   });
 
   test.beforeEach(async ({ page }) => {
@@ -55,8 +63,11 @@ test.describe('slash commands (integration)', () => {
     await expect(page.getByPlaceholder('Ask Argus')).toBeVisible();
   });
 
-  test.afterEach(() => {
-    if (workspace) fs.rmSync(workspace, { recursive: true, force: true });
+  test.afterEach(async () => {
+    try { (require('../out/backend/channel') as { destroyChannel?: (dir: string) => void }).destroyChannel?.(workspace); } catch {}
+    if (workspace) {
+      await removeFixtures([workspace]);
+    }
   });
 
   test('typing "/" loads real skills from server', { tag: ["@claude"] }, async ({ page }) => {

@@ -34,6 +34,10 @@ test.describe('code block copy button', () => {
 
     for (const width of [320, 780, 1280]) {
       await page.setViewportSize({ width, height: 700 });
+      await expect.poll(() => block.evaluate(el => ({
+        fits: el.scrollWidth <= el.clientWidth + 1,
+        height: el.clientHeight,
+      }))).toEqual({ fits: true, height: expect.any(Number) });
       const dims = await block.evaluate(el => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, height: el.clientHeight }));
       expect(dims.scrollWidth).toBeLessThanOrEqual(dims.clientWidth + 1);
       expect(dims.height).toBeGreaterThan(60);

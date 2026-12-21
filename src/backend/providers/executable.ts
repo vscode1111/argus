@@ -31,3 +31,24 @@ export function resolveCodexBinary(env: NodeJS.ProcessEnv = process.env, platfor
   }
   return 'codex';
 }
+
+export function resolveAntigravityBinary(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  if (env.ARGUS_AGY_BIN) return env.ARGUS_AGY_BIN;
+  if (platform !== 'win32') return 'agy';
+  const executable = (file: string): number | undefined => {
+    try { const stat = fs.statSync(file); return stat.isFile() ? stat.mtimeMs : undefined; }
+    catch { return undefined; }
+  };
+  const searchPath = env.PATH ?? env.Path ?? '';
+  for (const entry of searchPath.split(';')) {
+    const dir = entry.trim().replace(/^"|"$/g, '');
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const file = path.join(dir, 'agy.exe');
+    if (executable(file) !== undefined) return file;
+  }
+  if (env.LOCALAPPDATA) {
+    const localBin = path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe');
+    if (executable(localBin) !== undefined) return localBin;
+  }
+  return 'agy';
+}

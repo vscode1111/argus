@@ -85,6 +85,7 @@ export interface AgentSession {
   cancelConfiguration?(reason: string): void;
   send(input: TurnInput, admission?: SendAdmission): Promise<void>;
   stop(): Promise<void>;
+  cancelPreparation?(): void;
   respond(id: string, response: unknown): void;
   dispose(): void;
 }

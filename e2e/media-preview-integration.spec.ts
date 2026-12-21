@@ -3,6 +3,7 @@ import { WebSocket } from 'ws';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+const { removeFixtures } = require('./fixtures/remove-fixtures.cjs');
 
 /**
  * Video and audio against the real server: the grant round trip, the HTTP range
@@ -93,13 +94,22 @@ test.beforeAll(() => {
   fs.writeFileSync(txtPath, 'scub plain text fixture\n'.repeat(40), 'utf-8');
 });
 
-test.afterAll(() => {
-  fs.rmSync(workspace, { recursive: true, force: true });
+test.afterAll(async () => {
+  await removeFixtures([workspace]);
 });
 
 async function getNonce(): Promise<string> {
   const res = await fetch(`${BACKEND}/nonce`);
   return (await res.text()).trim();
+}
+
+async function closeClient(ws: WebSocket): Promise<void> {
+  if (ws.readyState === WebSocket.CLOSED) return;
+  await new Promise<void>(resolve => {
+    const timer = setTimeout(() => ws.terminate(), 5000);
+    ws.once('close', () => { clearTimeout(timer); resolve(); });
+    ws.close();
+  });
 }
 
 /**
@@ -196,7 +206,7 @@ test.describe('media grant and range streaming', () => {
       const second = await requestGrant(ws, frames, mp4Path);
       expect(second.grant.token).toBe(grant.token);
     } finally {
-      ws.close();
+      await closeClient(ws);
     }
   });
 
@@ -225,7 +235,7 @@ test.describe('media grant and range streaming', () => {
       expect(txt.binary).toBeUndefined();
       expect(String(txt.content)).toContain('scub plain text fixture');
     } finally {
-      ws.close();
+      await closeClient(ws);
     }
   });
 });
