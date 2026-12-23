@@ -839,6 +839,110 @@ test('identity: pending, unknown and tokenless sends are refused before any Hub 
   assert.equal(plain.turnStarts(), 1);
 });
 
+// A12: in hub mode the Hub admits only delegation into managed children. An orchestrator the
+// Hub does not bind is unknown, yet the owner's own UI input still reaches it locally.
+const ORCHESTRATOR = 'codex:inventory-orchestrator';
+function hubModeCompany(store, mode = 'hub') {
+  store.recordFirst(ORCHESTRATOR, 'unknown', 'inventory');
+  store.setCompanyMode('inventory', mode, 1);
+  return { pilotCompany: 'inventory', evidenceOf: () => ({ kind: 'company', company: 'inventory' }) };
+}
+
+test('A12: owner input to an unknown orchestrator in hub mode is written locally without a Hub call', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const double = hubDouble();
+  interlock(store, double.client, hubModeCompany(store));
+  const orchestrator = codexSession({ sessionId: ORCHESTRATOR });
+
+  await orchestrator.runtime.send(ownerSend('Plan the stock audit'));
+
+  assert.equal(orchestrator.turnStarts(), 1);
+  assert.equal(double.admits.length, 0);
+  assert.equal(store.identity(ORCHESTRATOR).state, 'unknown');
+});
+
+test('A12: owner input to an unknown Claude orchestrator in hub mode is written locally', async t => {
+  const store = new HubInterlockStore(storeFile());
+  const double = hubDouble();
+  store.recordFirst(CLAUDE_C, 'unknown', 'inventory');
+  store.setCompanyMode('inventory', 'hub', 1);
+  interlock(store, double.client, { pilotCompany: 'inventory', evidenceOf: () => ({ kind: 'company', company: 'inventory' }) });
+  const fake = fakeClaude();
+  useFakeSpawn(t, fake);
+  const { session } = claudeSession(CLAUDE_C);
+
+  await session.send(ownerSend('Summarize the audit plan'));
+
+  assert.equal(fake.writes.length, 1);
+  assert.equal(double.admits.length, 0);
+});
+
+test('A12: agent, relay and untagged sends to an unknown orchestrator stay refused', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const double = hubDouble();
+  interlock(store, double.client, hubModeCompany(store));
+  const orchestrator = codexSession({ sessionId: ORCHESTRATOR });
+
+  for (const principal of ['agent', 'owner-relay', 'system', 'tokenless']) {
+    const input = { text: `Delegated by ${principal}`, mode: 'edit' };
+    hub.tagHubPrincipal(input, principal);
+    await assert.rejects(orchestrator.runtime.send(input), error => error.code === 'hub_identity_unknown', principal);
+  }
+  await assert.rejects(orchestrator.runtime.send({ text: 'Untagged continuation', mode: 'edit' }),
+    error => error.code === 'hub_identity_unknown');
+
+  assert.equal(orchestrator.turnStarts(), 0);
+  assert.equal(double.admits.length, 0);
+});
+
+test('A12: owner input to an unknown orchestrator is refused while the company is frozen or after lost state', async () => {
+  const frozen = new HubInterlockStore(storeFile());
+  interlock(frozen, hubDouble().client, hubModeCompany(frozen, 'frozen'));
+  const duringFreeze = codexSession({ sessionId: ORCHESTRATOR });
+  await assert.rejects(duringFreeze.runtime.send(ownerSend('Plan during freeze')), error => error.code === 'hub_identity_unknown');
+  assert.equal(duringFreeze.turnStarts(), 0);
+
+  const file = storeFile();
+  fs.writeFileSync(`${file}.store-id`, 'lost-store-marker');
+  const lost = new HubInterlockStore(file);
+  assert.equal(lost.lostState, true);
+  interlock(lost, hubDouble().client, hubModeCompany(lost));
+  const afterLoss = codexSession({ sessionId: ORCHESTRATOR });
+  await assert.rejects(afterLoss.runtime.send(ownerSend('Plan after loss')), error => error.code === 'hub_identity_unknown');
+  assert.equal(afterLoss.turnStarts(), 0);
+});
+
+test('A12: owner local input is vetoed at the frame when the orchestrator became pending or the company froze', async () => {
+  for (const change of ['pending', 'frozen']) {
+    const store = new HubInterlockStore(storeFile());
+    interlock(store, hubDouble().client, hubModeCompany(store));
+    const orchestrator = codexSession({ sessionId: ORCHESTRATOR });
+    orchestrator.atFrame['turn/start'] = change === 'pending'
+      ? () => store.beginTransition(ORCHESTRATOR, 'import', 'T-import-orchestrator', 'inventory')
+      : () => store.setCompanyMode('inventory', 'frozen', 2);
+
+    await orchestrator.runtime.send(ownerSend(`Plan before ${change}`));
+
+    assert.equal(orchestrator.turnStarts(), 0, change);
+    const expected = change === 'pending' ? /hub_identity_changed/ : /hub_company_frozen/;
+    assert.match(orchestrator.events.find(event => event.type === 'error')?.text ?? '', expected);
+  }
+});
+
+test('A12: owner input to a managed child in hub mode still goes through Hub admission', async () => {
+  const store = new HubInterlockStore(storeFile());
+  makeManaged(store, 'codex:inventory-work', SELECTION, 'edit');
+  store.setCompanyMode('acme', 'hub', 1);
+  const double = hubDouble();
+  interlock(store, double.client, { pilotCompany: 'acme', evidenceOf: () => ({ kind: 'company', company: 'acme' }) });
+  const work = codexSession({ sessionId: 'codex:inventory-work' });
+
+  await work.runtime.send(ownerSend('Count the shelf stock'));
+
+  assert.equal(double.admits.length, 1);
+  assert.equal(work.turnStarts(), 1);
+});
+
 test('identity: a transition persists pending first and resolves only through decide', async () => {
   const store = new HubInterlockStore(storeFile());
   let answer = () => Promise.reject(new HubUnavailable());
