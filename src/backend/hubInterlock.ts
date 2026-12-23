@@ -386,7 +386,9 @@ export class HubInterlock {
       if (current === 'fresh') this.freshStates.add(state);
       return { local: true, veto: () => this.localVeto(state) };
     }
-    if (this.ownerLocal(current, input)) return { local: true, veto: () => this.localVeto(state, true) };
+    if (this.unboundLocal(current, this.principalOf(input, options.admission).principal)) {
+      return { local: true, veto: () => this.localVeto(state, true) };
+    }
     // Managed input is copied before any wait, so the mode the Hub approves is the one the provider writes.
     const frozen = { ...input, ...(input.images && { images: input.images.map(image => ({ ...image })) }) };
     const tag = this.principals.get(input);
@@ -394,13 +396,14 @@ export class HubInterlock {
     return { local: false, input: frozen, admit: () => this.admit(state, frozen, options) };
   }
   /**
-   * Owner input from the UI to a conversation that is not managed work (an orchestrator, a super
-   * outside the team, any company member the Hub does not bind) takes the local path: the Hub
-   * admits only delegation into managed children. It stays refused after lost state, where the
-   * conversation may still be bound, and while a transition holds the company frozen.
+   * Owner input from the UI, and the reports and notices Argus itself delivers (`system`), to a
+   * conversation that is not managed work (an orchestrator, a super outside the team, any company
+   * member the Hub does not bind) take the local path: the Hub admits only delegation into
+   * managed children. Agent and untagged sends stay refused. So does everything after lost
+   * state, where the conversation may still be bound, and while a transition holds the company frozen.
    */
-  private ownerLocal(record: IdentityRecord, input: TurnInput): boolean {
-    if (this.principals.get(input)?.principal !== 'owner-ui') return false;
+  private unboundLocal(record: IdentityRecord, principal: HubPrincipal): boolean {
+    if (principal !== 'owner-ui' && principal !== 'system') return false;
     if (record.state !== 'unknown' || record.launchId || this.store.lostState) return false;
     // A store that cannot be read sends the input to admission, which refuses it.
     try { return !record.company || this.store.companyMode(record.company).mode !== 'frozen'; }
@@ -408,23 +411,23 @@ export class HubInterlock {
   }
   /**
    * The local path's one check at the frame: the conversation must still be plain, legacy or
-   * fresh. Owner input admitted by ownerLocal() may also find it unknown, never managed,
+   * fresh. Input admitted by unboundLocal() may also find it unknown, never managed,
    * pending or frozen.
    */
-  private localVeto(state: SessionState, owner = false): void {
+  private localVeto(state: SessionState, unbound = false): void {
     if (!state.sessionId) return;
     let record: IdentityRecord | undefined;
     let mode: CompanyMode | undefined;
     try {
       record = this.store.identity(state.sessionId);
-      const evidence = this.pilotCompany && (!record || record.state === 'plain' || owner) ? this.evidenceOf(state.sessionId) : undefined;
-      const company = evidence?.kind === 'company' ? evidence.company : owner ? record?.company : undefined;
-      if (company && (company === this.pilotCompany || owner)) mode = this.store.companyMode(company).mode;
+      const evidence = this.pilotCompany && (!record || record.state === 'plain' || unbound) ? this.evidenceOf(state.sessionId) : undefined;
+      const company = evidence?.kind === 'company' ? evidence.company : unbound ? record?.company : undefined;
+      if (company && (company === this.pilotCompany || unbound)) mode = this.store.companyMode(company).mode;
     } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
-    const allowed = owner ? ['plain', 'unknown'] : ['plain'];
+    const allowed = unbound ? ['plain', 'unknown'] : ['plain'];
     if (record && !allowed.includes(record.state)) throw new HubWriteRefused('hub_identity_changed', false);
-    // Owner input yields only to a transition; any other local write yields to every non-legacy mode.
-    const blocked = owner ? mode === 'frozen' : mode !== undefined && mode !== 'legacy';
+    // An unbound conversation yields only to a transition; any other local write yields to every non-legacy mode.
+    const blocked = unbound ? mode === 'frozen' : mode !== undefined && mode !== 'legacy';
     if (blocked) throw new HubWriteRefused('hub_company_frozen', false);
   }
   async admit(state: SessionState, input: TurnInput, options: HubAdmitOptions): Promise<HubWriteGate> {

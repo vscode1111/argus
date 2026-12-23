@@ -877,22 +877,46 @@ test('A12: owner input to an unknown Claude orchestrator in hub mode is written 
   assert.equal(double.admits.length, 0);
 });
 
-test('A12: agent, relay and untagged sends to an unknown orchestrator stay refused', async () => {
+test('A12: agent, relay, detached and untagged sends to an unknown orchestrator stay refused', async () => {
   const store = new HubInterlockStore(storeFile());
   const double = hubDouble();
   interlock(store, double.client, hubModeCompany(store));
   const orchestrator = codexSession({ sessionId: ORCHESTRATOR });
 
-  for (const principal of ['agent', 'owner-relay', 'system', 'tokenless']) {
+  for (const principal of ['agent', 'owner-relay', 'tokenless']) {
     const input = { text: `Delegated by ${principal}`, mode: 'edit' };
     hub.tagHubPrincipal(input, principal);
     await assert.rejects(orchestrator.runtime.send(input), error => error.code === 'hub_identity_unknown', principal);
   }
+  const detached = { operationKey: 'detached-orchestrator-1', detached: true, valid: () => true, admitted() {} };
+  await assert.rejects(orchestrator.runtime.send({ text: 'Detached delegation', mode: 'edit' }, detached),
+    error => error.code === 'hub_identity_unknown');
   await assert.rejects(orchestrator.runtime.send({ text: 'Untagged continuation', mode: 'edit' }),
     error => error.code === 'hub_identity_unknown');
 
   assert.equal(orchestrator.turnStarts(), 0);
   assert.equal(double.admits.length, 0);
+});
+
+test('A12: an automatic report from a child reaches an unknown orchestrator locally, never while frozen', async () => {
+  for (const mode of ['hub', 'frozen']) {
+    const store = new HubInterlockStore(storeFile());
+    const double = hubDouble();
+    interlock(store, double.client, hubModeCompany(store, mode));
+    const orchestrator = codexSession({ sessionId: ORCHESTRATOR });
+    const report = { operationKey: `child-report-${mode}`, automatic: true, valid: () => true, admitted() {} };
+
+    const sending = orchestrator.runtime.send({ text: 'Work finished the stock audit', mode: 'edit' }, report);
+
+    if (mode === 'hub') {
+      await sending;
+      assert.equal(orchestrator.turnStarts(), 1);
+    } else {
+      await assert.rejects(sending, error => error.code === 'hub_identity_unknown');
+      assert.equal(orchestrator.turnStarts(), 0);
+    }
+    assert.equal(double.admits.length, 0, mode);
+  }
 });
 
 test('A12: owner input to an unknown orchestrator is refused while the company is frozen or after lost state', async () => {
