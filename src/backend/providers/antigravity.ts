@@ -14,7 +14,7 @@ import { AcpRpc } from './acp';
 import { resolveAntigravityBinary } from './executable';
 import { array, object, string, type JsonObject } from './rpc';
 import { forgetSession, records, saveSession, sessionRecord, sameWorkspace } from './store';
-import { AdmissionCancelled, checkAdmission, type AgentEvent, type AgentProvider, type AgentSession, type SendAdmission, type TurnInput } from './types';
+import { AdmissionCancelled, admitLocalWrite, checkAdmission, type AgentEvent, type AgentProvider, type AgentSession, type SendAdmission, type TurnInput } from './types';
 
 const execFileAsync = promisify(execFile);
 
@@ -535,13 +535,13 @@ export class AntigravitySession implements AgentSession {
       throw new Error('Antigravity Plan mode is unavailable because its pre-execution boundary is not verified');
     }
     const selection = { ...this.state.selection };
-    const checkRoute = () => {
-      if (!hubInterlockEnabled()) return;
-      const route = routeHubSend(this.state, input, { admission, active: this.turnActive });
+    const route = (() => {
+      if (!hubInterlockEnabled()) return undefined;
+      const route = routeHubSend(this.state, input, { admission, active: this.turnActive, requirePlainEvidence: true });
       if (!route.local) throw new Error('Antigravity managed routes are unsupported');
       route.veto();
-    };
-    checkRoute();
+      return route;
+    })();
 
     this.thinkingStarted = false;
     this.tools.clear();
@@ -607,8 +607,11 @@ export class AntigravitySession implements AgentSession {
         timeoutMs: 0,
         beforeWrite: () => {
           if (!current()) throw new AdmissionCancelled();
-          checkRoute();
-          checkAdmission(admission, true);
+          if (route) {
+            admitLocalWrite(admission, route.veto);
+            // Manual admission can write to the graph and notify its listeners.
+            if (admission && !admission.automatic) route.veto();
+          } else checkAdmission(admission, true);
         },
         afterWrite: () => {
           wrote = true;

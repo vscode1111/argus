@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { duringGraphAdmission } from '../graphDrain';
-import { checkAdmission, AdmissionCancelled, type SendAdmission } from './types';
+import { checkAdmission, admitLocalWrite, AdmissionCancelled, type SendAdmission } from './types';
 import type { AgentProvider, AgentSession, AgentEvent, TurnInput, DeferredConfigurationRequest, DeferredConfigurationStatus, SessionControl } from './types';
 import type { SessionState } from '../sessionState';
 import { createCodexSessionMetaReader, type ReplayMessage } from '../sessions';
@@ -513,10 +513,12 @@ export class CodexSession implements AgentSession {
     // Off, the body below runs exactly as before. On, a plain, legacy or fresh conversation runs it
     // too, with one identity veto at the native frame; managed work runs it once admitted.
     let localVeto: (() => void) | undefined;
+    let automaticUnbound = false;
     if (hubInterlockEnabled() && !hubGate) {
       const route = this.routeThroughInterlock(input, admission);
       if (!route.local) return this.sendThroughInterlock(route.input, admission, route.admit);
       localVeto = route.veto;
+      automaticUnbound = !!(route.unbound && admission?.automatic);
     }
     hubGate?.check(hubGate.kind);
     if (!admission?.detached) this.pendingIdleStart?.();
@@ -543,6 +545,7 @@ export class CodexSession implements AgentSession {
     }
     if (this.closed) throw new Error('Reopen the conversation to reconnect the provider');
     checkAdmission(admission);
+    if (!this.busy && automaticUnbound) admission?.consumeLocalReport?.();
     if (admission?.relaySessionId &&
         (admission.resumeRelayWorkspace ? this.threadId || this.state.sessionId !== admission.relaySessionId
           : this.liveRelayThread !== admission.relaySessionId)) throw new AdmissionCancelled();
@@ -573,15 +576,20 @@ export class CodexSession implements AgentSession {
           if (this.rpc !== rpc || this.threadId !== thread || this.turnId !== turn || !this.busy || this.closed ||
               this.stopping || this.interactions.size || this.state.runtime !== this) throw new AdmissionCancelled();
           localVeto?.();
-          commitHubWrite(hubGate, 'inject', () => checkAdmission(admission, true));
+          if (automaticUnbound && localVeto) admitLocalWrite(admission, localVeto);
+          else commitHubWrite(hubGate, 'inject', () => checkAdmission(admission, true));
           this.state.lastMessage = null;
         });
         announce();
         return;
       }
-      if (!hubGate) checkAdmission(admission, true);
+      if (!hubGate) checkAdmission(admission, !automaticUnbound);
       await rpc.request('turn/steer', { threadId: thread, expectedTurnId: turn, input: content },
-        hubGate ? () => hubGate.commit('inject', () => checkAdmission(admission, true)) : localVeto);
+        hubGate ? () => hubGate.commit('inject', () => checkAdmission(admission, true))
+          : automaticUnbound ? () => {
+            checkAdmission(admission, true);
+            localVeto?.();
+          } : localVeto);
       if (previousQuestion?.async && this.state.interaction === previousQuestion) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
       announce();
       return;
@@ -625,7 +633,7 @@ export class CodexSession implements AgentSession {
     this.preparingDetached = !!admission?.detached;
     this.pendingIdleStart = admission?.yieldToNewInput;
     this.startPending = this.startTurn(input, content, selection, this.startingConfiguration, admission,
-      hubGate && { gate: hubGate, afterCommit: afterCommit! }, localVeto);
+      hubGate && { gate: hubGate, afterCommit: afterCommit! }, localVeto, automaticUnbound);
     try { await this.startPending; }
     catch (error) {
       if (error instanceof StoppedBeforeTurnWrite && !admission?.detached && !admission?.inboxOnly && !admission?.approvalNotice) {
@@ -720,7 +728,7 @@ export class CodexSession implements AgentSession {
   }
   private async startTurn(input: TurnInput, content: JsonObject[], selection: ProviderSelection,
     configuration?: ConfigurationOperation, admission?: SendAdmission,
-    hub?: { gate: HubWriteGate; afterCommit: () => void }, localVeto?: () => void): Promise<void> {
+    hub?: { gate: HubWriteGate; afterCommit: () => void }, localVeto?: () => void, automaticUnbound = false): Promise<void> {
     const hubGate = hub?.gate;
     const inputRevision = this.inputRevision;
     await this.rpc.start();
@@ -799,7 +807,7 @@ export class CodexSession implements AgentSession {
       throw new Error('Codex VPN mode changed while starting the turn. Retry with the new mode.');
     }
     const fencedWrite = admission?.inboxOnly || admission?.approvalNotice;
-    if (!fencedWrite && !hubGate) checkAdmission(admission, true);
+    if (!fencedWrite && !hubGate) checkAdmission(admission, !automaticUnbound);
     const answerQuestion = () => {
       if (input.expectedInteractionId !== undefined && this.state.interaction?.id === input.expectedInteractionId) {
         this.clearAsyncQuestion('superseded'); this.showInteraction();
@@ -823,14 +831,22 @@ export class CodexSession implements AgentSession {
       hub!.afterCommit();
       if (admission && !fencedWrite) this.announceInput(input);
     };
+    const consume = () => {
+      if (automaticUnbound && localVeto) admitLocalWrite(admission, localVeto);
+      else checkAdmission(admission, true);
+    };
     const beforeWrite = () => {
       this.checkTurnStart();
-      localVeto?.();
       if (!fencedWrite) {
-        if (hubGate) commitStart(() => checkAdmission(admission, true));
+        if (hubGate) commitStart(consume);
+        // Revalidate the captured report at the frame before checking its authority.
+        if (automaticUnbound) checkAdmission(admission, true);
+        localVeto?.();
         this.longBuild?.begin();
         return;
       }
+      // Preserve the early authority refusal before an approval can be cancelled by newer input.
+      localVeto?.();
       if (admission?.relaySessionId && (this.liveRelayThread !== admission.relaySessionId || this.inputRevision !== inputRevision ||
           this.relayResumeStatus?.blocked)) throw new AdmissionCancelled();
       if (resumeWorkspace && !resumedCwds?.every(cwd => physicalWorkspaceIdentity(cwd) === resumeWorkspace)) throw new AdmissionCancelled();
@@ -839,7 +855,7 @@ export class CodexSession implements AgentSession {
           this.state.runtime !== this || this.inputRevision !== inputRevision)) throw new AdmissionCancelled();
       if (detached && (this.closed || !this.busy || this.stopping || this.turnId || this.detached ||
         this.state.runtime !== this || this.state.interaction || this.pendingConfiguration)) throw new AdmissionCancelled();
-      commitStart(() => checkAdmission(admission, true));
+      commitStart(consume);
       if (admission?.relaySessionId) this.relayObservation = true;
       if (detached) this.detached = { hooks: detached, earlyEnds: new Map(), earlyInteractions: [], overflowed: false };
       try { hubGate?.beforeNativeWrite?.(); }

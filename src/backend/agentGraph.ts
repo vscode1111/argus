@@ -497,7 +497,7 @@ export class AgentGraph {
    * owner field, and workers), archived scopes the same way, super registrations, and
    * provider ownership rows. Ownership without a company is reported, never ignored.
    */
-  sessionMembership(session: string): { companies: string[]; archived: boolean; providerOwned: boolean } {
+  sessionMembership(session: string): { companies: string[]; archived: boolean; providerOwned: boolean; multipleScopes: boolean } {
     const target = canonicalSessionId(session);
     const same = (value: unknown) => typeof value === 'string' && canonicalSessionId(value) === target;
     type Members = { orchestratorConfiguration?: { sessionId?: unknown }; coordinatorConfiguration?: { sessionId?: unknown };
@@ -512,13 +512,14 @@ export class AgentGraph {
       try {
         const graph = this.read(db);
         const companies = new Set(graph.nodes.filter(node => same(node.id)).map(node => node.company));
-        for (const scope of graph.scopes) if (owns(scope.data)) companies.add(scope.company);
+        const scopes = graph.scopes.filter(scope => owns(scope.data));
+        for (const scope of scopes) companies.add(scope.company);
         for (const row of this.superRegistrations(db)) if (same(row.sessionId)) companies.add(row.company);
         const archived = decode<ArchivedScopePayload>(db.prepare('SELECT payload FROM graph_scope_archive').all())
           .some(scope => owns(scope.data));
         const ownership = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='super_session_ownership'").get();
         const providerOwned = !!ownership && !!db.prepare('SELECT 1 FROM super_session_ownership WHERE sessionId=?').get(target);
-        return { companies: [...companies].sort(), archived, providerOwned };
+        return { companies: [...companies].sort(), archived, providerOwned, multipleScopes: scopes.length > 1 };
       } finally { db.exec('ROLLBACK'); }
     }, true);
   }

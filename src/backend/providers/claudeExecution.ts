@@ -35,7 +35,8 @@ type ClaudeSendMessage = { type?: string; text?: string; images?: Array<{ data: 
 /** An admitted interlock write; `consume` is the caller's admission effect, run only after the last veto. */
 export interface ClaudeHubWrite { gate: HubWriteGate; consume?: () => void }
 
-export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit?: () => void, ownership?: CodexOwnershipBinding, approvalNotice = false, hub?: ClaudeHubWrite) {
+export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit?: () => void, ownership?: CodexOwnershipBinding,
+  approvalNotice = false, hub?: ClaudeHubWrite, local?: { veto: () => void; validate?: () => void; consume?: () => void }) {
   checkOwnership(s, ownership);
   const text = msg.text ?? '';
   const images = msg.images;
@@ -56,6 +57,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
   }
 
   if (s.currentProc?.stdin?.writable && !s.cliDone && !msg._silent && !msg._askResume) {
+    const initialProc = s.currentProc;
     if ((s.currentProcKey?.startsWith('dedicated:') ? 'dedicated' : 'normal') !== route) {
       s.broadcast(JSON.stringify({ type: 'error', text: 'Claude VPN mode changed. Wait for the current turn to finish, then send again.' }));
       return;
@@ -69,7 +71,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
       // A question still open in this process blocks the CLI, so the message would never be
       // read. Writing instead of choosing is an answer of its own: decline the question and
       // let the model read the message next.
-      declinePendingAsks(s, 'The user wrote a message instead of choosing an option. Read it next and follow it.', 'superseded');
+      if (!local) declinePendingAsks(s, 'The user wrote a message instead of choosing an option. Read it next and follow it.', 'superseded');
     };
     if (!approvalNotice && !hub) injectEffects();
     const contentBlocks: Array<Record<string, unknown>> = [];
@@ -88,6 +90,22 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
     const stdinMsg = JSON.stringify({ type: 'user', message: { role: 'user', content: contentBlocks } });
     s.sendLog('info', `Mid-turn inject: ${stdinMsg.length} bytes to stdin`);
     checkOwnership(s, ownership);
+    const localInput = local && requireWritableInput(initialProc.stdin);
+    if (local) {
+      const veto = () => {
+        if (s.currentProc !== initialProc || s.cliDone || s.stopping) throw new HubWriteRefused('hub_target_changed', false);
+        requireWritableInput(initialProc.stdin);
+        local.veto();
+      };
+      local.validate?.();
+      veto();
+      if (!approvalNotice && s.askViaStdio) {
+        declinePendingAsks(s, 'The user wrote a message instead of choosing an option. Read it next and follow it.', 'superseded', veto);
+        local.validate?.();
+        veto();
+      }
+      local.consume?.();
+    }
     if (approvalNotice) {
       const proc = s.currentProc;
       const input = requireWritableInput(proc.stdin);
@@ -106,7 +124,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
         });
         injectEffects();
       }
-      s.currentProc.stdin.write(stdinMsg + '\n');
+      (localInput ?? s.currentProc.stdin).write(stdinMsg + '\n');
     }
     // The turn stops being the CLI's own the moment the user speaks into it: they are now
     // waiting on this answer, so it must ring on completion. This branch returns before the
@@ -276,21 +294,41 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
   const stdinMsg = JSON.stringify({ type: 'user', message: { role: 'user', content: contentBlocks } });
   s.sendLog('debug', `stdin: ${stdinMsg.length} bytes`);
   const frame = stdinMsg + '\n';
-  checkOwnership(s, ownership, proc);
+  if (!local) checkOwnership(s, ownership, proc);
+  let localInput: ReturnType<typeof requireWritableInput> | undefined;
+  if (local && !beforeSubmit) {
+    try {
+      checkOwnership(s, ownership, proc);
+      if (s.currentProc !== proc || proc.pid === undefined || proc.killed) throw new HubWriteRefused('hub_target_changed', false);
+      localInput = requireWritableInput(proc.stdin);
+      local.validate?.();
+      local.veto();
+      local.consume?.();
+    } catch (error) {
+      abandonUnwrittenTurn(s, 'unwritten');
+      throw error;
+    }
+  }
   if (beforeSubmit) {
     const publish = stageInputEvents(s, () => {
       s.broadcast(JSON.stringify({ type: 'message', message: { id: String(Date.now()), role: 'user', content: text, images } }));
       s.broadcast(JSON.stringify({ type: 'thinking_start', reused: canReuse }));
     });
-    if (s.currentProc !== proc || proc.pid === undefined || proc.killed) throw new Error('Provider process is unavailable');
-    const input = requireWritableInput(proc.stdin);
-    if (!hub) {
-      beforeSubmit();
-      checkOwnership(s, ownership, proc);
-    } else {
-      // Ownership was checked just above; the consumed notice is the last step before the write.
-      try { hub.gate.commit('start', beforeSubmit); }
-      catch (error) { abandonUnwrittenTurn(s, false); throw error; }
+    let input: ReturnType<typeof requireWritableInput>;
+    try {
+      if (s.currentProc !== proc || proc.pid === undefined || proc.killed) throw new Error('Provider process is unavailable');
+      input = requireWritableInput(proc.stdin);
+      if (!hub) {
+        if (local) checkOwnership(s, ownership, proc);
+        beforeSubmit();
+        if (!local) checkOwnership(s, ownership, proc);
+      } else {
+        try { hub.gate.commit('start', beforeSubmit); }
+        catch (error) { abandonUnwrittenTurn(s, false); throw error; }
+      }
+    } catch (error) {
+      if (local) abandonUnwrittenTurn(s, false);
+      throw error;
     }
     input.write(frame);
     publish();
@@ -302,7 +340,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
         throw error;
       }
     }
-    proc.stdin!.write(frame);
+    (localInput ?? proc.stdin!).write(frame);
   }
   if (hub) awaitClaudeTurnEnd(s, proc, hub.gate);
 }
@@ -310,10 +348,11 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
 // The interlock or the admission refused the frame at the last moment. Nothing reached the
 // provider, so the turn ends here instead of waiting on output that will never come. A staged
 // send published nothing and only resets state; the refusal itself reaches the caller.
-function abandonUnwrittenTurn(s: SessionState, announced: boolean, stopped = false) {
+function abandonUnwrittenTurn(s: SessionState, announced: boolean | 'unwritten', stopped = false) {
   s.cliDone = true;
   s.watchdog.state.active = false;
-  if (announced) s.broadcast(JSON.stringify({ type: 'done', ...(stopped && { interrupted: true }) }));
+  if (announced) s.broadcast(JSON.stringify({ type: 'done', ...(stopped && { interrupted: true }),
+    ...(announced === 'unwritten' && { unwritten: true }) }));
 }
 
 // Sends the reply to a question asked through `can_use_tool`, now or as soon as the CLI's
@@ -330,15 +369,32 @@ export function replyToAsk(s: SessionState, toolId: string, reply: Record<string
 
 // Declines every question still waiting in this process, marking each one cancelled in
 // the UI. Used by Stop and by a message typed instead of an answer.
-export function declinePendingAsks(s: SessionState, message: string, reason: 'cancelled' | 'superseded' = 'cancelled') {
+export function declinePendingAsks(s: SessionState, message: string, reason: 'cancelled' | 'superseded' = 'cancelled', beforeWrite?: () => void) {
   if (!s.askViaStdio) return;
+  if (beforeWrite && [...s.pendingAskTools].some(id => !s.askRequests.get(id))) {
+    throw new HubWriteRefused('hub_target_changed', false);
+  }
   for (const toolId of s.pendingAskTools) {
     const tc = s.toolMap.get(toolId);
+    const publishCancellation = () => s.broadcast(JSON.stringify({ type: 'tool_end', call: {
+      id: toolId, name: tc?.name ?? 'AskUserQuestion', input: tc?.input ?? {}, result: JSON.stringify({ cancelled: true }),
+    } }));
+    const reply = { behavior: 'deny', message };
+    if (!beforeWrite) {
+      s.answeredTools.add(toolId);
+      publishCancellation();
+      replyToAsk(s, toolId, reply);
+      continue;
+    }
+    const requestId = s.askRequests.get(toolId);
+    beforeWrite();
+    if (!requestId || !writeControlResponse(s.currentProc, requestId, reply)) throw new HubWriteRefused('hub_target_changed', false);
+    s.askRequests.delete(toolId);
     s.answeredTools.add(toolId);
-    s.broadcast(JSON.stringify({ type: 'tool_end', call: { id: toolId, name: tc?.name ?? 'AskUserQuestion', input: tc?.input ?? {}, result: JSON.stringify({ cancelled: true }) } }));
-    replyToAsk(s, toolId, { behavior: 'deny', message });
+    publishCancellation();
+    resolveClaudeQuestion(s, toolId, reason);
   }
-  clearClaudeQuestions(s, reason, false);
+  if (!beforeWrite) clearClaudeQuestions(s, reason, false);
 }
 
 export function handleToolAnswer(s: SessionState, msg: { type: string; id?: string; answers?: unknown; mode?: string }, ownership?: CodexOwnershipBinding) {

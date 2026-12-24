@@ -130,11 +130,12 @@ export class SuperInbox {
   // The native provider cannot atomically acknowledge a SQLite transaction.
   // Claim at its submission boundary and never automatically replay an uncertain call.
   // With supervised dispatch, verify the supplied generation in this transaction.
-  admit(notice: SuperNotice, valid: () => boolean, owner?: SuperOwner): boolean {
+  admit(notice: SuperNotice, valid: () => boolean, owner?: SuperOwner, veto?: () => void): boolean {
     return this.transaction(db => {
       if (!this.dispatcherLock || !valid()) return false;
       if (owner && !db.prepare('SELECT 1 FROM super_session_ownership WHERE sessionId=? AND generation=? AND owner=? AND active=1')
         .get(owner.sessionId, owner.generation, owner.owner)) return false;
+      veto?.();
       const removed = db.prepare('DELETE FROM super_pending WHERE company=? AND id=?').run(notice.company, notice.id) as { changes: number };
       if (!removed.changes) return false;
       const now = this.now();
