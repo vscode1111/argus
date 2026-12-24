@@ -40,6 +40,8 @@ export interface HubFact {
 }
 /** The Hub's answers this stage needs. The production Hub client arrives with stage S1. */
 export interface HubClient {
+  /** Authenticate first, then return a send that cannot reconnect or wait before writing. */
+  prepareAdmission?(request: HubAdmissionRequest): Promise<() => Promise<HubAdmissionReply>>;
   /** Reservation and authorization in one call (send to an idle existing session, or a launch's first send). */
   admit(request: HubAdmissionRequest): Promise<HubAdmissionReply>;
   /** Exactly one durable decision per transition ID: commit fails after abort, abort returns an earlier commit. */
@@ -504,11 +506,16 @@ export class HubInterlock {
     return operationKey;
   }
   private async authorize(operationKey: string, target: AdmittedTarget, record: IdentityRecord): Promise<number> {
-    const sentAt = this.now();
+    const request = this.admissionRequest(operationKey, target, record);
+    let sentAt: number | undefined;
     let reply: HubAdmissionReply;
-    try { reply = await this.askHub(this.admissionRequest(operationKey, target, record)); }
+    try {
+      const send = this.hub.prepareAdmission ? await this.hub.prepareAdmission(request) : () => this.hub.admit(request);
+      sentAt = this.now();
+      reply = await this.askHub(send);
+    }
     catch (error) {
-      if (error instanceof HubUnavailable) {
+      if (sentAt === undefined || error instanceof HubUnavailable) {
         this.store.markRefused(operationKey, 'hub_unavailable');
         refuse('hub_unavailable', 'Hub unavailable: managed work cannot start');
       }
@@ -545,10 +552,10 @@ export class HubInterlock {
       ...(record.key.startsWith('launch:') && { launchId: record.key }),
       bindingGeneration: record.bindingGeneration, principal: target.principal, kind: 'start', expectedMode: record.mode };
   }
-  private askHub(request: HubAdmissionRequest): Promise<HubAdmissionReply> {
+  private askHub(send: () => Promise<HubAdmissionReply>): Promise<HubAdmissionReply> {
     return new Promise<HubAdmissionReply>((resolve, reject) => {
       const timer = setTimeout(() => reject(Error('hub_admission_timeout')), this.admitTimeoutMs);
-      this.hub.admit(request).then(resolve, reject).finally(() => clearTimeout(timer));
+      send().then(resolve, reject).finally(() => clearTimeout(timer));
     });
   }
 
@@ -832,9 +839,10 @@ export function hubInterlock(): HubInterlock {
   const store = new HubInterlockStore(hubInterlockDbPath());
   const api = hubPilotService();
   if (!api) return instance = new HubInterlock({ store, pilotCompany: 'scub111g' });
+  const ownerAdmission = (request: HubAdmissionRequest) => request.company === 'scub111g' && request.principal === 'owner-ui';
   const hub: HubClient = {
-    admit: request => request.company === 'scub111g' && request.principal === 'owner-ui'
-      ? api.admit(request) : Promise.reject(new HubUnavailable()),
+    prepareAdmission: request => ownerAdmission(request) ? api.prepareAdmission(request) : Promise.reject(new HubUnavailable()),
+    admit: request => ownerAdmission(request) ? api.admit(request) : Promise.reject(new HubUnavailable()),
     decide: api.decide,
     report: fact => api.report(fact),
   };
