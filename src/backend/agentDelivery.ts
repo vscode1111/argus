@@ -135,7 +135,7 @@ export class AgentDelivery {
     const request = event.request as { id?: string; kind?: string } | undefined;
     const question = event.type === 'interaction' && request?.id && request.kind === 'question' ? request.id : undefined;
     const error = event.type === 'error' || event.type === 'retry_status' && event.timedOut === true;
-    const end = event.type === 'done' && !turn.ended;
+    const end = event.type === 'done' && event.unwritten !== true && !turn.ended;
     const call = event.call as { outcome?: string; error?: boolean } | undefined;
     const milestone = event.type === 'tool_end' && (call?.outcome === 'failure' || call?.error === true);
     if (event.type === 'done') turn.ended = true;
@@ -284,14 +284,15 @@ export class AgentDelivery {
       const valid = () => !this.closed && this.store.superTargets().get(push.company)?.id === node.id && state.sessionId === node.id &&
         state.selection.providerId === node.providerId && sameWorkspace(state.workspaceDir, node.workspace) &&
         !state.interaction && !scheduledRetry(state) && (!admission || admission.valid());
+      const admit = (veto?: () => void) => {
+        if (!this.superInbox?.admit(push, valid, admission?.owner, veto)) throw new AdmissionCancelled();
+        admitted = true;
+        origins.set(state, true);
+      };
       await this.deps.send(state, { type: 'send', text: push.text, mode: automaticMode(state) }, {
         automatic: true, nextTurnOnly: true, inboxOnly: true,
         ...(hubInterlockEnabled() && { operationKey: superOperationKey(push.id, this.superAttempts.get(push.id)) }),
-        valid, admitted: () => {
-          if (!this.superInbox?.admit(push, valid, admission?.owner)) throw new AdmissionCancelled();
-          admitted = true;
-          origins.set(state, true);
-        },
+        valid, admitted: () => admit(), admitWithVeto: admit,
       });
     } catch (error) {
       cancelled = error instanceof AdmissionCancelled;
@@ -309,8 +310,8 @@ export class AgentDelivery {
       else this.superRetryAt.set(push.id, this.now() + this.limits.interval);
     }
   }
-  private valid(edge: GraphEdge, report: Report) {
-    return !this.closed && this.reports.get(edge.id) === report && this.generations.get(edge.id) === report.generation
+  private valid(edge: GraphEdge, report: Report, locallyConsumed = false) {
+    return !this.closed && (locallyConsumed || this.reports.get(edge.id) === report) && this.generations.get(edge.id) === report.generation
       && !this.graph.nodes.find(n => n.id === edge.from)?.userStopped && (!report.source.deref() || report.source.deref()?.sessionId === edge.to);
   }
   hasQueuedPush(ids: ReadonlySet<string>): boolean {
@@ -387,15 +388,19 @@ export class AgentDelivery {
     try {
       owned = this.acquireTarget(node, live); const state = owned.state;
       const wasActive = !!(state.runtime?.active || state.currentProc && !state.cliDone);
-      let admitted = false;
+      let admitted = false, locallyConsumed = false;
       const valid = () => {
         try {
           const durable = this.store.snapshot();
           return state.sessionId === parent && sameWorkspace(state.workspaceDir, node.workspace) && !state.interaction && !scheduledRetry(state)
             && selected.every(({ edge, report, version }) => durable.edges.some(current => current.id === edge.id && JSON.stringify(current.push) === JSON.stringify(edge.push))
-              && this.valid(edge, report) && report.version === version
+              && this.valid(edge, report, locallyConsumed) && report.version === version
               && (!report.question || !report.source.deref() || report.source.deref()?.interaction?.id === report.question));
         } catch { return false; }
+      };
+      const consume = () => {
+        if (!wasActive || state.autonomousTurn) origins.set(state, true);
+        for (const { edge } of selected) this.reports.delete(edge.id);
       };
       if (!valid()) return;
       const child = selected[0].edge.to;
@@ -407,10 +412,11 @@ export class AgentDelivery {
       operationKey = hubInterlockEnabled()
         ? `parent:${parent}:` + selected.map(({ edge, report, version }) => `${edge.id}@${report.id}.${version}`).join(',') : undefined;
       if (operationKey) for (const { report } of selected) this.sending.add(report);
-      await this.deps.send(state, { type: 'send', text, mode: automaticMode(state) }, { automatic: true, ...(operationKey && { operationKey }), valid, admitted: () => {
-        admitted = true; if (!wasActive || state.autonomousTurn) origins.set(state, true);
-        for (const { edge } of selected) this.reports.delete(edge.id);
-      } });
+      await this.deps.send(state, { type: 'send', text, mode: automaticMode(state) }, {
+        automatic: true, ...(operationKey && { operationKey }), valid,
+        consumeLocalReport: () => { consume(); locallyConsumed = true; },
+        admitted: () => { admitted = true; if (!locallyConsumed) consume(); },
+      });
       // Returned without admitting: the provider handled a failure before the write, so nothing was written.
       if (operationKey && !admitted) this.keepUnwritten(selected, false);
       if (admitted) {

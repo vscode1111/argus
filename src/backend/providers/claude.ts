@@ -1,6 +1,6 @@
 import type { AgentProvider, AgentSession, SendAdmission, TurnInput } from './types';
 import { duringGraphAdmission } from '../graphDrain';
-import { AdmissionCancelled, checkAdmission } from './types';
+import { AdmissionCancelled, admitLocalWrite, checkAdmission } from './types';
 import { handleSend, handleStop, handleToolAnswer } from './claudeExecution';
 import { clearClaudeQuestions } from './claudeQuestions';
 import { killProc } from '../cli';
@@ -19,7 +19,7 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
   let disposed = false;
   // With an interlock gate the admission's irreversible effect runs inside the gate's last
   // veto at the frame (ClaudeHubWrite.consume), never before it.
-  const sendNow = (input: TurnInput, admission?: SendAdmission, hubGate?: HubWriteGate) => {
+  const sendNow = (input: TurnInput, admission?: SendAdmission, hubGate?: HubWriteGate, unboundVeto?: () => void) => {
     hubGate?.check(hubGate.kind);
     const nativeAutonomous = state.autonomousTurn, wasActive = !!state.currentProc && !state.cliDone;
     if (admission?.nextTurnOnly && wasActive) throw new AdmissionCancelled();
@@ -29,7 +29,18 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
       const previousMessage = state.lastMessage;
       let admitted = false;
       try {
-        handleSend(state, input, () => { checkAdmission(admission, true); admitted = true; }, ownership, admission.approvalNotice, hubGate && { gate: hubGate });
+        handleSend(state, input, () => {
+          if (unboundVeto && !admission.approvalNotice) admitLocalWrite(admission, unboundVeto);
+          else {
+            checkAdmission(admission, !unboundVeto);
+            if (unboundVeto) {
+              unboundVeto();
+              admission.admitted();
+            }
+          }
+          admitted = true;
+        }, ownership, admission.approvalNotice,
+          hubGate && { gate: hubGate }, unboundVeto && { veto: unboundVeto });
       } catch (error) {
         if (!admitted && !wasActive) {
           state.cliDone = true;
@@ -42,8 +53,14 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
       checkAdmission(admission);
       handleSend(state, input, undefined, ownership, false, { gate: hubGate, consume: () => checkAdmission(admission, true) });
     } else {
-      checkAdmission(admission, true);
-      handleSend(state, input, undefined, ownership);
+      const defer = !!(unboundVeto && admission?.automatic);
+      checkAdmission(admission, !defer);
+      if (defer) admission?.consumeLocalReport?.();
+      handleSend(state, input, undefined, ownership, false, undefined, unboundVeto && {
+        veto: unboundVeto,
+        validate: defer ? () => checkAdmission(admission) : undefined,
+        consume: defer ? () => admission?.admitted() : undefined,
+      });
     }
     if (admission?.automatic && wasActive) state.autonomousTurn = nativeAutonomous;
   };
@@ -54,11 +71,10 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
     get pid() { return state.currentProc?.pid; },
     send(input, admission) { return duringGraphAdmission(async () => {
       if (ownership && disposed) throw new Error('Claude session is closed');
-      // Claude's local path writes synchronously, so check the veto before calling it.
-      // Managed work still checks its admission at the native frame.
       if (!hubInterlockEnabled()) return sendNow(input, admission);
       const route = routeHubSend(state, input, { admission, active: !!state.currentProc && !state.cliDone, activeTurn: () => state.currentProc });
       if (route.local) {
+        if (route.unbound) return sendNow(input, admission, undefined, route.veto);
         route.veto();
         return sendNow(input, admission);
       }

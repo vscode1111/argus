@@ -357,7 +357,7 @@ function parentDelivery(t, client, options = {}, push) {
   parent.state.lastInputMode = 'edit';
   const child = createSessionState(dir); child.sessionId = childId; child.cliDone = true; child.selection = { ...SELECTION };
   const states = [parent.state, child];
-  const env = { store, parent, child, now: 0 };
+  const env = { store, graph, parent, child, now: 0 };
   env.delivery = new AgentDelivery(graph, { states: () => states, now: () => env.now,
     acquire: n => ({ state: states.find(s => s.sessionId === n.id), release() {} }),
     // As the registry does: a closed runtime is replaced over the same transport before the next send.
@@ -951,6 +951,334 @@ test('A12: owner local input is vetoed at the frame when the orchestrator became
     const expected = change === 'pending' ? /hub_identity_changed/ : /hub_company_frozen/;
     assert.match(orchestrator.events.find(event => event.type === 'error')?.text ?? '', expected);
   }
+});
+
+for (const membership of ['archived', 'ambiguous', 'missing', 'same-company scopes']) {
+  for (const principal of ['owner', 'automatic']) {
+    test(`A12 narrow: ${principal} cannot start an orchestrator with ${membership} membership`, async () => {
+      const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+      const label = membership.replaceAll(' ', '-');
+      const sessionId = `codex:stock-${label}-${principal}`;
+      const company = 'inventory-test';
+      const goal = `stock-${label}-${principal}`;
+      const scope = { version: 1, goal: { title: 'Stock audit', status: 'active', profile: 'normal',
+        profileRevision: 1, createdAt: 1, updatedAt: 1 }, orchestratorConfiguration: { sessionId }, workers: {}, reviewCycles: [] };
+      const store = new HubInterlockStore(storeFile());
+      if (membership === 'missing') {
+        store.recordFirst(sessionId, 'unknown', company);
+      } else {
+        graph.updateScope(company, goal, scope, 0);
+        if (membership === 'archived') graph.archiveScope(company, goal, () => null);
+        else graph.updateScope(membership === 'same-company scopes' ? company : 'warehouse-test', goal + '-second', scope, 0);
+      }
+      store.setCompanyMode(company, membership === 'same-company scopes' ? 'hub' : 'frozen', 1);
+      const double = hubDouble();
+      interlock(store, double.client, { pilotCompany: company, evidenceOf: hub.graphEvidence });
+      const parent = codexSession({ sessionId });
+      const input = { text: 'Review stock', mode: 'edit' };
+      const admission = { automatic: true, valid: () => true, admitted() {} };
+      const result = await parent.runtime.send(principal === 'owner' ? ownerSend(input.text) : input,
+        principal === 'automatic' ? admission : undefined).catch(error => error);
+      assert.equal(parent.turnStarts(), 0);
+      assert.equal(result?.code, 'hub_identity_unknown');
+      assert.equal(double.admits.length, 0);
+    });
+  }
+}
+
+for (const change of ['record removed', 'import aborted', 'store replaced', 'durable lost state', 'authority advanced',
+  'membership changed', 'session ID cleared', 'original target became managed']) {
+  test(`A12 narrow: ${change} during preparation vetoes the original native thread`, async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const store = new HubInterlockStore(storeFile());
+    const double = hubDouble();
+    const options = hubModeCompany(store);
+    let company = 'inventory';
+    interlock(store, double.client, { ...options, evidenceOf: () => ({ kind: 'company', company }) });
+    const parent = codexSession({ sessionId: ORCHESTRATOR });
+    const start = parent.holdStart();
+    const sending = parent.runtime.send(ownerSend('Check the stock ledger')).catch(error => error);
+    await until(() => parent.startCalls() === 1);
+    try {
+      switch (change) {
+        case 'record removed':
+        case 'durable lost state': {
+          const db = new DatabaseSync(store.file);
+          try {
+            if (change === 'record removed') db.prepare('DELETE FROM hub_identity WHERE key=?').run(ORCHESTRATOR);
+            else db.prepare('UPDATE hub_meta SET lost_state=1').run();
+          } finally { db.close(); }
+          break;
+        }
+        case 'import aborted':
+          store.beginTransition(ORCHESTRATOR, 'import', 'stock-import', 'inventory');
+          store.resolveTransition(ORCHESTRATOR, 'stock-import', 'abort');
+          break;
+        case 'store replaced': {
+          const replacement = new HubInterlockStore(storeFile());
+          hubModeCompany(replacement);
+          for (const suffix of ['-wal', '-shm', '']) fs.rmSync(store.file + suffix, { force: true });
+          fs.copyFileSync(replacement.file, store.file);
+          assert.equal(new HubInterlockStore(store.file).lostState, true);
+          break;
+        }
+        case 'authority advanced':
+          store.setCompanyMode('inventory', 'frozen', 2);
+          store.setCompanyMode('inventory', 'hub', 3);
+          break;
+        case 'membership changed':
+          company = 'warehouse-test';
+          break;
+        case 'session ID cleared':
+          parent.state.sessionId = undefined;
+          break;
+        case 'original target became managed':
+          store.beginTransition(ORCHESTRATOR, 'import', 'stock-import', 'inventory');
+          store.resolveTransition(ORCHESTRATOR, 'stock-import', 'commit', { bindingGeneration: 1, selection: SELECTION, mode: 'edit' });
+          parent.state.sessionId = 'codex:other-stock-thread';
+          break;
+      }
+    } finally { start.resolve(); }
+    await sending;
+    assert.equal(parent.turnStarts(), 0);
+    assert.equal(double.admits.length, 0);
+  });
+}
+
+function mutateUnbound(store, sessionId, change, selection) {
+  if (change === 'store replacement') {
+    const replacement = new HubInterlockStore(storeFile());
+    replacement.recordFirst(sessionId, 'unknown', 'inventory');
+    replacement.setCompanyMode('inventory', 'hub', 1);
+    for (const suffix of ['-wal', '-shm', '']) fs.rmSync(store.file + suffix, { force: true });
+    fs.copyFileSync(replacement.file, store.file);
+    assert.equal(new HubInterlockStore(store.file).lostState, true);
+  } else if (change === 'identity deletion') {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(store.file);
+    try { db.prepare('DELETE FROM hub_identity WHERE key=?').run(sessionId); }
+    finally { db.close(); }
+  } else if (change === 'freeze' || change === 'freeze-thaw') {
+    store.setCompanyMode('inventory', 'frozen', 2);
+    if (change === 'freeze-thaw') store.setCompanyMode('inventory', 'hub', 3);
+  } else {
+    store.beginTransition(sessionId, 'import', 'stock-import', 'inventory');
+    if (change === 'pending import') return;
+    if (change === 'import-abort') store.resolveTransition(sessionId, 'stock-import', 'abort');
+    else store.resolveTransition(sessionId, 'stock-import', 'commit', { bindingGeneration: 1, selection, mode: 'edit' });
+  }
+}
+
+for (const change of ['freeze', 'pending import', 'identity deletion', 'import-abort', 'store replacement', 'became managed']) {
+  for (const action of ['start', 'inject']) {
+    for (const principal of ['owner', 'report']) {
+      test(`A12 narrow: Claude ${principal} ${action} vetoes ${change} at stdin`, async t => {
+        const store = new HubInterlockStore(storeFile());
+        store.recordFirst(CLAUDE_C, 'unknown', 'inventory');
+        store.setCompanyMode('inventory', 'hub', 1);
+        const double = hubDouble();
+        interlock(store, double.client, { pilotCompany: 'inventory', evidenceOf: () => ({ kind: 'company', company: 'inventory' }) });
+        const fake = fakeClaude();
+        useFakeSpawn(t, fake);
+        const { state, session } = claudeSession(CLAUDE_C);
+        if (action === 'inject') {
+          state.currentProc = fake.proc;
+          state.currentProcKey = 'normal:fake';
+          state.cliDone = false;
+        }
+        let mutated = false;
+        state.sendLog = (_level, text) => {
+          if (!text.startsWith(action === 'inject' ? 'Mid-turn inject:' : 'stdin:')) return;
+          mutated = true;
+          mutateUnbound(store, CLAUDE_C, change, CLAUDE_SELECTION);
+        };
+        let consumed = 0;
+        const input = principal === 'owner' ? ownerSend('Review stock') : { text: 'Audit completed', mode: 'edit' };
+        await session.send(input, { automatic: principal === 'report', valid: () => true, admitted: () => { consumed++; } }).catch(() => {});
+        assert.equal(mutated, true);
+        assert.equal(fake.writes.length, 0);
+        if (principal === 'report') assert.equal(consumed, 0);
+        assert.equal(double.admits.length, 0);
+      });
+    }
+  }
+}
+
+for (const change of ['freeze-thaw', 'import-abort', 'identity deletion', 'store replacement', 'became managed']) {
+  test(`A12 narrow: Antigravity keeps its original unbound veto through ${change}`, async () => {
+    const { AntigravitySession } = require(path.join(out, 'backend/providers/antigravity'));
+    const { DatabaseSync } = require('node:sqlite');
+    const store = new HubInterlockStore(storeFile());
+    const state = createSessionState(dir);
+    state.sessionId = 'antigravity:11111111-1111-4111-8111-000000000001';
+    state.selection = { providerId: 'antigravity', model: '', effort: '', thinking: false };
+    state.broadcast = () => {};
+    store.recordFirst(state.sessionId, 'unknown', 'inventory');
+    store.setCompanyMode('inventory', 'hub', 1);
+    interlock(store, hubDouble().client, { pilotCompany: 'inventory', evidenceOf: () => ({ kind: 'company', company: 'inventory' }) });
+    const session = new AntigravitySession(state);
+    const prepared = deferred(), release = deferred();
+    let prompts = 0, consumed = 0;
+    const rpc = {
+      async request(method, _args, options) {
+        if (method === 'session/set_mode') { prepared.resolve(); await release.promise; }
+        if (method === 'session/prompt') {
+          options.beforeWrite();
+          prompts++;
+          options.afterWrite();
+        }
+        return { stopReason: 'end_turn' };
+      },
+      dispose() {},
+    };
+    session.ensureRpc = async () => {
+      session.rpc = rpc;
+      session.nativeSettings = { models: { currentModelId: 'stock-model' },
+        configOptions: [{ id: 'thought_level', currentValue: 'low' }] };
+      return rpc;
+    };
+    const sending = session.send(ownerSend('Review stock'), {
+      valid: () => true, admitted: () => { consumed++; },
+    }).catch(error => error);
+    await prepared.promise;
+    try { mutateUnbound(store, state.sessionId, change, state.selection); }
+    finally { release.resolve(); }
+    const error = await sending;
+    assert.deepEqual([prompts, consumed], [0, 0]);
+    assert.ok(error instanceof Error);
+    session.dispose();
+  });
+}
+
+function correctionReport(t, provider = 'codex', active = false) {
+  const double = hubDouble();
+  const env = parentDelivery(t, double.client);
+  const { store, parent, delivery } = env;
+  const id = provider === 'claude' ? CLAUDE_C : provider === 'antigravity'
+    ? 'antigravity:11111111-1111-4111-8111-000000000007' : parent.state.sessionId;
+  if (provider !== 'codex') {
+    const graph = env.graph;
+    const child = env.child.sessionId;
+    graph.link(id, child, 'delegates', [{ id, providerId: provider, company: 'acme', goal: 'g',
+      role: 'work', workspace: dir, title: 'Inventory', createdAt: 1, updatedAt: 1 }]);
+    // Keep the original edge out of this report's input.
+    graph.configurePush(parent.state.sessionId, child, 'delegates', { questions: false, errors: false, turnEnd: false, milestones: [] },
+      graph.snapshot().storeRevision);
+    store.recordFirst(id, 'unknown', 'acme');
+  } else {
+    store.beginTransition(id, 'release', 'release-inventory', 'acme');
+    store.resolveTransition(id, 'release-inventory', 'commit');
+  }
+  store.setCompanyMode('acme', 'hub', 1);
+  interlock(store, double.client, { pilotCompany: 'acme', evidenceOf: () => ({ kind: 'company', company: 'acme' }) });
+  let arm = () => {};
+  let target = parent.state;
+  let writes = parent.turnStarts;
+  if (provider === 'claude') {
+    const fake = fakeClaude();
+    useFakeSpawn(t, fake);
+    const { state, session } = claudeSession(id);
+    target = state;
+    state.runtime = session;
+    state.lastInputMode = 'edit';
+    if (active) {
+      state.currentProc = fake.proc;
+      state.currentProcKey = 'normal:fixture';
+      state.cliDone = false;
+    }
+    state.sendLog = (_level, message) => {
+      if (message.startsWith(active ? 'Mid-turn inject:' : 'stdin:')) arm();
+    };
+    writes = () => fake.writes.length;
+  } else if (provider === 'antigravity') {
+    target = createSessionState(dir);
+    target.sessionId = id;
+    target.selection = { providerId: provider, model: '', effort: '', thinking: false };
+    target.broadcast = () => {};
+    let prompts = 0;
+    target.runtime = mockCorrectionPrompt(target, () => {
+      arm();
+    }, () => { prompts++; });
+    writes = () => prompts;
+  } else {
+    parent.atFrame['turn/start'] = () => arm();
+  }
+  const send = delivery.deps.send;
+  if (provider !== 'codex') {
+    delivery.deps.states = () => [target, env.child];
+    delivery.deps.acquire = () => ({ state: target, release: () => true });
+    delivery.deps.send = (state, input, admission) => state.runtime.send(input, admission);
+  }
+  t.after(() => { delivery.deps.send = send; });
+  return { ...env, id, writes, double, atWrite: callback => { arm = callback; } };
+}
+
+function mockCorrectionPrompt(state, beforePrompt, wrote, prepare = async () => {}) {
+  const { AntigravitySession } = require(path.join(out, 'backend/providers/antigravity'));
+  const session = new AntigravitySession(state);
+  session.ensureRpc = async () => {
+    await prepare();
+    const rpc = {
+      async request(method, _args, options) {
+        if (method === 'session/prompt') {
+          beforePrompt();
+          options.beforeWrite();
+          wrote();
+          options.afterWrite();
+        }
+        return { stopReason: 'end_turn' };
+      },
+      dispose() {},
+    };
+    session.rpc = rpc;
+    session.nativeSettings = { models: { currentModelId: 'stock-model' },
+      configOptions: [{ id: 'thought_level', currentValue: 'low' }] };
+    return rpc;
+  };
+  return session;
+}
+
+for (const [provider, active, change] of [['codex', false, 'freeze'], ['codex', false, 'import-abort'],
+  ['claude', false, 'freeze'], ['claude', true, 'freeze'], ['antigravity', false, 'freeze']]) {
+  test(`Narrow correction: ${provider} ${active ? 'inject' : 'start'} sees ${change} during final graph validation`, async t => {
+    const fixture = correctionReport(t, provider, active);
+    const { store, graph, id, delivery, child } = fixture;
+    const snapshot = graph.snapshot.bind(graph);
+    let armed = false, changed = false;
+    fixture.atWrite(() => { armed = true; });
+    graph.snapshot = (...args) => {
+      const result = snapshot(...args);
+      if (armed && !changed) {
+        changed = true;
+        if (change === 'freeze') store.setCompanyMode('acme', 'frozen', 2);
+        else {
+          store.beginTransition(id, 'import', 'stock-import', 'acme');
+          store.resolveTransition(id, 'stock-import', 'abort');
+        }
+      }
+      return result;
+    };
+    delivery.observe(child, { type: 'done' });
+    await delivery.flush();
+    assert.equal(changed, true);
+    assert.deepEqual([fixture.writes(), fixture.double.admits.length], [0, 0]);
+  });
+}
+
+test('Narrow correction: a plain Antigravity prompt refuses newly ambiguous membership', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const state = createSessionState(dir);
+  state.sessionId = 'antigravity:11111111-1111-4111-8111-000000000009';
+  state.selection = { providerId: 'antigravity', model: '', effort: '', thinking: false };
+  state.broadcast = () => {};
+  let evidence = { kind: 'none' }, written = 0;
+  interlock(store, hubDouble().client, { evidenceOf: () => evidence });
+  const session = mockCorrectionPrompt(state, () => {}, () => { written++; }, async () => {
+    evidence = { kind: 'ambiguous' };
+  });
+  const result = await session.send({ text: 'Review stock', mode: 'edit' }).catch(error => error);
+  assert.equal(written, 0);
+  assert.ok(result instanceof Error);
 });
 
 test('A12: owner input to a managed child in hub mode still goes through Hub admission', async () => {
@@ -1663,7 +1991,7 @@ function superDelivery(t, mode = 'edit') {
   state.cliDone = true;
   // The notice carries the session's last input mode, which must be the approved one.
   state.lastInputMode = mode;
-  const env = { store, double, fake, state, session, clock: 1000 };
+  const env = { store, graph, double, fake, state, session, clock: 1000 };
   env.open = () => {
     const delivery = new AgentDelivery(graph, {
       now: () => env.clock, states: () => [env.state], acquire: () => ({ state: env.state, release: () => true }),
@@ -1698,6 +2026,81 @@ function superDelivery(t, mode = 'edit') {
     env.delivery = env.open();
   };
   return env;
+}
+
+test('Combined timing: the inbox transaction vetoes a freeze during its own target read', async t => {
+  const env = superDelivery(t);
+  const { store, graph, delivery, fake, state } = env;
+  store.beginTransition(CLAUDE_A, 'release', 'stock-release', 'acme');
+  store.resolveTransition(CLAUDE_A, 'stock-release', 'commit');
+  store.setCompanyMode('acme', 'hub', 1);
+  interlock(store, env.double.client, { pilotCompany: 'acme', evidenceOf: id => {
+    const [company] = graph.sessionMembership(id).companies;
+    return company ? { kind: 'company', company } : { kind: 'none' };
+  } });
+  let frame = false, reads = 0;
+  state.sendLog = (_level, text) => { if (text.startsWith('stdin:')) frame = true; };
+  const targets = graph.superTargets.bind(graph);
+  graph.superTargets = () => {
+    const result = targets();
+    if (frame && ++reads === 2) store.setCompanyMode('acme', 'frozen', 2);
+    return result;
+  };
+  await env.next();
+  assert.ok(reads >= 2);
+  assert.deepEqual([fake.writes.length, delivery.superInbox.pending().length, env.double.admits.length], [0, 1, 0]);
+});
+
+for (const delayed of [true, false]) {
+  test(`Combined timing: Claude preserves unanswered questions after ${delayed ? 'late control' : 'partial denial'}`, async () => {
+    require('tsx/cjs');
+    const { initialState, reducer } = require('../webview/src/reducer.ts');
+    const store = new HubInterlockStore(storeFile());
+    store.recordFirst(CLAUDE_C, 'unknown', 'inventory');
+    store.setCompanyMode('inventory', 'hub', 1);
+    interlock(store, hubDouble().client, { pilotCompany: 'inventory', evidenceOf: () => ({ kind: 'company', company: 'inventory' }) });
+    const fake = fakeClaude();
+    const { state, session, events } = claudeSession(CLAUDE_C);
+    state.currentProc = fake.proc;
+    state.currentProcKey = 'normal:fixture';
+    state.cliDone = false;
+    state.askViaStdio = true;
+    const { handleCliEvent } = require(path.join(out, 'backend/cliHandler'));
+    const request = id => handleCliEvent(state, { type: 'control_request', request_id: `req-${id}`,
+      request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', tool_use_id: id, input: {} } }, fake.proc);
+    const questions = delayed ? ['one'] : ['one', 'two'];
+    let view = reducer(initialState, { type: 'thinking_start' });
+    for (const id of questions) {
+      state.toolMap.set(id, { name: 'AskUserQuestion', input: {} });
+      state.pendingAskTools.add(id);
+      view = reducer(view, { type: 'tool_start', call: { id, name: 'AskUserQuestion', input: {} } });
+      if (!delayed) request(id);
+    }
+    let freeze = !delayed;
+    const write = fake.proc.stdin.write;
+    fake.proc.stdin.write = raw => {
+      const result = write(raw);
+      if (freeze) { freeze = false; store.setCompanyMode('inventory', 'frozen', 2); }
+      return result;
+    };
+    await session.send(ownerSend('Review stock')).catch(() => {});
+    if (delayed) {
+      store.setCompanyMode('inventory', 'frozen', 2);
+      request('one');
+    }
+    assert.deepEqual(fake.writes.map(raw => JSON.parse(raw).type), delayed ? [] : ['control_response']);
+    const pending = [...state.pendingAskTools];
+    const endings = events.filter(event => event.type === 'tool_end');
+    for (const event of endings) view = reducer(view, event);
+    assert.deepEqual(endings.map(event => event.call.id), delayed ? [] : ['one']);
+    assert.deepEqual(view.streaming?.blocks.filter(block => block.type === 'tool' && !block.call.result)
+      .map(block => block.call.id), pending, 'the unanswered question must remain answerable in the webview');
+    store.setCompanyMode('inventory', 'hub', 3);
+    await session.send(ownerSend('Review stock after thaw'));
+    assert.deepEqual(pending, [delayed ? 'one' : 'two']);
+    assert.equal(fake.writes.filter(raw => JSON.parse(raw).type === 'control_response').length, questions.length);
+    assert.equal(fake.writes.filter(raw => JSON.parse(raw).type === 'user').length, 1);
+  });
 }
 
 test('super delivery: a notice whose start was abandoned before any write is delivered once as a new operation', async t => {

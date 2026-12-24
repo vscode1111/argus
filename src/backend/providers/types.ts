@@ -22,6 +22,9 @@ export interface SendAdmission {
   automatic?: boolean; nextTurnOnly?: boolean; inboxOnly?: boolean; approvalNotice?: true;
   relaySessionId?: string; resumeRelayWorkspace?: string;
   valid(): boolean; admitted(): void;
+  admitWithVeto?(veto: () => void): void;
+  /** An ordinary local report must leave the scheduler before it can become the provider's Retry input. */
+  consumeLocalReport?(): void;
   /** Interlock only: the producer's stable ID for this request; every retry of it names the same operation. */
   operationKey?: string;
 }
@@ -30,6 +33,14 @@ export function checkAdmission(admission?: SendAdmission, commit = false) {
   if (!admission) return;
   if (!admission.valid()) throw new AdmissionCancelled();
   if (commit) admission.admitted();
+}
+
+/** Validate first, then check local authority before consuming the admission. */
+export function admitLocalWrite(admission: SendAdmission | undefined, veto: () => void): void {
+  checkAdmission(admission);
+  veto();
+  if (admission?.admitWithVeto) admission.admitWithVeto(veto);
+  else admission?.admitted();
 }
 
 export interface DeferredConfigurationRequest {

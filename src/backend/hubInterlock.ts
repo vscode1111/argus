@@ -51,7 +51,7 @@ export interface HubGrantStore {
   holderGrant(agentToken: unknown, targetKey: string, action: 'stop' | 'inject'): { grantId: string } | undefined;
 }
 /** What the agent graph says about a session's company. `ambiguous` covers several companies or archived membership. */
-export type GraphEvidence = { kind: 'none' } | { kind: 'company'; company: string } | { kind: 'ambiguous' };
+export type GraphEvidence = { kind: 'none' } | { kind: 'company'; company: string; multipleScopes?: true } | { kind: 'ambiguous' };
 
 /** A definite non-delivery: the request never reached a Hub, so nothing can have committed. */
 export class HubUnavailable extends Error { constructor() { super('hub_unavailable'); } }
@@ -107,6 +107,7 @@ export function commitHubWrite(gate: HubWriteGate | undefined, kind: HubWriteKin
 
 export interface HubAdmitOptions {
   admission?: SendAdmission;
+  requirePlainEvidence?: boolean;
   /** The provider has a running turn: the write is an injection into it. */
   active: boolean;
   /** Identity of the running native turn for an injection (Codex turn ID, Claude process). */
@@ -157,7 +158,7 @@ export function graphEvidence(sessionId: string): GraphEvidence {
   const membership = agentGraphService().store.sessionMembership(sessionId);
   const [company, ...others] = membership.companies;
   if (others.length) return { kind: 'ambiguous' };
-  if (company) return { kind: 'company', company };
+  if (company) return { kind: 'company', company, ...(membership.multipleScopes && { multipleScopes: true }) };
   return membership.archived || membership.providerOwned ? { kind: 'ambiguous' } : { kind: 'none' };
 }
 
@@ -202,7 +203,7 @@ type Identity = { kind: 'local'; fresh: boolean } | { kind: 'managed'; record: I
 /** `hostDenied`: the host worker authority is configured and does not admit this socket. */
 export interface ControlClient { ui: boolean; agentToken: unknown; hostDenied?: boolean }
 export type ControlDecision = { allowed: true } | { allowed: false; code: string };
-export type HubRoute = { local: true; veto: () => void } | { local: false; input: TurnInput; admit: () => Promise<HubWriteGate> };
+export type HubRoute = { local: true; veto: () => void; unbound?: true } | { local: false; input: TurnInput; admit: () => Promise<HubWriteGate> };
 
 export class HubInterlock {
   readonly store: HubInterlockStore;
@@ -293,6 +294,11 @@ export class HubInterlock {
     const record = this.store.identity(sessionId);
     if (record?.state === 'pending' || record?.state === 'managed') return record;
     const evidence = this.evidenceOf(sessionId);
+    // A pilot identity needs an explicit authority change before losing its company evidence
+    // can turn it into an ordinary local session.
+    if (record?.state === 'unknown' && record.company && record.company === this.pilotCompany
+      && (evidence.kind !== 'company' || evidence.company !== record.company)
+      && this.store.companyMode(record.company).mode !== 'legacy') return record;
     if (this.companyIsLegacy(evidence) && !record?.hidden) return 'legacy';
     const company = evidence.kind === 'company' ? evidence.company : undefined;
     if (record?.state === 'plain' && !record.hidden && company && company === this.pilotCompany
@@ -384,11 +390,10 @@ export class HubInterlock {
     }
     if (current === 'fresh' || current === 'legacy' || current.state === 'plain') {
       if (current === 'fresh') this.freshStates.add(state);
-      return { local: true, veto: () => this.localVeto(state) };
+      return { local: true, veto: () => this.localVeto(state, options.requirePlainEvidence, current === 'legacy') };
     }
-    if (this.unboundLocal(current, this.principalOf(input, options.admission).principal)) {
-      return { local: true, veto: () => this.localVeto(state, true) };
-    }
+    const unbound = typeof current === 'object' && this.unboundLocal(state, current, this.principalOf(input, options.admission).principal);
+    if (unbound) return { local: true, veto: unbound, unbound: true };
     // Managed input is copied before any wait, so the mode the Hub approves is the one the provider writes.
     const frozen = { ...input, ...(input.images && { images: input.images.map(image => ({ ...image })) }) };
     const tag = this.principals.get(input);
@@ -402,33 +407,60 @@ export class HubInterlock {
    * managed children. Agent and untagged sends stay refused. So does everything after lost
    * state, where the conversation may still be bound, and while a transition holds the company frozen.
    */
-  private unboundLocal(record: IdentityRecord, principal: HubPrincipal): boolean {
-    if (principal !== 'owner-ui' && principal !== 'system') return false;
-    if (record.state !== 'unknown' || record.launchId || this.store.lostState) return false;
+  private unboundLocal(state: SessionState, record: IdentityRecord, principal: HubPrincipal): (() => void) | undefined {
+    if (principal !== 'owner-ui' && principal !== 'system') return;
+    const { sessionId } = state;
+    const { company, version } = record;
+    if (record.state !== 'unknown' || !sessionId || sessionId !== record.key || !company) return;
+    const member = () => {
+      const evidence = this.evidenceOf(sessionId);
+      return evidence.kind === 'company' && evidence.company === company && !evidence.multipleScopes;
+    };
+    let original: ReturnType<HubInterlockStore['unboundAuthority']>;
     // A store that cannot be read sends the input to admission, which refuses it.
-    try { return !record.company || this.store.companyMode(record.company).mode !== 'frozen'; }
-    catch { return false; }
+    try {
+      if (!member()) return;
+      original = this.store.unboundAuthority(sessionId, company);
+    } catch { return; }
+    if (!original || original.version !== version) return;
+    if (original.mode !== 'hub') return;
+    const { storeId, generation } = original;
+    return () => {
+      let current: ReturnType<HubInterlockStore['unboundAuthority']>;
+      try {
+        if (state.sessionId === sessionId && member()) current = this.store.unboundAuthority(sessionId, company);
+      } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
+      if (!current || current.storeId !== storeId || current.version !== version) {
+        throw new HubWriteRefused('hub_identity_changed', false);
+      }
+      if (current.mode === 'frozen') throw new HubWriteRefused('hub_company_frozen', false);
+      if (current.mode !== 'hub' || current.generation !== generation) {
+        throw new HubWriteRefused('hub_identity_changed', false);
+      }
+    };
   }
   /**
    * The local path's one check at the frame: the conversation must still be plain, legacy or
-   * fresh. Input admitted by unboundLocal() may also find it unknown, never managed,
-   * pending or frozen.
+   * fresh. The unbound exception uses its own identity and authority proof.
    */
-  private localVeto(state: SessionState, unbound = false): void {
+  private localVeto(state: SessionState, requirePlainEvidence = false, legacy = false): void {
     if (!state.sessionId) return;
     let record: IdentityRecord | undefined;
     let mode: CompanyMode | undefined;
     try {
       record = this.store.identity(state.sessionId);
-      const evidence = this.pilotCompany && (!record || record.state === 'plain' || unbound) ? this.evidenceOf(state.sessionId) : undefined;
-      const company = evidence?.kind === 'company' ? evidence.company : unbound ? record?.company : undefined;
-      if (company && (company === this.pilotCompany || unbound)) mode = this.store.companyMode(company).mode;
-    } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
-    const allowed = unbound ? ['plain', 'unknown'] : ['plain'];
-    if (record && !allowed.includes(record.state)) throw new HubWriteRefused('hub_identity_changed', false);
-    // An unbound conversation yields only to a transition; any other local write yields to every non-legacy mode.
-    const blocked = unbound ? mode === 'frozen' : mode !== undefined && mode !== 'legacy';
-    if (blocked) throw new HubWriteRefused('hub_company_frozen', false);
+      const evidence = requirePlainEvidence || this.pilotCompany && (!record || record.state === 'plain') ? this.evidenceOf(state.sessionId) : undefined;
+      if (evidence?.kind === 'company' && evidence.company === this.pilotCompany) mode = this.store.companyMode(evidence.company).mode;
+      if (requirePlainEvidence && mode !== 'frozen' && evidence?.kind !== 'none' &&
+          !(legacy && evidence?.kind === 'company' && !evidence.multipleScopes && this.companyIsLegacy(evidence))) {
+        throw new HubWriteRefused('hub_identity_changed', false);
+      }
+    } catch (error) {
+      if (error instanceof HubWriteRefused) throw error;
+      throw new HubWriteRefused('hub_identity_unavailable', false);
+    }
+    if (record && record.state !== 'plain') throw new HubWriteRefused('hub_identity_changed', false);
+    if (mode !== undefined && mode !== 'legacy') throw new HubWriteRefused('hub_company_frozen', false);
   }
   async admit(state: SessionState, input: TurnInput, options: HubAdmitOptions): Promise<HubWriteGate> {
     const { principal, token } = this.principalOf(input, options.admission);

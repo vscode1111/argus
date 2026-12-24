@@ -44,7 +44,7 @@ const UI_ORIGIN = 'http://localhost:5173';
 const sockets = [], runtimes = [], calls = [];
 const native = providers().find(p => p.descriptor.id === 'codex');
 const previous = { create: native.createSession, validate: native.validate };
-let server, store, interlock, turn = 0, validateGate, startGate;
+let server, store, interlock, turn = 0, validateGate, startGate, atCodexFrame, resumeGate;
 const admits = [];
 let holding = false, held = [];
 const hubDouble = {
@@ -63,8 +63,14 @@ before(async () => {
   const rpc = {
     pid: 4343, start: async () => { const gate = startGate; startGate = undefined; if (gate) await gate.promise; }, dispose: () => {}, respond() {}, reject() {},
     request: async (method, input, beforeWrite, afterWrite, onResult) => {
+      atCodexFrame?.(method);
       beforeWrite?.();
       calls.push({ method, input });
+      if (method === 'thread/resume' && resumeGate) {
+        const gate = resumeGate;
+        resumeGate = undefined;
+        await gate.promise;
+      }
       afterWrite?.();
       const result = method === 'thread/start' ? { thread: { id: randomUUID() } } : method === 'thread/resume' ? { thread: { id: input.threadId } }
         : method === 'turn/start' ? { turn: { id: `hub-session-turn-${++turn}` } } : {};
@@ -80,7 +86,10 @@ before(async () => {
   native.validate = async () => { const gate = validateGate; validateGate = undefined; if (gate) await gate.promise; };
   native.createSession = state => { const r = new CodexSession(state, rpc, native.validate); runtimes.push(r); return r; };
   store = new HubInterlockStore(path.join(dir, 'interlock.sqlite'));
-  interlock = new HubInterlock({ store, hub: hubDouble, evidenceOf: () => ({ kind: 'none' }) });
+  interlock = new HubInterlock({ store, hub: hubDouble, evidenceOf: id => {
+    if (unavailableMembership.has(id)) throw Error('Fixture membership unavailable');
+    return correctionMembership.has(id) ? { kind: 'company', company: 'correction-stock' } : { kind: 'none' };
+  } });
   installHubInterlockForTest(interlock);
   server = await startServer({ port: 0 });
 });
@@ -352,7 +361,8 @@ function browsedClaudeTranscript() {
   return `claude:${uuid}`;
 }
 function fakeClaudeSpawn(t) {
-  const writes = [], kills = [];
+  const writes = [], kills = [], modes = [];
+  let args = [];
   const proc = new EventEmitter();
   proc.pid = 998001; proc.killed = false; proc.kill = () => true;
   proc.stdout = new EventEmitter(); proc.stderr = new EventEmitter();
@@ -360,12 +370,14 @@ function fakeClaudeSpawn(t) {
   // fallback kill; the double never leaves that timer armed behind the test.
   proc.stdin = Object.assign(new EventEmitter(), { writable: true, end() {}, write: data => {
     writes.push(String(data));
+    const flag = args.indexOf('--permission-mode');
+    modes.push(flag === -1 ? undefined : args[flag + 1]);
     if (String(data).includes('"subtype":"interrupt"')) setImmediate(() => proc.stdout.emit('data', Buffer.from(JSON.stringify(
       { type: 'result', subtype: 'error_during_execution', is_error: true, result: '' }) + '\n')));
     return true;
   } });
   const realSpawn = cp.spawn, realExec = cp.execFileSync;
-  cp.spawn = () => proc;
+  cp.spawn = (_binary, options) => { args = options; return proc; };
   cp.execFileSync = (binary, args, options) => {
     if (binary === 'where') return process.execPath + '\r\n';
     if (binary !== 'taskkill') return realExec(binary, args, options);
@@ -373,8 +385,515 @@ function fakeClaudeSpawn(t) {
     throw Error('test double refuses to terminate a process it did not create');
   };
   t.after(() => { cp.spawn = realSpawn; cp.execFileSync = realExec; });
-  return { writes, kills };
+  return { writes, kills, proc, permissionMode: index => modes[index], finish: () => proc.stdout.emit('data', Buffer.from(
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '' }) + '\n')) };
 }
+
+const correctionMembership = new Set();
+const unavailableMembership = new Set();
+function enableUnbound(sessionId) {
+  correctionMembership.add(sessionId);
+  const identity = store.identity(sessionId) ?? store.recordFirst(sessionId, 'plain');
+  store.setCompanyMode('correction-stock', 'hub', 1);
+  store.reclassify(sessionId, identity.version, 'unknown', 'correction-stock');
+}
+
+async function retryGuardClaude(t, initialMode = 'edit') {
+  const fake = fakeClaudeSpawn(t);
+  const id = browsedClaudeTranscript();
+  const ws = await panel('stock-claude');
+  send(ws, { type: 'resumeSession', id });
+  await reply(ws, frame => frame.type === 'sessionLoaded', 'Claude session loaded');
+  send(ws, { type: 'send', text: 'Completed stock audit', mode: initialMode });
+  await until(() => fake.writes.length === 1, 'first Claude input');
+  const state = listAgentStates().find(entry => entry.sessionId === id && entry.currentProc === fake.proc);
+  assert.ok(state);
+  fake.finish();
+  await until(() => state.cliDone, 'first Claude result');
+  enableUnbound(id);
+  state.errorRetry?.cancel(true);
+  return { fake, id, ws, state };
+}
+
+function retryGuardDelivery(t, parent, withChild = false, child = undefined) {
+  const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
+  const { createSessionState } = require(path.join(out, 'backend/sessionState'));
+  const graph = new AgentGraph(path.join(dir, `correction-2-${randomUUID()}.sqlite`));
+  const node = (id, providerId, role) => ({
+    id, providerId, role, company: 'correction-stock', goal: 'stock', workspace: dir,
+    title: 'Stock audit', createdAt: 1, updatedAt: 1,
+  });
+  const target = node(parent.sessionId, parent.selection.providerId, 'coordinator');
+  graph.putNodes([target]);
+  if (!child) {
+    child = createSessionState(dir);
+    child.sessionId = `codex:${randomUUID()}`;
+    child.selection.providerId = 'codex';
+  }
+  if (withChild) graph.link(target.id, child.sessionId, 'delegates', [target, node(child.sessionId, child.selection.providerId, 'work')]);
+  else graph.registerSuper(target.company, target.id, target.providerId, dir);
+  let clock = 1000;
+  const { runtime } = require(path.join(out, 'backend/providers/registry'));
+  const delivery = new agentDelivery.AgentDelivery(graph, {
+    now: () => clock, states: () => [parent, child], acquire: () => ({ state: parent, release: () => true }),
+    send: (state, input, admission) => runtime(state).send(input, admission),
+  }, { coalesce: 0 }, !withChild);
+  t.after(() => delivery.dispose());
+  return {
+    delivery, graph, child,
+    async flush() { clock += 60_000; await delivery.flush(); },
+    inbox() {
+      assert.ok(delivery.acceptSuper({ company: target.company, batchId: 'stock', items: [{ id: 'one' }] },
+        () => 'Stock inbox notice').receipt);
+    },
+  };
+}
+
+function refuseNextClaudeSpawn() {
+  const spawn = cp.spawn;
+  cp.spawn = () => {
+    cp.spawn = spawn;
+    throw Error('Fixture spawn refused');
+  };
+}
+
+
+test('A12 Retry guard: Codex retries failed B and the next report uses B mode', async t => {
+  const ws = await panel('retry-codex');
+  const first = await firstTurn(ws, 'Stock audit A');
+  await complete(first);
+  const state = first.state;
+  enableUnbound(state.sessionId);
+  first.validate = async () => { throw Error('Fixture validation failure'); };
+  const mark = calls.length;
+  send(ws, { type: 'send', mode: 'edit', text: 'Stock audit B' });
+  await reply(ws, m => m.type === 'error' && m.text.includes('Fixture validation failure'), 'failed B');
+  send(ws, { type: 'retry' });
+  await until(() => calls.slice(mark).some(call => call.method === 'turn/start'), 'Retry B');
+  await complete(runtimeOf(state));
+  const fixture = retryGuardDelivery(t, state, true);
+  fixture.delivery.observe(fixture.child, { type: 'done' });
+  await fixture.flush();
+  const frames = calls.slice(mark).filter(call => call.method === 'turn/start').map(call => call.input);
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].input[0].text, 'Stock audit B');
+  assert.match(frames[1].input[0].text, /turn ended/);
+  assert.deepEqual(frames.map(frame => [frame.sandboxPolicy.type, frame.approvalPolicy]),
+    [['workspaceWrite', 'on-request'], ['workspaceWrite', 'on-request']]);
+  await complete(runtimeOf(state));
+});
+
+test('A12 Retry guard: Claude retries failed Plan B and the next inbox notice uses Plan', async t => {
+  const { fake, ws, state } = await retryGuardClaude(t, 'full-access');
+  refuseNextClaudeSpawn();
+  send(ws, { type: 'send', mode: 'plan', text: 'Stock audit B' });
+  await reply(ws, m => m.type === 'error' && m.text.includes('Fixture spawn refused'), 'failed B');
+  send(ws, { type: 'retry' });
+  await until(() => fake.writes.length === 2, 'Retry B');
+  assert.match(fake.writes[1], /Stock audit B/);
+  fake.finish();
+  await until(() => state.cliDone, 'B completed');
+  const fixture = retryGuardDelivery(t, state);
+  fixture.inbox();
+  await fixture.flush();
+  assert.equal(fake.writes.length, 3);
+  assert.match(fake.writes[2], /Stock inbox notice/);
+  assert.deepEqual([fake.permissionMode(1), fake.permissionMode(2)], ['plan', 'plan']);
+  fake.finish();
+});
+
+async function antigravityPanel(t) {
+  const registry = require(path.join(out, 'backend/providers/registry'));
+  const { AntigravitySession } = require(path.join(out, 'backend/providers/antigravity'));
+  const provider = registry.provider('antigravity');
+  const previous = { createSession: provider.createSession, validate: provider.validate };
+  t.after(() => Object.assign(provider, previous));
+  provider.validate = async () => {};
+  const id = randomUUID();
+  let fail = false, state;
+  const frames = [];
+  provider.createSession = entry => {
+    state = entry;
+    const session = new AntigravitySession(entry);
+    session.ensureRpc = async full => {
+      if (fail) throw Error('Fixture transport preparation failure');
+      let mode;
+      const rpc = {
+        async request(method, args, options) {
+          if (method === 'session/set_mode') mode = args.modeId;
+          if (method === 'session/prompt') {
+            options.beforeWrite();
+            frames.push({ text: args.prompt[0].text, full, mode });
+            options.afterWrite();
+          }
+          return { stopReason: 'end_turn' };
+        },
+        dispose() {},
+      };
+      session.rpc = rpc;
+      session.nativeSettings = { models: { currentModelId: 'stock-model' },
+        configOptions: [{ id: 'thought_level', currentValue: 'low' }] };
+      if (!entry.sessionId) {
+        session.nativeSessionId = id;
+        entry.sessionId = `antigravity:${id}`;
+        session.emit({ type: 'sessionId', id: entry.sessionId });
+      }
+      return rpc;
+    };
+    return session;
+  };
+  const ws = await panel('stock-antigravity');
+  send(ws, { type: 'configureSession', providerId: 'antigravity' });
+  await reply(ws, m => m.type === 'sessionConfigured', 'Antigravity configured');
+  send(ws, { type: 'send', mode: 'edit', text: 'Stock audit A' });
+  await reply(ws, m => m.type === 'done', 'completed A');
+  enableUnbound(state.sessionId);
+  return { ws, state, frames, failPreparation: value => { fail = value; } };
+}
+
+test('A12 Retry guard: Antigravity sends no Retry and the next report uses default mode', async t => {
+  const { ws, state, frames, failPreparation } = await antigravityPanel(t);
+  failPreparation(true);
+  send(ws, { type: 'send', mode: 'full-access', text: 'Stock audit B' });
+  await reply(ws, m => m.type === 'providerNotice' && m.message.includes('Fixture transport preparation failure'), 'failed B');
+  failPreparation(false);
+  send(ws, { type: 'retry' });
+  await settle();
+  assert.deepEqual(frames, [{ text: 'Stock audit A', full: false, mode: 'accept-edits' }]);
+  const fixture = retryGuardDelivery(t, state, true);
+  fixture.delivery.observe(fixture.child, { type: 'done' });
+  await fixture.flush();
+  assert.equal(frames.length, 2);
+  assert.match(frames[1].text, /turn ended/);
+  assert.deepEqual([frames[1].full, frames[1].mode], [false, 'default']);
+});
+function approvalRetryFixture(t, state, onRead = () => {}) {
+  const fixture = retryGuardDelivery(t, state, true);
+  const { graph, child, delivery } = fixture;
+  const module = require(path.join(out, 'backend/managedApproval'));
+  const resolve = module.managedApprovalWakeups;
+  const flag = process.env.ARGUS_MANAGED_APPROVALS;
+  graph.sealedVersion = true;
+  process.env.ARGUS_MANAGED_APPROVALS = '1';
+  child.interaction = { id: randomUUID(), kind: 'approval', operation: { kind: 'command' } };
+  const node = graph.snapshot().nodes.find(candidate => candidate.id === state.sessionId);
+  module.managedApprovalWakeups = (...args) => { onRead(...args); return [{ node, identity: 'stock-assignment', company: node.company,
+    goal: 'g', key: 'worker', sessionId: child.sessionId }]; };
+  t.after(() => {
+    atCodexFrame = undefined;
+    module.managedApprovalWakeups = resolve;
+    if (flag === undefined) delete process.env.ARGUS_MANAGED_APPROVALS;
+    else process.env.ARGUS_MANAGED_APPROVALS = flag;
+  });
+  return { fixture, child, delivery };
+}
+
+for (const timing of ['at native frame', 'after approval resolves', 'with concurrent owner input']) {
+  test('A12 Retry guard: freeze ' + timing + ' preserves approval cleanup', async t => {
+    const combined = timing !== 'at native frame';
+    const ws = await panel('approval-retry-cleanup');
+    const first = await firstTurn(ws, 'Completed stock audit');
+    await complete(first);
+    const state = first.state;
+    enableUnbound(state.sessionId);
+    const { fixture, child, delivery } = approvalRetryFixture(t, state);
+    const before = turnStarts();
+    let vetoed = false;
+    if (!combined) {
+      atCodexFrame = method => {
+        if (method !== 'turn/start') return;
+        vetoed = true;
+        store.setCompanyMode('correction-stock', 'frozen', 2);
+      };
+    }
+    delivery.observe(child, { type: 'interaction' });
+    if (combined) {
+      first.threadId = undefined;
+      const hold = resumeGate = deferred();
+      const flushing = fixture.flush();
+      try {
+        await until(() => !resumeGate, 'thread resume held');
+        if (timing === 'with concurrent owner input') {
+          const revision = first.inputRevision;
+          send(ws, { type: 'send', text: 'Concurrent stock audit', mode: 'edit' });
+          await until(() => first.inputRevision > revision, 'owner send accepted during held resume');
+        } else {
+          const approvalId = child.interaction.id;
+          child.interaction = null;
+          delivery.observe(child, { type: 'interaction_resolved', id: approvalId });
+        }
+        vetoed = true;
+        store.setCompanyMode('correction-stock', 'frozen', 2);
+      } finally { hold.resolve(); }
+      await flushing;
+    } else await fixture.flush();
+    atCodexFrame = undefined;
+    assert.equal(vetoed, true);
+    const candidate = state.lastMessage;
+    store.setCompanyMode('correction-stock', 'hub', 3);
+    send(ws, { type: 'retry' });
+    await settle();
+    assert.deepEqual([candidate, turnStarts() - before], [null, 0]);
+  });
+}
+
+for (const change of ['none', 'freeze', 'freeze and thaw', 'durable lost state', 'identity deletion', 'ambiguous membership']) {
+  test(`Core correction: Antigravity manual admission sees ${change} before the prompt`, async t => {
+    const { ws, state, frames } = await antigravityPanel(t);
+    const id = state.sessionId, company = 'correction-stock';
+    const { agentGraphService } = require(path.join(out, 'backend/agentGraphRequests'));
+    const { DatabaseSync } = require('node:sqlite');
+    const graph = agentGraphService().store;
+    graph.putNodes([{ id, company, providerId: 'antigravity', role: 'coordinator', goal: 'stock',
+      workspace: dir, title: 'Stock audit', createdAt: 1, updatedAt: 1 }]);
+    const evidence = interlock.evidenceOf;
+    const { graphEvidence } = require(path.join(out, 'backend/hubInterlock'));
+    interlock.evidenceOf = target => target === id ? graphEvidence(id) : evidence(target);
+    graph.setUserStopped(id, true);
+    let cleared = false;
+    const off = graph.onChange(() => {
+      if (cleared || graph.snapshot().nodes.find(node => node.id === id).userStopped) return;
+      cleared = true;
+      if (change === 'freeze' || change === 'freeze and thaw') {
+        store.setCompanyMode(company, 'frozen', 2);
+        if (change === 'freeze and thaw') store.setCompanyMode(company, 'hub', 3);
+      } else if (change === 'durable lost state' || change === 'identity deletion') {
+        const db = new DatabaseSync(store.file);
+        try {
+          if (change === 'identity deletion') db.prepare('DELETE FROM hub_identity WHERE key=?').run(id);
+          else db.exec('UPDATE hub_meta SET lost_state=1');
+        } finally { db.close(); }
+      } else if (change === 'ambiguous membership') {
+        graph.updateScope('other-stock', 'stock', { version: 1, goal: { title: 'Stock audit',
+          status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
+        orchestratorConfiguration: { sessionId: id }, workers: {}, reviewCycles: [] }, 0);
+      }
+    });
+    t.after(() => {
+      off();
+      interlock.evidenceOf = evidence;
+      if (change === 'durable lost state') {
+        const db = new DatabaseSync(store.file);
+        try { db.exec('UPDATE hub_meta SET lost_state=0'); } finally { db.close(); }
+      }
+    });
+    const mark = ws.seen.length, before = admits.length;
+    send(ws, { type: 'send', mode: 'edit', text: 'Verify stock' });
+    await until(() => ws.seen.slice(mark).some(event => event.type === 'providerNotice' || event.type === 'done'), 'manual input settled');
+    assert.equal(cleared, true);
+    assert.deepEqual(frames.slice(1).map(frame => frame.text), change === 'none' ? ['Verify stock'] : []);
+    assert.equal(admits.length, before);
+  });
+}
+
+for (const retry of [false, true]) {
+  test(`Core correction: a vetoed Codex report has baseline dispatch counts ${retry ? 'with Retry' : 'without Retry'}`, async t => {
+    const ws = await panel('report-retry');
+    const initial = await firstTurn(ws, 'Stock audit A');
+    await complete(initial);
+    const state = initial.state;
+    enableUnbound(state.sessionId);
+    const fixture = retryGuardDelivery(t, state, true);
+    const mark = calls.length;
+    atCodexFrame = method => {
+      if (method === 'turn/start') store.setCompanyMode('correction-stock', 'frozen', 2);
+    };
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    try { await fixture.flush(); } finally { atCodexFrame = undefined; }
+    const pending = fixture.delivery.stats().reports;
+    const starts = () => calls.slice(mark).filter(frame => frame.method === 'turn/start');
+    assert.equal(starts().length, 0);
+    store.setCompanyMode('correction-stock', 'hub', 3);
+    if (retry) {
+      send(ws, { type: 'retry' });
+      await until(() => starts().length === 1, 'manual Retry of report');
+      await complete(runtimeOf(state));
+    }
+    await fixture.flush();
+    if (runtimeOf(state)?.busy) await complete(runtimeOf(state));
+    const text = starts().map(frame => frame.input.input[0].text);
+    assert.deepEqual([pending, text.length], [0, Number(retry)], JSON.stringify(text));
+    if (retry) assert.match(text[0], /turn ended/);
+  });
+}
+
+test('Core correction: an unavailable approval graph preserves the existing Codex Retry candidate', async t => {
+  const ws = await panel('approval-retry-unavailable');
+  const initial = await firstTurn(ws, 'Stock audit A');
+  await complete(initial);
+  const state = initial.state;
+  enableUnbound(state.sessionId);
+  initial.validate = async () => { throw Error('Fixture validation failure B'); };
+  send(ws, { type: 'send', mode: 'edit', text: 'Stock audit B' });
+  await reply(ws, m => m.type === 'error' && m.text.includes('Fixture validation failure B'), 'failed B');
+  assert.equal(state.lastMessage?.text, 'Stock audit B');
+  let armed = false, failed = false;
+  const { fixture, delivery, child } = approvalRetryFixture(t, state, () => {
+    if (!armed || failed) return;
+    failed = true;
+    unavailableMembership.add(state.sessionId);
+    throw Error('Fixture approval graph unavailable');
+  });
+  const mark = calls.length;
+  atCodexFrame = method => { if (method === 'turn/start') armed = true; };
+  delivery.observe(child, { type: 'interaction' });
+  try { await fixture.flush(); }
+  finally { unavailableMembership.delete(state.sessionId); atCodexFrame = undefined; }
+  const starts = () => calls.slice(mark).filter(frame => frame.method === 'turn/start');
+  assert.deepEqual([failed, starts().length], [true, 0]);
+  const candidate = state.lastMessage?.text;
+  send(ws, { type: 'retry' });
+  await settle();
+  const text = starts().map(frame => frame.input.input[0].text);
+  if (runtimeOf(state)?.busy) await complete(runtimeOf(state));
+  assert.deepEqual([candidate, text], ['Stock audit B', ['Stock audit B']]);
+});
+
+for (const failure of ['Codex closed input', 'Codex unavailable final graph', 'Claude freeze at stdin', 'Claude sync spawn failure']) {
+  for (const retry of [false, true]) {
+    test(`Core replay: ${failure} has a single execution path ${retry ? 'with Retry' : 'without Retry'}`, async t => {
+      const baseline = !!process.env.ARGUS_TEST_OUT && process.env.A12_CORE_REPLAY_BASELINE === '1';
+      const codex = failure.startsWith('Codex');
+      const ws = codex ? await panel('core-report-replay') : undefined;
+      const initial = codex ? await firstTurn(ws, 'Stock audit A') : undefined;
+      if (initial) await complete(initial);
+      const claude = codex ? undefined : await retryGuardClaude(t);
+      const state = initial?.state ?? claude.state;
+      if (initial) enableUnbound(state.sessionId);
+      const fixture = retryGuardDelivery(t, state, true);
+      const wireMark = codex ? calls.length : claude.fake.writes.length;
+      const eventMark = (ws ?? claude.ws).seen.length;
+      const texts = () => codex
+        ? calls.slice(wireMark).filter(frame => frame.method === 'turn/start').map(frame => frame.input.input[0].text)
+        : claude.fake.writes.slice(wireMark).map(raw => JSON.parse(raw)).filter(frame => frame.type === 'user')
+          .map(frame => frame.message.content.find(block => block.type === 'text').text);
+      const finish = async () => {
+        if (codex && runtimeOf(state)?.busy) await complete(runtimeOf(state));
+        if (!codex && !state.cliDone) {
+          claude.fake.finish();
+          await until(() => state.cliDone, 'Claude report finished');
+        }
+      };
+      let reached = false, nativeWritesOnClosedInput = 0, finalRead = false;
+      let restore = () => {};
+      if (failure === 'Codex closed input') {
+        const { AppServerRpc } = require(path.join(out, 'backend/providers/rpc'));
+        const { Writable } = require('node:stream');
+        const input = new Writable({ write(_frame, _encoding, cb) { nativeWritesOnClosedInput++; cb(); } });
+        input.end();
+        assert.equal(input.writable, false);
+        const closedRpc = new AppServerRpc(process.execPath);
+        closedRpc.proc = { stdin: input };
+        const transport = initial.rpc, request = transport.request;
+        transport.request = (method, ...args) => {
+          if (method !== 'turn/start') return request.call(transport, method, ...args);
+          reached = true;
+          return closedRpc.request(method, ...args);
+        };
+        restore = () => { transport.request = request; closedRpc.dispose(); };
+      } else if (failure === 'Codex unavailable final graph') {
+        const snapshot = fixture.graph.snapshot;
+        atCodexFrame = method => { if (method === 'turn/start') reached = true; };
+        fixture.graph.snapshot = () => {
+          if (!reached || texts().length) return snapshot.call(fixture.graph);
+          finalRead = true;
+          throw Error('Fixture final report graph unavailable');
+        };
+        restore = () => { atCodexFrame = undefined; fixture.graph.snapshot = snapshot; };
+      } else if (failure === 'Claude freeze at stdin') {
+        const log = state.sendLog;
+        state.sendLog = (level, message) => {
+          log(level, message);
+          if (!message.startsWith('stdin:')) return;
+          reached = true;
+          store.setCompanyMode('correction-stock', 'frozen', 2);
+        };
+        restore = () => { state.sendLog = log; store.setCompanyMode('correction-stock', 'hub', 3); };
+      } else {
+        claude.fake.proc.stdin.writable = false;
+        const spawn = cp.spawn;
+        cp.spawn = () => {
+          reached = true;
+          throw Error('Fixture synchronous report spawn failure');
+        };
+        restore = () => { cp.spawn = spawn; claude.fake.proc.stdin.writable = true; };
+      }
+
+      fixture.delivery.observe(fixture.child, { type: 'done' });
+      try { await fixture.flush(); } finally { restore(); }
+      const pending = fixture.delivery.stats().reports;
+      const candidate = state.lastMessage?.text;
+      // The base lacks these two late guards. Its initial frame is a positive control for the seam.
+      const baselineInitial = baseline && ['Codex unavailable final graph', 'Claude freeze at stdin'].includes(failure) ? 1 : 0;
+      assert.equal(reached, true);
+      assert.equal(nativeWritesOnClosedInput, 0);
+      if (failure === 'Codex unavailable final graph') assert.equal(finalRead, !baseline);
+      assert.match(candidate, /turn ended/);
+      assert.deepEqual(texts(), Array(baselineInitial).fill(candidate), 'initial native writes');
+      await finish();
+      if (retry) {
+        send(ws ?? claude.ws, { type: 'retry' });
+        await until(() => texts().length === baselineInitial + 1, 'manual Retry wrote the report');
+        await finish();
+      }
+      await fixture.flush();
+      await finish();
+      assert.deepEqual([pending, texts().slice(baselineInitial)], [0, retry ? [candidate] : []]);
+      if (codex) {
+        let announced;
+        await until(() => {
+          const start = ws.seen.findIndex((frame, index) =>
+            index >= eventMark && frame.type === 'message' && frame.message?.content === candidate);
+          if (start < 0) return false;
+          announced = ws.seen.slice(start + 1).find(frame => frame.type === 'thinking_start');
+          return !!announced;
+        }, 'report thinking_start');
+        assert.equal(announced.notificationOrigin, 'graph');
+      }
+    });
+  }
+}
+
+for (const timing of ['ordinary owner input', 'owner input at freeze', 'cancelled subscription']) {
+  test(`Core correction: Claude ${timing} starts no upstream report`, async t => {
+    const refusal = timing !== 'ordinary owner input';
+    const parent = await firstTurn(await panel('upstream-claude-refusal'), 'Stock audit');
+    await complete(parent);
+    const { fake, ws, state } = await retryGuardClaude(t);
+    const fixture = retryGuardDelivery(t, parent.state, true, state);
+    const downstream = timing === 'cancelled subscription' ? retryGuardDelivery(t, state, true) : undefined;
+    const { onAgentGraphChange } = require(path.join(out, 'backend/agentGraphLive'));
+    const off = onAgentGraphChange((entry, event) => {
+      if (entry === state && event) fixture.delivery.observe(state, event);
+    });
+    t.after(off);
+    let atStdin = false;
+    const log = state.sendLog;
+    state.sendLog = (level, text) => {
+      log(level, text);
+      if (!text.startsWith('stdin:')) return;
+      atStdin = true;
+      if (timing === 'owner input at freeze') store.setCompanyMode('correction-stock', 'frozen', 2);
+      if (downstream) downstream.graph.configurePush(state.sessionId, downstream.child.sessionId, 'delegates',
+        { questions: false, errors: false, turnEnd: false, milestones: [] }, downstream.graph.snapshot().storeRevision);
+    };
+    const mark = ws.seen.length, upstream = turnStarts(), before = fake.writes.length;
+    if (downstream) {
+      downstream.delivery.observe(downstream.child, { type: 'done' });
+      await downstream.flush();
+    } else send(ws, { type: 'send', mode: 'edit', text: 'Verify stock' });
+    await until(() => atStdin && (refusal ? ws.seen.slice(mark).some(event => event.type === 'done') : fake.writes.length > before),
+      'Claude refusal or native submission');
+    if (timing === 'owner input at freeze') store.setCompanyMode('correction-stock', 'hub', 3);
+    await fixture.flush();
+    const reverse = fixture.graph.snapshot().edges[0].reverse;
+    if (parent.busy) await complete(parent);
+    assert.deepEqual([fake.writes.length - before, turnStarts() - upstream, reverse?.summary], [Number(!refusal), 0, undefined]);
+    if (refusal) assert.equal(state.cliDone, true);
+    else fake.finish();
+  });
+}
+
 test('a Stop from a client browsing another session does not fence the held start of the entry it is leaving', async t => {
   const claude = fakeClaudeSpawn(t);
   const browsedId = browsedClaudeTranscript();

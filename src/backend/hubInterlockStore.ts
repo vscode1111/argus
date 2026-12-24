@@ -251,6 +251,17 @@ export class HubInterlockStore {
 
   // --- identity records ---------------------------------------------------------------
   identity(identityKey: string): IdentityRecord | undefined { return this.database(db => selectIdentity(db, identityKey)); }
+
+  /** The local exception requires a current store, an unbound identity and its recorded company authority. */
+  unboundAuthority(identityKey: string, company: string): { storeId: string; version: number; mode: CompanyMode; generation: number } | undefined {
+    if (this.readMarker() !== this.storeId) return undefined;
+    return this.database(db => db.prepare(`SELECT m.store_id AS storeId, i.version, a.mode, a.generation
+      FROM hub_identity i JOIN hub_company_authority a ON a.company=i.company JOIN hub_meta m ON m.id=1
+      WHERE i.key=? AND i.company=? AND i.state='unknown' AND i.hidden=0 AND i.launch_id IS NULL
+        AND m.store_id=? AND m.lost_state=0`).get(identityKey, company, this.storeId)) as
+      { storeId: string; version: number; mode: CompanyMode; generation: number } | undefined;
+  }
+
   hiddenKeys(): Set<string> {
     const rows = this.database(db => db.prepare("SELECT key FROM hub_identity WHERE hidden=1 AND key NOT LIKE 'launch:%'").all());
     return new Set((rows as { key: string }[]).map(row => row.key));
