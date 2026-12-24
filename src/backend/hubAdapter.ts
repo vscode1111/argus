@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import {
-  HubUnavailable, HubWriteRefused, WINDOW_MARGIN_MS, type ControlClient, type ControlDecision, type HubAdmissionReply, type HubAdmissionRequest, type HubFact, type HubWriteGate,
+  HubUnavailable, HubWriteRefused, WINDOW_MARGIN_MS, type ControlClient, type ControlDecision, type HubAdmissionReply, type HubAdmissionRequest, type HubClient, type HubFact, type HubWriteGate,
 } from './hubInterlock';
 import type { HubInterlockStore, JournalOwner, JournalRecord, LegacyRecovery, ManagedNode, PilotReservation } from './hubInterlockStore';
 import type { HubDisposition, HubLookup, HubProjectionApi, ProjectedBinding } from './hubService';
@@ -41,10 +41,7 @@ export interface DetachedExecution {
 export interface AdapterDeps {
   company: string;
   store: HubInterlockStore;
-  hub: {
-    admit(request: HubAdmissionRequest): Promise<HubAdmissionReply>;
-    report(fact: HubFact): Promise<void>;
-  } & HubLookup & Partial<HubProjectionApi>;
+  hub: Pick<HubClient, 'prepareAdmission' | 'admit' | 'report'> & HubLookup & Partial<HubProjectionApi>;
   /** The caller's session from `agentToken`, or undefined when the token names no live session. */
   resolveCaller: (agentToken: unknown) => string | undefined;
   /** The named pilot supervisor of the company, recorded at cutover (design S3a). */
@@ -312,13 +309,16 @@ export class HubAdapter {
     }
     let reply: HubAdmissionReply | undefined;
     const now = this.deps.now ?? (() => performance.now());
-    const sentAt = now();
+    const request: HubAdmissionRequest = { operationKey: opKey, digest, identityKey: identity.key, company: this.deps.company,
+      bindingGeneration: identity.bindingGeneration, principal: 'agent', kind: 'start', callerKey: caller.identity.key, expectedMode: identity.mode };
+    let sentAt: number | undefined;
     try {
-      reply = await this.withTimeout(hub.admit({ operationKey: opKey, digest, identityKey: identity.key, company: this.deps.company,
-        bindingGeneration: identity.bindingGeneration, principal: 'agent', kind: 'start', callerKey: caller.identity.key, expectedMode: identity.mode }));
+      const send = hub.prepareAdmission ? await hub.prepareAdmission(request) : () => hub.admit(request);
+      sentAt = now();
+      reply = await this.withTimeout(send);
     } catch (error) {
       // Never reached the Hub: a definite non-delivery. Anything else may have committed there: unknown, nothing is written.
-      if (error instanceof HubUnavailable) store.markRefused(opKey, 'hub_unavailable'); else store.markUnknown(opKey);
+      if (sentAt === undefined || error instanceof HubUnavailable) store.markRefused(opKey, 'hub_unavailable'); else store.markUnknown(opKey);
       return receiptOf(operationId, store.journal(opKey)!);
     }
     if (now() - sentAt >= (this.deps.admitTimeoutMs ?? 1500)) {
@@ -445,8 +445,8 @@ export class HubAdapter {
       if (fact.state !== 'admitted') this.deps.store.acknowledge(fact.operationKey);
     }).catch(() => { /* reconciled later */ });
   }
-  private withTimeout<T>(promise: Promise<T>): Promise<T> {
-    return withTimeout(promise, this.deps.admitTimeoutMs);
+  private withTimeout<T>(work: Promise<T> | (() => Promise<T>)): Promise<T> {
+    return withTimeout(work, this.deps.admitTimeoutMs);
   }
 
   /**
@@ -556,9 +556,11 @@ export class HubAdapter {
   private refuse(type: string) { return { handled: true as const, error: { code: 'hub_s3b_only', message: `${S3B_MESSAGE} (${type})` } }; }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms = 1500): Promise<T> {
+function withTimeout<T>(work: Promise<T> | (() => Promise<T>), ms = 1500): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(Error('hub_admission_timeout')), ms);
-    promise.then(resolve, reject).finally(() => clearTimeout(timer));
-  });
+    timer = setTimeout(() => reject(Error('hub_admission_timeout')), ms);
+    const promise = typeof work === 'function' ? work() : work;
+    promise.then(resolve, reject);
+  }).finally(() => clearTimeout(timer));
 }

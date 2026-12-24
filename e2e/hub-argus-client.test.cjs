@@ -7,13 +7,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const { randomBytes, randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const out = path.resolve(process.env.ARGUS_TEST_OUT || path.join(__dirname, '../out'));
 const base = path.resolve(__dirname, '../tmp'); fs.mkdirSync(base, { recursive: true });
 const dir = fs.mkdtempSync(path.join(base, 'hub-argus-client-'));
 const wire = require(path.join(out, 'backend/hubWire'));
 const { HubServiceClient, HubOutcomeUnknown, HubRefusal, readDiscovery, serviceHub } = require(path.join(out, 'backend/hubService'));
-const { HubUnavailable } = require(path.join(out, 'backend/hubInterlock'));
+const { HubInterlock, HubUnavailable } = require(path.join(out, 'backend/hubInterlock'));
+const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
+const { HubAdapter } = require(path.join(out, 'backend/hubAdapter'));
 const peers = require(path.join(out, 'backend/hubPeerKeys'));
 
 const servers = [];
@@ -60,8 +63,13 @@ function fakeDaemon({ key = randomBytes(32), instance = randomUUID(), serverKey,
         const instanceOut = state.behavior.replyInstance ?? state.instance;
         const sealKeys = state.behavior.replyKey ? wire.sessionKeys(state.behavior.replyKey, context) : keys;
         const seqOut = state.behavior.replySeq ?? message.seq;
-        wire.sendLine(socket, wire.sealReply(sealKeys, instanceOut, seqOut, message.id, message.method,
-          state.behavior.invalidOk ? 'yes' : result.ok, state.behavior.omitBody ? undefined : result.body));
+        const reply = wire.sealReply(sealKeys, instanceOut, seqOut, message.id, message.method,
+          state.behavior.invalidOk ? 'yes' : result.ok, state.behavior.omitBody ? undefined : result.body);
+        if (message.method === 'admit' && state.behavior.admitReplyDelay) {
+          setTimeout(() => wire.sendLine(socket, reply), state.behavior.admitReplyDelay);
+        } else {
+          wire.sendLine(socket, reply);
+        }
       }
     }, () => {});
   });
@@ -75,6 +83,149 @@ function fakeDaemon({ key = randomBytes(32), instance = randomUUID(), serverKey,
   }));
 }
 const clientFor = (daemon, extra = {}) => new HubServiceClient({ data: daemon.data, keys: async () => daemon.key, callTimeoutMs: 400, connectTimeoutMs: 800, ...extra });
+
+const company = 'inventory';
+function admissionFixture(t, route, client) {
+  const workspace = fs.mkdtempSync(path.join(dir, 'admission-'));
+  const store = new HubInterlockStore(path.join(workspace, 'journal.sqlite'));
+  const supervisor = 'codex:inventory-supervisor';
+  const worker = 'codex:inventory-worker';
+  const selection = { providerId: 'codex', model: 'inventory-model', effort: 'low', thinking: false };
+  const api = serviceHub(client, { company });
+  t.after(() => client.close());
+  store.setCompanyMode(company, 'hub', 1);
+  const manage = (sessionId, node) => {
+    store.recordFirst(sessionId, 'plain');
+    const transition = randomUUID();
+    store.beginTransition(sessionId, 'adopt', transition, company);
+    store.resolveTransition(sessionId, transition, 'commit', {
+      bindingGeneration: 1, selection, mode: 'edit', node: { ...node, workspace },
+    });
+  };
+  manage(supervisor, { nodeKey: 'supervisor', role: 'super' });
+  let writes = 0;
+  const interlock = new HubInterlock({ store, hub: api, pilotCompany: company });
+  if (route === 'owner UI') {
+    const state = { sessionId: supervisor, selection };
+    const input = { text: 'Review inventory', mode: 'edit' };
+    interlock.tagPrincipal(input, 'owner-ui');
+    return {
+      store,
+      writes: () => writes,
+      async send() {
+        try {
+          const gate = await interlock.admit(state, input, { active: false });
+          gate.commit('start', undefined, { selection });
+          gate.beforeNativeWrite?.();
+          writes++;
+          gate.admitted('inventory-turn');
+          gate.close();
+          return 'admitted';
+        } catch (error) {
+          if (typeof error.code !== 'string') throw error;
+          return error.code;
+        }
+      },
+    };
+  }
+  manage(worker, { role: 'work', team: 'stock', nodeKey: 'worker', parent: 'supervisor' });
+  const adapter = new HubAdapter({
+    company, store, hub: api, owner: { pid: process.pid, instance: 'admission-test' },
+    resolveCaller: () => supervisor,
+    pilotSupervisor: () => supervisor,
+    dispatch: async () => { writes++; return { nativeTurn: 'inventory-turn' }; },
+  });
+  return {
+    store,
+    writes: () => writes,
+    async send() {
+      const receipt = await adapter.sendDetached({
+        requestId: 'send', agentToken: 'fixture-caller', company, goal: 'stock', key: 'worker',
+        operationId: 'inventory', sessionId: worker, text: 'Review inventory', expectedStoreId: adapter.authorityId(),
+        expectedRevision: 1, expectedMode: 'edit', observedGrants: [],
+      });
+      return receipt.outcome ?? receipt.status;
+    },
+  };
+}
+
+const admissionHandlers = {
+  admit: args => ({
+    ok: true,
+    body: { result: 'authorized', operationKey: args.operationKey, bindingGeneration: args.bindingGeneration, windowMs: 2500 },
+  }),
+  report: () => ({ ok: true, body: {} }),
+};
+const admissions = daemon => daemon.requests.filter(request => request.method === 'admit');
+
+for (const route of ['owner UI', 'detached']) {
+  test(`${route}: a cold key read does not consume the admission timeout or window`, async t => {
+    const daemon = await fakeDaemon({ handlers: admissionHandlers });
+    const client = clientFor(daemon, {
+      keys: async () => { await delay(3000); return daemon.key; },
+      connectTimeoutMs: 5000, callTimeoutMs: 5000,
+    });
+    const fixture = admissionFixture(t, route, client);
+    assert.equal(await fixture.send(), 'admitted');
+    assert.equal(admissions(daemon).length, 1);
+    assert.equal(fixture.writes(), 1);
+  });
+
+  test(`${route}: a readiness timeout refuses and released keys cannot send a late admission`, async t => {
+    const daemon = await fakeDaemon({ handlers: admissionHandlers });
+    let releaseKeys;
+    const client = clientFor(daemon, {
+      keys: () => new Promise(resolve => { releaseKeys = () => resolve(daemon.key); }),
+      connectTimeoutMs: 400,
+    });
+    const fixture = admissionFixture(t, route, client);
+    const result = fixture.send();
+    await until(() => !!releaseKeys);
+    try {
+      const outcome = await result;
+      releaseKeys();
+      await until(() => daemon.sockets.size === 0 || admissions(daemon).length !== 0);
+      assert.deepEqual(admissions(daemon), []);
+      assert.equal(fixture.writes(), 0);
+      assert.equal(outcome, 'hub_unavailable');
+      assert.equal(fixture.store.usedUnits(), 0);
+    } finally { releaseKeys(); }
+  });
+
+  test(`${route}: a connected admission whose reply arrives after 1.5 seconds stays unknown`, async t => {
+    const daemon = await fakeDaemon({ handlers: admissionHandlers, behavior: { admitReplyDelay: 1800 } });
+    const client = clientFor(daemon, { callTimeoutMs: 5000 });
+    const fixture = admissionFixture(t, route, client);
+    const result = await fixture.send();
+    assert.equal(result, route === 'owner UI' ? 'hub_admission_unknown' : 'dispatch-unknown');
+    await delay(400);
+    assert.equal(admissions(daemon).length, 1);
+    assert.equal(fixture.store.journal(admissions(daemon)[0].args.operationKey).state, 'unknown');
+    assert.equal(fixture.writes(), 0);
+  });
+}
+
+test('prepared admission refuses replacement discovery and the next call authenticates the replacement', async t => {
+  const old = await fakeDaemon({ handlers: admissionHandlers });
+  const replacement = await fakeDaemon({ key: old.key, handlers: admissionHandlers });
+  const client = clientFor(old);
+  t.after(() => client.close());
+  const api = serviceHub(client, { company });
+  const request = {
+    operationKey: 'inventory', identityKey: 'codex:inventory-supervisor', bindingGeneration: 1,
+    expectedMode: 'edit', digest: 'inventory', kind: 'start', principal: 'owner-ui',
+  };
+  const send = await api.prepareAdmission(request);
+  assert.equal(old.authenticated, 1);
+  fs.copyFileSync(path.join(replacement.data, 'daemon.json'), path.join(old.data, 'daemon.json'));
+  await assert.rejects(send, HubUnavailable);
+  assert.equal(admissions(old).length, 0);
+  assert.equal(admissions(replacement).length, 0);
+
+  const freshSend = await api.prepareAdmission(request);
+  assert.equal((await freshSend()).result, 'authorized');
+  assert.equal(admissions(replacement).length, 1);
+});
 
 test('a handshake rejects a quoted protocol before authenticating or sending a request', async () => {
   const daemon = await fakeDaemon({ behavior: { stringProtocol: true }, handlers: { status: () => ({ ok: true, body: {} }) } });

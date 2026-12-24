@@ -110,19 +110,48 @@ export class HubServiceClient {
   private lastInstance?: string;
   constructor(private readonly options: HubServiceOptions) {}
 
-  /** Discovery is reread on every call: an instance other than the connected one is authenticated again first. */
-  async call(method: string, args: unknown, timeoutMs = this.options.callTimeoutMs ?? 30_000): Promise<unknown> {
+  private discover(): HubDiscovery {
     const discovery = readDiscovery(this.options.data);
     if (!discovery) { this.drop(); throw new HubUnavailable(); }
-    let connection = this.connection;
-    if (connection && (connection.dead || connection.instance !== discovery.instance || connection.port !== discovery.port)) { this.drop(); connection = undefined; }
-    connection ??= await this.open(discovery);
+    return discovery;
+  }
+
+  private connected(discovery: HubDiscovery): Connection | undefined {
+    const connection = this.connection;
+    if (connection && (connection.dead || connection.socket.destroyed || connection.instance !== discovery.instance || connection.port !== discovery.port)) {
+      this.drop();
+      return undefined;
+    }
+    return connection;
+  }
+
+  /** Discovery is reread on every call: an instance other than the connected one is authenticated again first. */
+  async call(method: string, args: unknown, timeoutMs?: number): Promise<unknown> {
+    const discovery = this.discover();
+    const connection = this.connected(discovery) ?? await this.open(discovery);
+    return this.request(connection, discovery, method, args, timeoutMs);
+  }
+
+  /** The prepared call keeps its authenticated connection and refuses any discovery change before writing. */
+  async ready(): Promise<HubServiceClient['call']> {
+    const discovery = this.discover();
+    const connection = this.connected(discovery) ?? await this.open(discovery);
+    this.checkDiscovery(connection, discovery);
+    return (method, args, timeoutMs) => this.request(connection, discovery, method, args, timeoutMs);
+  }
+
+  private checkDiscovery(connection: Connection, discovery: HubDiscovery): void {
     const current = readDiscovery(this.options.data);
     if (!current || current.instance !== discovery.instance || current.port !== discovery.port
       || connection.instance !== current.instance || connection.port !== current.port) {
       if (this.connection === connection) this.drop(); else connection.close();
       throw new HubUnavailable();
     }
+  }
+
+  private async request(connection: Connection, discovery: HubDiscovery, method: string, args: unknown,
+    timeoutMs = this.options.callTimeoutMs ?? 30_000): Promise<unknown> {
+    this.checkDiscovery(connection, discovery);
     if (!connection.notified) {
       connection.notified = true;
       const previous = this.lastInstance;
@@ -153,6 +182,8 @@ export class HubServiceClient {
 
   private async handshake(discovery: HubDiscovery): Promise<Connection> {
     const timeout = this.options.connectTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+    const deadline = performance.now() + timeout;
+    const remaining = () => deadline - performance.now();
     const socket = await new Promise<Socket>((resolve, reject) => {
       const s = connect({ host: '127.0.0.1', port: discovery.port });
       const timer = setTimeout(() => { s.destroy(); reject(new HubUnavailable()); }, timeout);
@@ -166,11 +197,16 @@ export class HubServiceClient {
     lineReader(socket, line => onLine(line), () => onEnd());
     try {
       // The key is read only now, once per handshake, so a rotated key is used by the next connection.
-      const key = await this.options.keys().catch(() => { throw new HubUnavailable(); });
+      let keyTimer: NodeJS.Timeout | undefined;
+      const key = await Promise.race([
+        this.options.keys(),
+        new Promise<never>((_, reject) => { keyTimer = setTimeout(() => reject(new HubUnavailable()), remaining()); }),
+      ]).finally(() => clearTimeout(keyTimer));
+      if (socket.destroyed || remaining() <= 0) throw new HubUnavailable();
       const cn = nonce();
       const protocol = discovery.protocols[0];
       const next = () => new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new HubUnavailable()), timeout);
+        const timer = setTimeout(() => reject(new HubUnavailable()), remaining());
         onEnd = () => { clearTimeout(timer); reject(new HubUnavailable()); };
         onLine = line => { clearTimeout(timer); onLine = extra => early.push(extra); try { resolve(JSON.parse(line)); } catch { reject(new HubUnavailable()); } };
       });
@@ -178,7 +214,7 @@ export class HubServiceClient {
       // Nothing but the hello leaves this process before the server's MAC verifies.
       sendLine(socket, { t: 'hello', role: SERVICE_ROLE, endpoint: SERVICE_ENDPOINT, scope: SERVICE_SCOPE, surface: SERVICE_SURFACE, cn, protocol });
       const offer = await server;
-      if (!offer || typeof offer !== 'object' || Array.isArray(offer) || offer.t !== 'server' || offer.instance !== discovery.instance
+      if (socket.destroyed || remaining() <= 0 || !offer || typeof offer !== 'object' || Array.isArray(offer) || offer.t !== 'server' || offer.instance !== discovery.instance
         || offer.protocol !== protocol || typeof offer.sn !== 'string' || !offer.sn) throw new HubUnavailable();
       const context: WireContext = { role: SERVICE_ROLE, endpoint: SERVICE_ENDPOINT, scope: SERVICE_SCOPE, surface: SERVICE_SURFACE,
         instance: discovery.instance, protocol, cn, sn: offer.sn };
@@ -186,7 +222,7 @@ export class HubServiceClient {
       const ready = next();
       sendLine(socket, { t: 'client', mac: clientMac(key, context) });
       const confirmation = await ready;
-      if (!confirmation || typeof confirmation !== 'object' || Array.isArray(confirmation)
+      if (socket.destroyed || remaining() <= 0 || !confirmation || typeof confirmation !== 'object' || Array.isArray(confirmation)
         || confirmation.t !== 'ready' || !same(confirmation.mac, readyMac(key, context))) throw new HubUnavailable();
       const connection = new Connection(socket, context.instance, discovery.port, sessionKeys(key, context), this.options.onEvent);
       onLine = line => connection.line(line);
@@ -227,7 +263,7 @@ export interface HubShadowApi extends HubProjectionApi {
   /** The end of an observed, admitted send: only a terminal or abandoned fact releases the Hub's shadow occupancy. */
   report(fact: HubFact): Promise<void>;
 }
-export type HubServiceApi = HubClient & HubLookup & HubShadowApi & { pilotProjection(): Promise<HubProjection> };
+export type HubServiceApi = HubClient & Required<Pick<HubClient, 'prepareAdmission'>> & HubLookup & HubShadowApi & { pilotProjection(): Promise<HubProjection> };
 
 // --- request shapes. The Hub validates every request with a strict schema (extra or missing fields are refused as
 // `invalid_arguments`), so each shape is built here, in one place, and a conformance test runs them through the Hub's
@@ -290,32 +326,38 @@ export interface ServiceHubOptions {
  * The interlock's `HubClient` and the shadow and lookup calls over the service channel, in the Hub's M2 contract.
  * A refusal on `admit` is a definite refusal; everything else keeps the error classes above.
  */
-export function serviceHub(client: Pick<HubServiceClient, 'call'>, options: ServiceHubOptions): HubServiceApi {
+export function serviceHub(client: Pick<HubServiceClient, 'call'> & Partial<Pick<HubServiceClient, 'ready'>>, options: ServiceHubOptions): HubServiceApi {
   const { company } = options;
-  const call = async (method: string, args: unknown): Promise<unknown> => {
-    try { return await client.call(method, args); }
+  const transport = client.call.bind(client);
+  const call = async (method: string, args: unknown, send = transport): Promise<unknown> => {
+    try { return await send(method, args); }
     catch (error) {
       if (error instanceof HubRefusal && DEFINITE_CALL_REFUSALS.includes(error.code)) options.onCallRefusal?.(error.code, method);
       throw error;
     }
   };
-  return {
-    async admit(request: HubAdmissionRequest): Promise<HubAdmissionReply> {
-      const args = admitArgs(company, request);
-      // Nothing is sent: the Hub's admission knows only the agent principal with a caller session.
-      if (!args) return { result: 'refused', code: HUB_UNSUPPORTED };
-      try {
-        const body = replyRecord(await call('admit', args));
-        if (body.result === 'authorized' && body.operationKey === request.operationKey
-          && typeof body.windowMs === 'number' && Number.isFinite(body.windowMs) && body.windowMs > 0
-          && Number.isSafeInteger(body.bindingGeneration) && (body.bindingGeneration as number) > 0) return body as unknown as HubAdmissionReply;
-        if (body.result === 'existing') {
-          const disposition = dispositionReply(body, request.operationKey);
-          if (disposition.state !== 'unknown-key') return { ...disposition, result: 'existing' };
-        }
-        throw new HubOutcomeUnknown();
+  const admit = async (request: HubAdmissionRequest, args: Record<string, unknown> | undefined,
+    send?: HubServiceClient['call']): Promise<HubAdmissionReply> => {
+    if (!args) return { result: 'refused', code: HUB_UNSUPPORTED };
+    try {
+      const body = replyRecord(await call('admit', args, send));
+      if (body.result === 'authorized' && body.operationKey === request.operationKey
+        && typeof body.windowMs === 'number' && Number.isFinite(body.windowMs) && body.windowMs > 0
+        && Number.isSafeInteger(body.bindingGeneration) && (body.bindingGeneration as number) > 0) return body as unknown as HubAdmissionReply;
+      if (body.result === 'existing') {
+        const disposition = dispositionReply(body, request.operationKey);
+        if (disposition.state !== 'unknown-key') return { ...disposition, result: 'existing' };
       }
-      catch (error) { if (error instanceof HubRefusal) return { result: 'refused', code: error.code }; throw error; }
+      throw new HubOutcomeUnknown();
+    }
+    catch (error) { if (error instanceof HubRefusal) return { result: 'refused', code: error.code }; throw error; }
+  };
+  return {
+    admit: request => admit(request, admitArgs(company, request)),
+    async prepareAdmission(request) {
+      const args = admitArgs(company, request);
+      const send = args && await client.ready?.();
+      return () => admit(request, args, send);
     },
     decide: async (transitionId, decision, expectedGeneration, context) => {
       // The M2 Hub decides imports only; any other transition stays pending, like a lost reply.

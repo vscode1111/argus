@@ -1184,7 +1184,16 @@ test('owner UI supervisor turn reaches an isolated S3a Hub and releases occupanc
   store.resolveTransition(superId, 'adopt-real-hub-super', 'commit',
     { bindingGeneration: projection.super.bindingGeneration, selection: SELECTION, mode: projection.super.mode });
   const admissions = [];
-  interlock(store, { ...api, admit: async request => { admissions.push(request); return api.admit(request); } });
+  interlock(store, {
+    ...api,
+    async prepareAdmission(request) {
+      const send = await api.prepareAdmission(request);
+      return () => {
+        admissions.push(request);
+        return send();
+      };
+    },
+  });
   const codex = codexSession({ sessionId: superId });
   await codex.runtime.send(ownerSend('Inspect inventory'));
   assert.equal(codex.turnStarts(), 1);
