@@ -9,7 +9,7 @@ import { hasApprovalHost, isProtectedApproval, managedApprovalAvailable, project
 import { startIdleQueue } from './detachedSend';
 import { watchSession } from './sessionWatch';
 import { agentGraphService, handleAgentGraphRequest } from './agentGraphRequests';
-import { notifyAgentGraph, onAgentGraphChange } from './agentGraphLive';
+import { agentRetryPending, notifyAgentGraph, observeAgentGraph, onAgentGraphChange } from './agentGraphLive';
 import { AgentDelivery, installAgentDelivery, stopAgentDelivery, manualAgentInput } from './agentDelivery';
 import { selectionFor, records, sameWorkspace } from './providers/store';
 import { handleProviderRequest } from './providers/requests';
@@ -140,10 +140,19 @@ function initChannelSession(s: SessionState, model: string): void {
   s.serverDefaultModel = model;
 
   const broadcast = s.broadcast;
+  const retry = (input: TurnInput) => {
+    const sessionId = s.sessionId;
+    void sendSession(s, input).catch(error => {
+      if (s.sessionId === sessionId && !s.errorRetry?.pending && !s.watchdog?.state.retrying && agentRetryPending(s)) {
+        observeAgentGraph(s, { type: 'retry_status' });
+      }
+      s.broadcast(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Provider failed' }));
+    });
+  };
   s.errorRetry = createErrorRetry({
     broadcast,
     getLastMessage: () => s.runtime?.relayRetrySuppressed ? null : s.lastMessage,
-    retry: input => handleSend(s, input),
+    retry,
     log: message => s.sendLog('warn', message),
   });
   s.broadcast = message => {
@@ -205,7 +214,7 @@ function initChannelSession(s: SessionState, model: string): void {
     getPendingAskCount: () => s.pendingAskTools.size,
     getLastMessage: () => s.lastMessage,
     sendLog: s.sendLog,
-    emitSyntheticSend: (msg) => s.emitSyntheticSend(msg),
+    retry,
     checkApiError: () => {
       const errContent = s.textAccum.trim() || s.stderrOutput.trim();
       return errContent && API_ERROR_RE.test(errContent) ? errContent : undefined;

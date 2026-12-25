@@ -1,6 +1,7 @@
 import { readConfig } from './config';
 import { killProc } from './cli';
 import type { spawn } from 'child_process';
+import type { TurnInput } from './providers/types';
 
 export interface WatchdogState {
   lastEventTime: number;
@@ -18,7 +19,7 @@ export interface WatchdogDeps {
   getPendingAskCount: () => number;
   getLastMessage: () => { text: string; images?: Array<{ data: string; mediaType: string; name?: string }>; mode?: string } | null;
   sendLog: (level: 'debug' | 'info' | 'warn' | 'error', text: string) => void;
-  emitSyntheticSend: (msg: string) => void;
+  retry: (input: TurnInput) => void;
   checkApiError: () => string | undefined;
 }
 
@@ -74,13 +75,13 @@ export function createWatchdog(deps: WatchdogDeps): { state: WatchdogState; inte
         state.retryTimer = null;
         state.retrying = false;
         if (!deps.getLastMessage() || deps.getCliDone()) return;
-        deps.emitSyntheticSend(JSON.stringify({
+        deps.retry({
           type: 'send',
           text: lastMessage.text,
           images: lastMessage.images,
           mode: lastMessage.mode,
           _silent: true,
-        }));
+        });
       }, delay);
     } else {
       deps.sendLog('error', `Watchdog: no CLI events for ${Math.round(elapsed)}s, all retries exhausted`);

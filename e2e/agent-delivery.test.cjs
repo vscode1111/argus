@@ -77,7 +77,7 @@ test('exhausted watchdog callback produces journal terminal error without anothe
   try {
     const watchdog = createWatchdog({ broadcast: value => journal.observe(owner, 'inventory', JSON.parse(value)), getProc: () => undefined,
       getCliDone: () => done, setCliDone: value => { done = value; }, getPendingAskCount: () => 0, getLastMessage: () => null,
-      sendLog() {}, emitSyntheticSend() { assert.fail('exhausted path cannot retry'); }, checkApiError: () => undefined });
+      sendLog() {}, retry() { assert.fail('exhausted path cannot retry'); }, checkApiError: () => undefined });
     watchdog.state.active = true; watchdog.state.lastEventTime = 1; tick();
     assert.equal(journal.read('inventory').events.at(-1).data.outcome, 'error');
   } finally { global.setInterval = interval; writeConfig(prior); }
