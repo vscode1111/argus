@@ -3,6 +3,7 @@ import {
   HubUnavailable, HubWriteRefused, WINDOW_MARGIN_MS, type ControlClient, type ControlDecision, type HubAdmissionReply, type HubAdmissionRequest, type HubClient, type HubFact, type HubWriteGate,
 } from './hubInterlock';
 import type { HubInterlockStore, JournalOwner, JournalRecord, LegacyRecovery, ManagedNode, PilotReservation } from './hubInterlockStore';
+import { OWNER_LOST } from './hubInterlockStore';
 import type { HubDisposition, HubLookup, HubProjectionApi, ProjectedBinding } from './hubService';
 
 // M2b adapter for a migrated company, S3a scope (design "Controller and proxy compatibility"). It maps the controller's
@@ -66,6 +67,11 @@ const SEND_FIELDS = ['text', 'expectedStoreId', 'expectedRevision', 'expectedMod
 /** Journal row to the receipt vocabulary the controller already reads. */
 export function receiptOf(operationId: string, record: JournalRecord): Receipt {
   const base = { operationId, ...(record.nativeTurn && { turnId: record.nativeTurn }) };
+  // A turn cut by the loss of its process may have done part of its work: with a native turn it reads as interrupted,
+  // without one the write itself is unproven and stays unknown, never refused.
+  if (record.outcome === OWNER_LOST && (record.state === 'terminal' || record.state === 'acknowledged')) {
+    return record.nativeTurn ? { ...base, status: 'terminal', outcome: 'interrupted' } : { ...base, status: 'dispatch-unknown' };
+  }
   switch (record.state) {
     case 'reserved': return { ...base, status: 'prepared' };
     // An intent exists: the write may have happened, so the outcome stays unknown until a native fact arrives.
@@ -253,7 +259,11 @@ export class HubAdapter {
         current = store.markTerminal(opKey, outcome, nativeTurn);
       }
       if (current?.state === 'abandoned' || current?.state === 'terminal') {
-        if (state === 'terminal' && (current.state !== 'terminal' || current.nativeTurn !== nativeTurn || current.outcome !== outcome)) {
+        // A row finished locally as owner_lost may meet a Hub that already holds the real terminal fact for that turn.
+        const lostAgreed = current.state === 'terminal' && current.outcome === OWNER_LOST && state === 'terminal'
+          && (!current.nativeTurn || current.nativeTurn === nativeTurn);
+        if (state === 'terminal' && !lostAgreed
+          && (current.state !== 'terminal' || current.nativeTurn !== nativeTurn || current.outcome !== outcome)) {
           throw new AdapterError('hub_dispatch_pending');
         }
         if (current.state === 'terminal' && state === 'admitted' && nativeTurn && current.nativeTurn !== nativeTurn) {
@@ -263,6 +273,16 @@ export class HubAdapter {
           try { await withTimeout(hub.report({ operationKey: opKey, state: current.state, version: current.version,
             nativeTurn: current.nativeTurn, outcome: current.outcome }), timeout); }
           catch { throw new AdapterError('hub_dispatch_pending'); }
+        }
+        // The detached ledger keeps the lost send open and fences its worker; a proven native turn settles it too.
+        // Without a native turn the write is unproven and the fence stays (receipt dispatch-unknown).
+        const context = current.state === 'terminal' && current.outcome === OWNER_LOST && preserve ? store.legacyRecovery(opKey) : undefined;
+        if (context) {
+          const settled = lostAgreed ? receiptOfDisposition(context.operationId, { state, nativeTurn, outcome })
+            : receiptOf(context.operationId, current);
+          if (settled.status === 'terminal') {
+            try { preserve!(settled, current, context); } catch { throw new AdapterError('hub_dispatch_pending'); }
+          }
         }
         try { store.acknowledge(opKey); } catch (error) { if (store.journal(opKey)?.state !== 'acknowledged') throw error; }
       } else if (current?.state !== 'acknowledged') {

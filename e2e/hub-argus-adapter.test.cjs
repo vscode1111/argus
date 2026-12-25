@@ -12,7 +12,7 @@ process.env.ARGUS_CONFIG = path.join(dir, 'settings.json');
 fs.writeFileSync(process.env.ARGUS_CONFIG, JSON.stringify({ claudeVpnMode: 'normal' }));
 const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
 const { HubInterlock, HubUnavailable } = require(path.join(out, 'backend/hubInterlock'));
-const { HubAdapter, NotWritten, S3B_ONLY_MESSAGES } = require(path.join(out, 'backend/hubAdapter'));
+const { HubAdapter, NotWritten, S3B_ONLY_MESSAGES, receiptOf } = require(path.join(out, 'backend/hubAdapter'));
 const { HubOutcomeUnknown } = require(path.join(out, 'backend/hubService'));
 
 after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
@@ -30,7 +30,7 @@ function manage(store, key, node, { mode, selection = SELECTION, generation = 1,
 }
 function fixture({ workMode = 'edit', // null: the binding carries no approved mode
   pilot = SUPER,
-  hub = {}, dispatch, grants, now, admitTimeoutMs = 300 } = {}) {
+  hub = {}, dispatch, grants, now, admitTimeoutMs = 300, preserve } = {}) {
   const store = new HubInterlockStore(storeFile());
   store.setCompanyMode(COMPANY, 'hub', 1);
   manage(store, SUPER, { nodeKey: 'super', role: 'super', workspace: 'D:/w/super' }, { mode: 'full-access' });
@@ -53,6 +53,7 @@ function fixture({ workMode = 'edit', // null: the binding carries no approved m
     cancel: sessionId => interlock.cancel(sessionId === WORK ? state : { sessionId }),
     captureStop: () => require(path.join(out, 'backend/hubInterlock')).captureHubStop(state),
     interrupt: id => calls.interrupt.push(id),
+    ...(preserve && { preserveRecovered: preserve }),
   });
   return { store, adapter, calls, client };
 }
@@ -413,6 +414,92 @@ test('reopened pilot journal looks up a dead pending operation and an unknown op
   assert.deepEqual(order, ['op:pending', 'op:unknown', 'admit']);
   assert.ok(['abandoned', 'acknowledged'].includes(reopened.journal('op:pending').state));
   assert.ok(['abandoned', 'acknowledged'].includes(reopened.journal('op:unknown').state));
+});
+
+// Pilot backlog SP-A11: a power loss left an admitted detached row and an owner-UI intent row of the old boot;
+// every send and both mode transitions were refused.
+function previousBoot(file, script) {
+  const { spawnSync } = require('node:child_process');
+  const run = spawnSync(process.execPath, ['-e', `
+    const {HubInterlockStore}=require(process.argv[1]);
+    const store=new HubInterlockStore(process.argv[2]);
+    const owner={pid:process.pid,instance:'previous-boot-process'};
+    const [WORK,SUPER,REVIEW]=process.argv.slice(3);${script}`, path.join(out, 'backend/hubInterlockStore'), file, WORK, SUPER, REVIEW],
+  { encoding: 'utf8', windowsHide: true });
+  assert.equal(run.status, 0, run.stderr);
+}
+test('rows of an earlier boot become owner_lost, are reported above the Hub version and settle the detached ledger', async () => {
+  const order = [], preserved = [];
+  const { adapter, store, calls } = fixture({ preserve: (receipt, record, context) => preserved.push({ receipt, key: record.opKey, context }), hub: {
+    admit: async request => {
+      order.push('admit');
+      return { result: 'authorized', operationKey: request.operationKey, bindingGeneration: 1, windowMs: 10000 };
+    },
+    lookup: async operationKey => {
+      order.push(operationKey);
+      return operationKey === 'op:admitted'
+        ? { operationKey, state: 'admitted', nativeTurn: 'turn-lost', version: 3 }
+        : { operationKey, state: 'admitted', version: 2 };
+    },
+  } });
+  previousBoot(store.file, `
+    store.reserve('op:admitted',WORK,'digest',owner,'legacy-digest',undefined,{operationId:'lost-op',binding:'b-1',revision:7});
+    store.claimIntent('op:admitted',()=>undefined);
+    store.markAdmitted('op:admitted','turn-lost');
+    store.reserve('op:intent',SUPER,'digest',owner);
+    store.claimIntent('op:intent',()=>undefined);`);
+  const reopened = new HubInterlockStore(store.file);
+  new HubInterlock({ store: reopened, bootedAt: Date.now() + 1 });
+  assert.deepEqual([reopened.journal('op:admitted').state, reopened.journal('op:admitted').outcome, reopened.journal('op:admitted').nativeTurn],
+    ['terminal', 'owner_lost', 'turn-lost']);
+  assert.equal(reopened.journal('op:intent').state, 'terminal');
+  const result = await send(adapter, reopened);
+  assert.equal(result.status, 'admitted');
+  assert.deepEqual(order, ['op:admitted', 'op:intent', 'admit']);
+  const facts = calls.report.filter(fact => ['op:admitted', 'op:intent'].includes(fact.operationKey));
+  assert.deepEqual(facts.map(fact => [fact.operationKey, fact.state, fact.outcome, fact.nativeTurn]),
+    [['op:admitted', 'terminal', 'owner_lost', 'turn-lost'], ['op:intent', 'terminal', 'owner_lost', undefined]]);
+  const hubVersion = { 'op:admitted': 3, 'op:intent': 2 };
+  assert.ok(facts.every(fact => fact.version > hubVersion[fact.operationKey]), 'each terminal fact must carry a version above its Hub row');
+  assert.deepEqual(preserved.map(each => [each.key, each.receipt, each.context.operationId]),
+    [['op:admitted', { operationId: 'lost-op', turnId: 'turn-lost', status: 'terminal', outcome: 'interrupted' }, 'lost-op']]);
+  assert.equal(reopened.journal('op:admitted').state, 'acknowledged');
+  assert.equal(reopened.journal('op:intent').state, 'acknowledged');
+  // The receipt never claims a lost write was refused.
+  assert.deepEqual(receiptOf('lost-op', reopened.journal('op:admitted')), { operationId: 'lost-op', turnId: 'turn-lost', status: 'terminal', outcome: 'interrupted' });
+  assert.deepEqual(receiptOf('intent-op', reopened.journal('op:intent')), { operationId: 'intent-op', status: 'dispatch-unknown' });
+});
+
+test('a row written in the current boot stays admitted even when its process is gone', async () => {
+  const { store } = fixture();
+  previousBoot(store.file, `
+    store.reserve('op:this-boot',WORK,'digest',owner);
+    store.claimIntent('op:this-boot',()=>undefined);
+    store.markAdmitted('op:this-boot','turn-maybe-running');`);
+  const bootedAt = Date.now() - 60_000;
+  new HubInterlock({ store, bootedAt, alive: () => false });
+  assert.equal(store.journal('op:this-boot').state, 'admitted', 'a provider launched through a shell may outlive its daemon');
+  new HubInterlock({ store, bootedAt: Date.now() + 1 });
+  assert.equal(store.journal('op:this-boot').state, 'terminal');
+});
+
+test('an owner_lost row meets a Hub terminal fact for the same turn and takes the Hub outcome', async () => {
+  const preserved = [];
+  const { adapter, store, calls } = fixture({ preserve: receipt => preserved.push(receipt), hub: {
+    lookup: async operationKey => operationKey === 'op:finished'
+      ? { operationKey, state: 'terminal', nativeTurn: 'turn-done', outcome: 'success', version: 4 }
+      : { operationKey, state: 'unknown-key' },
+  } });
+  previousBoot(store.file, `
+    store.reserve('op:finished',REVIEW,'digest',owner,'legacy-digest',undefined,{operationId:'done-op',binding:'b-2',revision:3});
+    store.claimIntent('op:finished',()=>undefined);
+    store.markAdmitted('op:finished','turn-done');`);
+  new HubInterlock({ store, bootedAt: Date.now() + 1 });
+  const result = await send(adapter, store);
+  assert.equal(result.status, 'admitted');
+  assert.equal(calls.report.filter(fact => fact.operationKey === 'op:finished').length, 0, 'nothing to report: the Hub already holds the terminal fact');
+  assert.deepEqual(preserved, [{ operationId: 'done-op', turnId: 'turn-done', status: 'terminal', outcome: 'success' }]);
+  assert.equal(store.journal('op:finished').state, 'acknowledged');
 });
 
 test('an existing admitted receipt refreshes to a matching terminal disposition without dispatch', async () => {

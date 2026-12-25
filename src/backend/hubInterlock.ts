@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { performance } from 'perf_hooks';
 import { CONFIG_PATH } from './config';
@@ -129,6 +130,8 @@ export interface HubInterlockOptions {
   alive?: (pid: number) => boolean;
   pilotCompany?: string;
   reconcilePilot?: () => Promise<void>;
+  /** Tests only: when this host booted (epoch ms); defaults to the system uptime. */
+  bootedAt?: number;
 }
 
 function sameSelection(a: ApprovedSelection | undefined, b: ApprovedSelection): boolean {
@@ -242,6 +245,8 @@ export class HubInterlock {
     this.reconcilePilot = options.reconcilePilot;
     // Only a reservation whose process is gone becomes unknown (row 13); a live peer keeps its own.
     this.store.recoverDeadReservations(this.owner, options.alive ?? processAlive);
+    // An intent or admitted row from an earlier boot becomes terminal (owner_lost), so startup reconciliation can report it.
+    this.store.recoverDeadDispatches(this.owner, options.bootedAt ?? Date.now() - os.uptime() * 1000);
   }
 
   tagPrincipal(input: object, principal: HubPrincipal, token?: unknown): void { this.principals.set(input, { principal, token }); }

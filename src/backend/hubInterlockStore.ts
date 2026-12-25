@@ -45,6 +45,8 @@ export interface PilotReservation { company: string; generation: number; identit
 export interface LegacyRecovery { operationId: string; binding: string; revision: number; digest: string }
 export interface OutstandingOperation { operationKey: string; sessionId: string; state: JournalState; operationId?: string }
 export interface ExistingDisposition { state: string; version?: number; nativeTurn?: string; outcome?: string }
+/** Outcome of an intent or admitted row whose process ended with an earlier boot (recoverDeadDispatches). */
+export const OWNER_LOST = 'owner_lost';
 /**
  * Runs inside the intent transaction, after the write lock is held, with the identity
  * record and cancellation generation of the journal row's own identity, and the number of
@@ -741,6 +743,31 @@ export class HubInterlockStore {
       const dead = rows.filter(row => row.owner_instance !== self.instance && row.owner_pid !== self.pid && !alive(row.owner_pid));
       for (const row of dead) this.advance(db, row.op_key, ['reserved'], 'unknown');
       return dead.length;
+    });
+  }
+  /**
+   * An intent or admitted row last written before this host booted. Everything that process started, including a
+   * provider launched through a shell, ended with the old boot, so the native turn can no longer run or be finished.
+   * The row becomes terminal with outcome `owner_lost`, keeping any recorded native turn; startup reconciliation then
+   * reports it to the Hub and returns its room. Without this a power loss leaves the row admitted for good:
+   * reconciliation waits for a terminal fact only the dead process could write, and every pilot send and mode
+   * transition is refused. A row written in the current boot is left alone even when its process looks dead: a
+   * provider started through a shell can outlive a crashed daemon, and finishing its row would free the target while
+   * it still runs.
+   */
+  recoverDeadDispatches(self: JournalOwner, bootedAt: number): number {
+    return this.transaction(db => {
+      const rows = db.prepare(`SELECT op_key FROM hub_dispatch_journal WHERE state IN ('intent','admitted')
+        AND owner_instance<>? AND updated_at<?`).all(self.instance, bootedAt) as { op_key: string }[];
+      for (const row of rows) this.advance(db, row.op_key, ['intent', 'admitted'], 'terminal', { outcome: OWNER_LOST });
+      return rows.length;
+    });
+  }
+  /** The detached send this operation carried, if any. */
+  legacyRecovery(opKey: string): LegacyRecovery | undefined {
+    return this.database(db => {
+      const row = db.prepare('SELECT context FROM hub_legacy_recovery WHERE op_key=?').get(key(opKey, 'operation')) as { context: string } | undefined;
+      return row ? JSON.parse(row.context) : undefined;
     });
   }
 }
