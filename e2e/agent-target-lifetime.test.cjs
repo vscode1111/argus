@@ -26,3 +26,371 @@ test('actual controller reservation releases only its borrow while dashboard rem
  assert.equal(frames.at(-1).ok,true);
  await commands.handleAgentCommand(f.ws,f.ch,{type:'releaseAgentTurn',requestId:'release'},store,()=>{});assert.equal(frames.at(-1).ok,true);assert.equal(changes,1);f.ch.removeClient(f.ws);assert.equal(f.cancelled(),0);release();assert.equal(f.cancelled(),1);off();
 });
+
+function cleanupFixture(t, mockIntervals = false) {
+  const grace = process.env.ARGUS_ENTRY_GRACE_MS;
+  const cap = process.env.ARGUS_BG_KEEPALIVE_MS;
+  process.env.ARGUS_ENTRY_GRACE_MS = '10';
+  process.env.ARGUS_BG_KEEPALIVE_MS = '35';
+  t.after(() => {
+    process.env.ARGUS_ENTRY_GRACE_MS = grace;
+    if (cap === undefined) delete process.env.ARGUS_BG_KEEPALIVE_MS;
+    else process.env.ARGUS_BG_KEEPALIVE_MS = cap;
+  });
+  const apis = ['Date', 'setTimeout'];
+  if (mockIntervals) apis.push('setInterval');
+  t.mock.timers.enable({ apis, now: 1000 });
+  const entry = fixture();
+  const kills = [];
+  const proc = { pid: 991703, kill: () => kills.push(991703) };
+  const cp = require('node:child_process');
+  t.mock.method(cp, 'execFileSync', (program, args) => {
+    assert.equal(program, 'taskkill');
+    assert.deepEqual(args, ['/T', '/F', '/PID', String(proc.pid)]);
+    kills.push(proc.pid);
+  });
+  entry.state.currentProc = proc;
+  entry.state.cliDone = true;
+  return {
+    ...entry,
+    proc,
+    kills,
+    tick: ms => t.mock.timers.tick(ms),
+    present: () => channel.listAgentStates().includes(entry.state),
+    leave: () => entry.ch.removeClient(entry.ws),
+    addTask: () => entry.state.pendingBgTasks.set('stock-check', Date.now()),
+  };
+}
+
+test('cleanup: plain idle entry is evicted and its process killed at the grace deadline', t => {
+  const f = cleanupFixture(t);
+  f.leave();
+  f.tick(9);
+  assert.equal(f.present(), true);
+  assert.deepEqual(f.kills, []);
+  f.tick(1);
+  assert.equal(f.present(), false);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+});
+
+test('cleanup: background work keeps the entry and its process available to a rejoining client', t => {
+  const f = cleanupFixture(t);
+  f.addTask();
+  f.leave();
+  f.tick(10);
+  assert.equal(f.present(), true);
+  assert.equal(f.state.currentProc, f.proc);
+  assert.deepEqual(f.kills, []);
+
+  const reconnect = new EventEmitter();
+  reconnect.readyState = 1;
+  reconnect.send = () => {};
+  assert.equal(f.ch.addClient(reconnect, true, f.state.sessionId), true);
+  assert.equal(f.ch.getClientState(reconnect), f.state);
+  f.tick(20);
+  f.ch.removeClient(reconnect);
+  f.tick(10);
+  assert.equal(f.present(), true, 'rejoining starts a fresh headless interval');
+  assert.deepEqual(f.kills, []);
+});
+
+test('cleanup: the next grace check evicts the entry after its last background task completes', t => {
+  const f = cleanupFixture(t);
+  f.addTask();
+  f.leave();
+  f.tick(10);
+  assert.equal(f.present(), true);
+  f.state.pendingBgTasks.clear();
+  f.tick(9);
+  assert.deepEqual(f.kills, []);
+  f.tick(1);
+  assert.equal(f.present(), false);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+});
+
+test('cleanup: a background task alone cannot keep a headless process past the cap', t => {
+  const f = cleanupFixture(t);
+  f.addTask();
+  f.leave();
+  for (const elapsed of [10, 20, 30, 34]) {
+    f.tick(elapsed - (Date.now() - 1000));
+    assert.equal(f.present(), true);
+    assert.deepEqual(f.kills, []);
+  }
+  f.tick(1);
+  assert.equal(f.state.pendingBgTasks.size, 1);
+  assert.equal(f.present(), false);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+  f.tick(60);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+});
+
+test('cleanup: a pending interaction keeps the process past the background cap', t => {
+  const f = cleanupFixture(t);
+  f.addTask();
+  f.state.interaction = { id: 'section', kind: 'question', title: 'Choose section' };
+  f.leave();
+  for (let i = 0; i < 5; i++) f.tick(10);
+  assert.equal(f.present(), true);
+  assert.deepEqual(f.kills, []);
+  f.state.interaction = null;
+  f.tick(10);
+  assert.equal(f.present(), false);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+});
+
+test('cleanup: a scheduled retry can run before the entry is reclaimed', t => {
+  const f = cleanupFixture(t);
+  const retry = f.state.errorRetry;
+  retry.pending = true;
+  t.mock.method(retry, 'cancel', () => { retry.pending = false; });
+  f.leave();
+  f.tick(10);
+  assert.equal(retry.pending, true);
+  assert.equal(f.present(), true);
+  assert.deepEqual(f.kills, []);
+  retry.pending = false;
+  f.tick(10);
+  assert.equal(f.present(), false);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+});
+
+for (const route of ['release before disconnect', 'release after disconnect', 'borrower release']) {
+  test(`correction: background expiry settles ${route}`, t => {
+    const f = cleanupFixture(t);
+    f.addTask();
+    const lease = route === 'borrower release' ? undefined : channel.acquireSessionEntry(f.state.workspaceDir, f.state.sessionId, 0);
+    const release = route === 'borrower release'
+      ? commands.borrowSessionEntry(f.state, {})
+      : lease.release;
+    t.after(() => { if (lease) lease.release(true); else commands.disposeAgentCommands(); });
+    if (route === 'release after disconnect') f.leave();
+    release();
+    if (route !== 'release after disconnect') f.leave();
+    for (const elapsed of [10, 10, 10, 4]) f.tick(elapsed);
+    assert.equal(f.present(), true);
+    assert.deepEqual(f.kills, []);
+    f.tick(1);
+    assert.equal(f.present(), false);
+    assert.equal(channel.hasDispatchOwnership(), false);
+    assert.deepEqual(f.kills, [f.proc.pid]);
+  });
+}
+
+test('correction: reacquiring a waiting lease protects the active borrower at expiry', t => {
+  const f = cleanupFixture(t);
+  f.addTask();
+  const lease = channel.acquireSessionEntry(f.state.workspaceDir, f.state.sessionId, 0);
+  t.after(() => lease.release(true));
+  assert.equal(lease.release(), false);
+  f.leave();
+  f.tick(10);
+  assert.equal(lease.retain(), true);
+  for (let i = 0; i < 5; i++) f.tick(10);
+  assert.equal(f.present(), true);
+  assert.equal(channel.hasDispatchOwnership(), true);
+  assert.deepEqual(f.kills, []);
+  assert.equal(lease.release(), false);
+  f.tick(10);
+  assert.equal(f.present(), false);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+});
+
+test('correction: background deadline is checked after another blocker settles', t => {
+  const f = cleanupFixture(t);
+  f.addTask();
+  f.state.interaction = { id: 'section', kind: 'question', title: 'Choose section' };
+  f.leave();
+  for (let i = 0; i < 3; i++) f.tick(10);
+  f.tick(1);
+  f.state.interaction = null;
+  f.tick(4);
+  assert.equal(f.present(), false);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+});
+
+for (const source of ['error pattern', 'watchdog', 'watchdog with released lease']) {
+  test(`retry settlement: rejected ${source} unblocks delivery and expiry without a completion`, t => checkRetrySettlement(t, source));
+}
+
+async function checkRetrySettlement(t, source) {
+  const watchdog = source !== 'error pattern';
+  const f = cleanupFixture(t, watchdog);
+  const { attachClientHandlers } = require('../out/backend/session');
+  const { AgentGraph } = require('../out/backend/agentGraph');
+  const { AgentDelivery } = require('../out/backend/agentDelivery');
+  const { checkAdmission } = require('../out/backend/providers/types');
+  const { duringGraphAdmission, fenceGraph, resumeGraph } = require('../out/backend/graphDrain');
+  const config = process.env.ARGUS_CONFIG;
+  fs.writeFileSync(config, JSON.stringify({ errorRetryPatterns: 'inventory service unavailable', errorRetryDelay: 1,
+    watchdogEnabled: true, watchdogTimeout: 1, watchdogAutoRetries: 1, watchdogRetryDelay: 1 }));
+  t.after(() => fs.unlinkSync(config));
+  clearInterval(f.state.watchdog.interval);
+  attachClientHandlers(f.ws, f.ch, '');
+  f.addTask();
+  const frames = [];
+  const off = live.onAgentGraphChange((state, event) => {
+    if (state === f.state && event) frames.push(event);
+  });
+  t.after(off);
+  const child = fixture();
+  const graph = new AgentGraph(path.join(dir, 'retry-delivery.sqlite'));
+  const node = (entry, role) => ({
+    id: entry.state.sessionId, company: 'inventory', goal: 'stock', title: 'Stock count',
+    workspace: entry.state.workspaceDir, role, providerId: 'claude', createdAt: 1, updatedAt: 1,
+  });
+  graph.link(f.state.sessionId, child.state.sessionId, 'delegates', [node(f, 'coordinator'), node(child, 'work')]);
+  let attempts = 0;
+  let nativeAttempts = 0;
+  let submissions = 0;
+  f.state.runtime.send = async () => {
+    attempts++;
+    if (watchdog) return duringGraphAdmission(async () => { nativeAttempts++; });
+    throw Error('Fixture rejected retry preparation');
+  };
+  const delivery = new AgentDelivery(graph, {
+    states: () => [f.state, child.state],
+    acquire: () => ({ state: f.state, release: () => true }),
+    async send(_state, _input, admission) {
+      checkAdmission(admission, true);
+      submissions++;
+    },
+  }, { coalesce: 0 });
+  t.after(() => delivery.dispose());
+
+  f.state.lastMessage = { text: 'Check stock', mode: 'edit' };
+  if (watchdog) {
+    const { attachProcHandlers } = require('../out/backend/cliHandler');
+    const proc = Object.assign(new EventEmitter(), f.proc, {
+      stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: new EventEmitter(),
+    });
+    f.state.selection.providerId = 'claude';
+    f.state.currentProc = proc;
+    f.state.cliDone = false;
+    attachProcHandlers(f.state, proc);
+    f.state.watchdog.state.active = true;
+    f.state.watchdog.state.lastEventTime = Date.now();
+    f.tick(5000);
+    assert.equal(f.state.watchdog.state.retrying, true);
+    assert.deepEqual(f.kills, [f.proc.pid]);
+    proc.emit('close', null);
+    assert.equal(f.state.currentProc, undefined);
+    if (source === 'watchdog with released lease') {
+      const lease = channel.acquireSessionEntry(f.state.workspaceDir, f.state.sessionId, 0);
+      t.after(() => lease.release(true));
+      assert.equal(lease.release(), false);
+    }
+  } else f.state.broadcast(JSON.stringify({ type: 'error', text: 'inventory service unavailable' }));
+  assert.equal(live.agentRetryPending(f.state), true);
+  delivery.observe(child.state, { type: 'done' });
+  await delivery.flush();
+  assert.equal(submissions, 0);
+
+  f.ws.emit('close');
+  if (watchdog) fenceGraph();
+  t.after(resumeGraph);
+  for (let i = 0; i < 100; i++) f.tick(10);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 1);
+  assert.equal(nativeAttempts, 0);
+  assert.equal(f.state.errorRetry.pending, false);
+  assert.equal(f.state.watchdog.state.retryTimer, null);
+  assert.equal(f.state.watchdog.state.retrying, false);
+  resumeGraph();
+  assert.equal(live.agentRetryPending(f.state), false);
+  assert.equal(frames.some(event => event.type === 'done'), false);
+  await delivery.flush();
+  assert.equal(submissions, 1);
+  await delivery.flush();
+  assert.equal(submissions, 1);
+  f.tick(10);
+  // A watchdog close already retired the original process.
+  assert.equal(f.present(), false);
+  assert.deepEqual(f.kills, [f.proc.pid]);
+}
+
+for (const route of ['direct', 'borrower', 'reacquired']) {
+  test(`deadline: late ${route} release leaves only the remaining background lifetime`, t => {
+    const f = cleanupFixture(t);
+    f.addTask();
+    const lease = route === 'borrower' ? undefined : channel.acquireSessionEntry(f.state.workspaceDir, f.state.sessionId, 0);
+    const release = lease?.release ?? commands.borrowSessionEntry(f.state, {});
+    t.after(() => { if (lease) lease.release(true); else commands.disposeAgentCommands(); });
+    if (route === 'reacquired') {
+      assert.equal(lease.release(), false);
+      f.leave();
+      f.tick(10);
+      assert.equal(lease.retain(), true);
+      f.tick(24);
+    } else {
+      f.leave();
+      f.tick(34);
+    }
+    assert.equal(f.present(), true);
+    release();
+    assert.deepEqual(f.kills, []);
+    f.tick(1);
+    assert.equal(f.present(), false);
+    assert.deepEqual(f.kills, [f.proc.pid]);
+  });
+}
+
+for (const background of [false, true]) {
+  test(`deadline: a late transition to ${background ? 'background work' : 'idle'} uses its own deadline`, t => {
+    const f = cleanupFixture(t);
+    f.state.interaction = { id: 'section', kind: 'question', title: 'Choose section' };
+    f.leave();
+    for (let i = 0; i < 3; i++) f.tick(10);
+    f.tick(1);
+    if (background) f.addTask();
+    f.state.interaction = null;
+    f.tick(4);
+    assert.equal(f.present(), !background);
+    if (!background) {
+      assert.deepEqual(f.kills, []);
+      f.tick(5);
+      assert.equal(f.present(), false);
+    }
+    assert.deepEqual(f.kills, [f.proc.pid]);
+  });
+}
+
+test('correction: supervised Claude retires normally at background expiry', t => {
+  const f = cleanupFixture(t);
+  const { AgentGraph } = require('../out/backend/agentGraph');
+  const { SuperRuntimeOwnership } = require('../out/backend/superRuntimeOwnership');
+  const { SupervisorEvidence } = require('../out/backend/supervisorEvidence');
+  const { createClaudeSession } = require('../out/backend/providers/claude');
+  f.state.selection.providerId = 'claude';
+  const graph = new AgentGraph(path.join(dir, 'retirement.sqlite'));
+  const authority = new SuperRuntimeOwnership(graph, () => true);
+  const id = f.state.sessionId;
+  graph.putNodes([{ id, providerId: 'claude', workspace: f.state.workspaceDir, role: 'coordinator',
+    company: 'inventory', goal: 'stock', title: 'Stock count', createdAt: 1, updatedAt: 1 }]);
+  graph.registerSuper('inventory', id, 'claude', f.state.workspaceDir);
+  const owner = authority.store.acquire('inventory', id, 'fixture-owner');
+  assert.ok(owner);
+  const evidence = new SupervisorEvidence(owner);
+  // Only the process and launch evidence are simulated. Disposal and ownership release are real.
+  const binding = {
+    owner, store: authority.store, evidence,
+    deferDispose: (state, runtime, finish) => authority.deferDisposal(id, state, runtime, finish),
+    onDispose: (state, runtime) => authority.requestRetirement(id, state, runtime),
+  };
+  authority.entries.set(id, { binding });
+  let gracefulEnds = 0;
+  f.proc.stdin = { end: () => gracefulEnds++ };
+  f.state.runtime = createClaudeSession(f.state, binding);
+  f.addTask();
+  f.leave();
+  for (const elapsed of [10, 10, 10, 4]) f.tick(elapsed);
+  assert.equal(authority.store.isActive(owner), true);
+  assert.equal(gracefulEnds, 0);
+  f.tick(1);
+  assert.equal(f.present(), false);
+  assert.equal(gracefulEnds, 1);
+  assert.deepEqual(f.kills, []);
+  f.tick(1);
+  assert.equal(authority.store.isActive(owner), false);
+  assert.equal(evidence.isSealed(), true);
+});

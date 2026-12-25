@@ -11,6 +11,7 @@ import { hasApprovalHost, isCommandTool, isManagedCodexSession, projectApproval,
 import { observeAgentGraph, notifyAgentGraph, onAgentGraphChange, relayObservation } from './agentGraphLive';
 import { deliveryMetadata, scheduledRetry } from './agentDelivery';
 import { hubInterlockEnabled, isHubHidden, isHubHiddenState } from './hubInterlock';
+import { retirementSettled } from './superRetirementState';
 
 const MAX_HISTORY = 200;
 
@@ -63,6 +64,9 @@ const SESSION_STREAM_EVENTS = new Set([
 // Clients connect to the most recently active entry; newSession creates a fresh one.
 interface SessionEntry {
   dispatchOwners?: number;
+  waitingDispatch?: Set<() => void>;
+  cleanupTimer?: ReturnType<typeof setTimeout>;
+  clientlessSince?: number;
   readonly key: string;
   // Panel that owns this entry (extension clients pass a stable per-panel id). A
   // reconnecting panel rejoins its own entry instead of the channel default, so two
@@ -577,6 +581,7 @@ function createBroadcastForEntry(entry: SessionEntry): (msg: string) => void {
 }
 
 function createEntry(cd: ChannelData): SessionEntry {
+  const now = Date.now();
   const entry: SessionEntry = {
     key: nextEntryKey(),
     owners: new Set(),
@@ -587,7 +592,8 @@ function createEntry(cd: ChannelData): SessionEntry {
     snapshot: null,
     snapshotStartedAt: null,
     lastContextUsage: null,
-    lastActivityAt: Date.now(),
+    lastActivityAt: now,
+    clientlessSince: now,
   };
   entry.state.broadcast = createBroadcastForEntry(entry);
   entry.state.daemonPort = cd.daemonPort;
@@ -597,6 +603,11 @@ function createEntry(cd: ChannelData): SessionEntry {
 
 function hasActiveTurn(entry: SessionEntry): boolean {
   return !!(entry.state.runtime?.active || entry.state.currentProc && !entry.state.cliDone);
+}
+
+function entryHasWork(entry: SessionEntry, keepBackgroundTasks = true): boolean {
+  const { state } = entry;
+  return hasActiveTurn(entry) || !!state.interaction || (keepBackgroundTasks && state.pendingBgTasks.size > 0) || scheduledRetry(state);
 }
 
 function replaySnapshotToClient(entry: SessionEntry, ws: WebSocket, blocks = entry.snapshot?.blocks, thinking = entry.snapshot?.thinking): void {
@@ -748,25 +759,49 @@ function joinEntry(cd: ChannelData, ws: WebSocket, target: SessionEntry, skipRep
     if (prev.clients.size === 0) scheduleEntryCleanup(cd, prev);
   }
   const needsReplay = !skipReplay && (target.clients.size > 0 || target.history.length > 0 || target.snapshot !== null);
+  clearTimeout(target.cleanupTimer);
+  target.cleanupTimer = undefined;
+  target.clientlessSince = undefined;
   target.clients.add(ws);
   target.lastActivityAt = Date.now();
   cd.clientEntry.set(ws, target);
   if (needsReplay) replayToClient(target, ws);
 }
 
-// When the last client leaves an entry, stop the watchdog (no one to receive events)
-// and schedule eviction from the registry. The session proc is NOT killed - it runs to
-// natural completion. Broadcasts from the proc go to zero clients (no-op) until it exits.
-function scheduleEntryCleanup(cd: ChannelData, entry: SessionEntry): void {
-  if (entry.dispatchOwners) return;
-  entry.state.errorRetry?.cancel(true);
+function hasActiveDispatch(entry: SessionEntry): boolean {
+  return (entry.dispatchOwners ?? 0) > (entry.waitingDispatch?.size ?? 0);
+}
+
+function pauseEntryTimers(entry: SessionEntry): void {
+  if (!scheduledRetry(entry.state)) entry.state.errorRetry?.cancel(true);
   if (entry.state.watchdog?.state) {
     entry.state.watchdog.state.active = false;
     clearInterval(entry.state.watchdog.interval);
   }
   entry.state.resetStaleTimer?.();
-  const t = setTimeout(() => {
-    if (entry.clients.size === 0 && !entry.dispatchOwners) {
+}
+
+function backgroundTimeLeft(clientlessSince: number): number {
+  const cap = Number(process.env.ARGUS_BG_KEEPALIVE_MS) || 4 * 60 * 60 * 1000;
+  return cap - (Date.now() - clientlessSince);
+}
+
+// Give a headless entry time to reconnect and let work already in progress finish.
+function scheduleEntryCleanup(cd: ChannelData, entry: SessionEntry, recheck?: { graceLeft?: number }): void {
+  const clientlessSince = entry.clientlessSince ??= Date.now();
+  if (hasActiveDispatch(entry)) return;
+  if (!entry.dispatchOwners) pauseEntryTimers(entry);
+  if (entry.cleanupTimer) return;
+  const grace = recheck?.graceLeft ?? (Number(process.env.ARGUS_ENTRY_GRACE_MS) || 30_000);
+  const graceDeadline = Date.now() + grace;
+  const timeLeft = backgroundTimeLeft(clientlessSince);
+  let delay = grace;
+  if (timeLeft > 0 && entryHasWork(entry)) delay = Math.min(grace, timeLeft);
+  else if (!recheck && timeLeft <= 0 && entry.state.pendingBgTasks.size && !entryHasWork(entry, false)) delay = 0;
+  entry.cleanupTimer = setTimeout(() => {
+    entry.cleanupTimer = undefined;
+    if (registry.get(workspaceKey(cd.dir)) !== cd) return;
+    if (entry.clients.size === 0 && !hasActiveDispatch(entry)) {
       // Remember what this panel was last on before the entry (and its sessionId)
       // disappears, so a reconnect long after the grace window still resumes instead of
       // silently starting a blank conversation. Synced rather than only-set-if-present:
@@ -777,11 +812,34 @@ function scheduleEntryCleanup(cd: ChannelData, entry: SessionEntry): void {
         if (entry.state.sessionId) cd.ownerLastSession.set(owner, entry.state.sessionId);
         else cd.ownerLastSession.delete(owner);
       }
-      if (entry.state.runtime?.active || entry.state.currentProc && !entry.state.cliDone) { scheduleEntryCleanup(cd, entry); return; }
+      const remaining = backgroundTimeLeft(clientlessSince);
+      if (entryHasWork(entry, remaining > 0)) {
+        scheduleEntryCleanup(cd, entry, {});
+        return;
+      }
+      const graceLeft = graceDeadline - Date.now();
+      if (delay < grace && graceLeft > 0 && !entry.state.pendingBgTasks.size) {
+        scheduleEntryCleanup(cd, entry, { graceLeft });
+        return;
+      }
+      const waiting = [...entry.waitingDispatch ?? []];
+      for (const settle of waiting) {
+        if (entry.clients.size || hasActiveDispatch(entry) || entryHasWork(entry, remaining > 0)) break;
+        settle();
+      }
+      if (entry.clients.size || hasActiveDispatch(entry)) return;
+      if (entry.dispatchOwners) { scheduleEntryCleanup(cd, entry, {}); return; }
+      if (waiting.length) pauseEntryTimers(entry);
+      if (entryHasWork(entry, remaining > 0)) { scheduleEntryCleanup(cd, entry, {}); return; }
       if (entry.state.runtime?.ownedRetirement) {
         const runtime = entry.state.runtime;
+        if (remaining <= 0 && entry.state.selection.providerId === 'claude' && entry.state.pendingBgTasks.size) {
+          if (!retirementSettled(entry.state, true)) { scheduleEntryCleanup(cd, entry, {}); return; }
+          // Expiring abandoned tasks lets the supervisor retire through its usual ownership checks.
+          entry.state.pendingBgTasks.clear();
+        }
         runtime.dispose();
-        if (!runtime.reconnectNeeded) { scheduleEntryCleanup(cd, entry); return; }
+        if (!runtime.reconnectNeeded) { scheduleEntryCleanup(cd, entry, {}); return; }
       }
       cd.entries.delete(entry.key);
       notifyAgentGraph();
@@ -798,13 +856,8 @@ function scheduleEntryCleanup(cd: ChannelData, entry: SessionEntry): void {
       }
       if (cd.entries.size === 0 && cd.ownerLastSession.size === 0) registry.delete(workspaceKey(cd.dir));
     }
-    // Read per call, not captured at import: a reused test worker that set the env
-    // override for one spec must not leak a shortened grace period into every other
-    // spec that happens to load this module afterward in the same process.
-  }, Number(process.env.ARGUS_ENTRY_GRACE_MS) || 30_000);
-  if (typeof (t as unknown as { unref?(): void }).unref === 'function') {
-    (t as unknown as { unref(): void }).unref();
-  }
+  }, delay);
+  entry.cleanupTimer.unref?.();
 }
 
 export function findAgentState(token: unknown): SessionState | undefined {
@@ -831,22 +884,33 @@ export function acquireSessionEntry(workspace: string, id: string, port: number,
   entry.dispatchOwners = (entry.dispatchOwners ?? 0) + 1;
   for (const listener of dispatchListeners) listener();
   let released = false, generation = 0, waiting: (() => void) | undefined;
+  let settleExpired: (() => void) | undefined;
+  function stopWaiting() {
+    generation++; waiting?.(); waiting = undefined;
+    if (settleExpired) entry.waitingDispatch?.delete(settleExpired);
+    settleExpired = undefined;
+  }
   return { state: entry.state, created: !existing, retain: () => {
     if (released) return false;
-    generation++; waiting?.(); waiting = undefined; return true;
+    stopWaiting(); return true;
   }, release: (force = false) => {
     if (released) return true;
     if (force) { finish(); return true; }
-    const pending = hasActiveTurn(entry) || entry.state.interaction || entry.state.pendingBgTasks.size || scheduledRetry(entry.state);
-    if (pending) {
-      if (!waiting) { const current = generation; waiting = onAgentGraphChange(() => { if (current === generation && !hasActiveTurn(entry) && !entry.state.interaction && !entry.state.pendingBgTasks.size && !scheduledRetry(entry.state)) finish(); }); }
+    if (entryHasWork(entry)) {
+      if (!waiting) {
+        const current = generation;
+        waiting = onAgentGraphChange(() => { if (current === generation && !entryHasWork(entry)) finish(); });
+        settleExpired = () => { if (current === generation) finish(false); };
+        (entry.waitingDispatch ??= new Set()).add(settleExpired);
+        if (!entry.clients.size) scheduleEntryCleanup(cd, entry);
+      }
       return false;
     }
     finish(); return true;
   } };
-  function finish() {
-    if (released) return; released = true; generation++; waiting?.(); waiting = undefined; entry.dispatchOwners!--; settled?.();
-    if (!entry.clients.size) scheduleEntryCleanup(cd, entry);
+  function finish(schedule = true) {
+    if (released) return; released = true; stopWaiting(); entry.dispatchOwners!--; settled?.();
+    if (schedule && !entry.clients.size) scheduleEntryCleanup(cd, entry);
     for (const listener of dispatchListeners) listener();
   }
 }

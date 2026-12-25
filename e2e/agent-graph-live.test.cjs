@@ -86,7 +86,7 @@ test('S2-I4 actual exhausted watchdog producer projects error without changing i
   try {
     const watchdog = createWatchdog({ broadcast: line => { const event = JSON.parse(line); frames.push(event); observeAgentGraph(state, event); },
       getProc: () => undefined, getCliDone: () => false, setCliDone: done => { state.cliDone = done; }, getPendingAskCount: () => 0,
-      getLastMessage: () => ({ text: '' }), sendLog: () => {}, emitSyntheticSend: () => assert.fail('no retry'), checkApiError: () => undefined });
+      getLastMessage: () => ({ text: '' }), sendLog: () => {}, retry: () => assert.fail('no retry'), checkApiError: () => undefined });
     watchdog.state.active = true; watchdog.state.lastEventTime = Date.now() - 1000; tick();
     assert.deepEqual(frames.map(e => e.type), ['retry_status', 'done']); assert.equal(frames[0].timedOut, true); assert.equal(projectAgentState(state).status, 'error');
   } finally { global.setInterval = interval; writeConfig(previous); }
