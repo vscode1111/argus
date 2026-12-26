@@ -561,9 +561,9 @@ export class HubInterlockStore {
   unsettled(company: string): JournalRecord[] {
     return this.database(db => (db.prepare(`SELECT j.* FROM hub_dispatch_journal j
       JOIN hub_journal_company c ON c.op_key=j.op_key WHERE c.company=? AND (j.state <> 'acknowledged' OR EXISTS (
-        SELECT 1 FROM hub_legacy_recovery r JOIN hub_existing_disposition e ON e.op_key=r.op_key
+        SELECT 1 FROM hub_legacy_recovery r LEFT JOIN hub_existing_disposition e ON e.op_key=r.op_key
         JOIN hub_legacy_fence f ON f.op_key=r.op_key WHERE r.op_key=j.op_key AND f.confirmed=0
-        AND json_extract(e.disposition,'$.state')='terminal'))
+        AND (j.outcome='owner_lost' OR json_extract(e.disposition,'$.state')='terminal')))
       ORDER BY j.op_key`).all(key(company, 'company')) as JournalRow[]).map(journalFromRow));
   }
   usedUnits(): number {
@@ -732,8 +732,17 @@ export class HubInterlockStore {
     });
   }
   /** The Hub acknowledged the final fact; the room reserved for the operation is returned. */
-  acknowledge(opKey: string): JournalRecord {
-    return this.transaction(db => this.advance(db, opKey, ['terminal', 'abandoned'], 'acknowledged', { units: 0 }));
+  acknowledge(opKey: string, recovered?: { nativeTurn: string; outcome: string }): JournalRecord {
+    return this.transaction(db => {
+      if (recovered) {
+        const row = selectJournal(db, opKey);
+        if (row?.outcome !== OWNER_LOST || row.nativeTurn && row.nativeTurn !== recovered.nativeTurn
+          || !['terminal', 'acknowledged'].includes(row.state)) throw Error('hub_journal_recovery_conflict');
+        const marked = db.prepare('UPDATE hub_legacy_fence SET confirmed=1 WHERE op_key=? AND confirmed=0').run(opKey) as { changes: number };
+        if (row.state === 'acknowledged' && !marked.changes) return row;
+      }
+      return this.advance(db, opKey, recovered ? ['terminal', 'acknowledged'] : ['terminal', 'abandoned'], 'acknowledged', { ...recovered, units: 0 });
+    });
   }
   /**
    * A reservation whose owning process is gone, with its authorization possibly in flight,

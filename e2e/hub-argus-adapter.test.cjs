@@ -502,6 +502,253 @@ test('an owner_lost row meets a Hub terminal fact for the same turn and takes th
   assert.equal(store.journal('op:finished').state, 'acknowledged');
 });
 
+function recoveredDetached({ localTurn = true, remoteOutcome, failFirstMirror = false } = {}) {
+  const { createHash } = require('node:crypto');
+  const { DatabaseSync } = require('node:sqlite');
+  const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  const operationId = 'receiving-recovery', binding = 'receiving-binding', digest = 'receiving-digest';
+  const opKey = 'op:' + createHash('sha256').update('detached:' + operationId).digest('hex').slice(0, 48);
+  const file = storeFile(), nativeTurn = 'receiving-turn';
+  provisionDetachedReceipts(file, 'receiving');
+  const ledger = new DetachedReceipts(file, 'receiving', () => true);
+  let remote = remoteOutcome
+    ? { operationKey: opKey, state: 'terminal', nativeTurn, outcome: remoteOutcome, version: 4 }
+    : { operationKey: opKey, state: 'admitted', nativeTurn, version: 3 };
+  let mirrors = 0, lookupUnavailable = false;
+  const preserve = (receipt, record, context) => {
+    if (++mirrors === 1 && failFirstMirror) throw Error('Fixture mirror unavailable');
+    ledger.preserveHubReceipt(receipt, record.identityKey, context.binding, context.revision, context.digest, record.state === 'acknowledged');
+  };
+  const { store, adapter, calls, client } = fixture({ preserve, hub: {
+    lookup: async operationKey => {
+      assert.equal(operationKey, opKey);
+      if (lookupUnavailable) throw new HubUnavailable();
+      return remote;
+    },
+    report: async fact => { if (fact.operationKey === opKey) remote = fact; },
+  }, dispatch: async () => {
+    assert.equal(ledger.claim('op-1', WORK, binding, 'next-digest', 1), true);
+    ledger.beforeWrite('op-1');
+    ledger.accepted('op-1', 'next-turn');
+    return { nativeTurn: 'next-turn' };
+  } });
+  assert.equal(ledger.claim(operationId, WORK, binding, digest, 1), true);
+  ledger.beforeWrite(operationId);
+  if (localTurn) ledger.accepted(operationId, nativeTurn);
+  previousBoot(store.file, `
+    store.reserve(${JSON.stringify(opKey)},WORK,'hub-digest',owner,${JSON.stringify(digest)},undefined,
+      ${JSON.stringify({ operationId, binding, revision: 1 })});
+    store.claimIntent(${JSON.stringify(opKey)},()=>undefined);
+    ${localTurn ? `store.markAdmitted(${JSON.stringify(opKey)},${JSON.stringify(nativeTurn)});` : ''}`);
+  return {
+    ledger, file, binding, digest, store, adapter, calls, client, opKey, operationId, nativeTurn,
+    nextReceipt: () => ledger.lookup('op-1', binding, 'next-digest'),
+    saved: () => ledger.lookup(operationId, binding, digest),
+    lookup: (save, read, service = adapter) => service.getDetachedReceipt({ operationId, sessionId: WORK, company: COMPANY,
+      goal: 'task-1', key: 'work', agentToken: 'token-super' }, save, read),
+    setLookupUnavailable: unavailable => { lookupUnavailable = unavailable; },
+    setRemoteTurn: turn => { remote = { ...remote, nativeTurn: turn }; },
+    reconcile: (fresh = new HubInterlockStore(store.file)) =>
+      HubAdapter.reconcile(fresh, client, COMPANY, undefined, undefined, undefined, preserve),
+    recover: () => new HubInterlock({ store, bootedAt: Date.now() + 1 }),
+    mirrorAttempts: () => mirrors,
+    ageLedger() {
+      const db = new DatabaseSync(file);
+      try { db.prepare('UPDATE detached_send_v1 SET boot=? WHERE operation=?').run('previous-boot', operationId); }
+      finally { db.close(); }
+    },
+    settleOwner() {
+      this.ageLedger();
+      ledger.settleStale(ledger.staleSettlementCandidate(operationId), 'Receiving turn ended at restart', '2026-12-20', () => {});
+    },
+  };
+}
+
+test('SP-A12 owner settlement unblocks journal recovery and the next worker send', async () => {
+  const f = recoveredDetached();
+  f.settleOwner();
+  const settled = f.saved();
+  assert.equal(settled.ownerSettled, true);
+  f.recover();
+  await f.reconcile();
+  assert.equal(f.store.journal(f.opKey).state, 'acknowledged');
+  assert.equal(f.store.usedUnits(), 0);
+  assert.deepEqual(f.saved(), settled);
+  const next = await send(f.adapter, f.store);
+  assert.equal(next.status, 'admitted');
+  assert.deepEqual([f.nextReceipt().status, f.nextReceipt().turnId], ['admitted', next.turnId]);
+  assert.deepEqual(await send(f.adapter, f.store), next);
+  assert.deepEqual([f.calls.admit.length, f.calls.dispatch.length], [1, 1]);
+});
+
+test('SP-A12 a conflicting non-owner terminal fact still fences the journal', async () => {
+  const f = recoveredDetached();
+  f.ledger.terminal(f.operationId, f.nativeTurn, 'success');
+  const settled = f.saved();
+  f.recover();
+  await assert.rejects(f.reconcile, code('hub_dispatch_pending'));
+  assert.equal(f.store.journal(f.opKey).state, 'terminal');
+  assert.deepEqual(f.saved(), settled);
+  await assert.rejects(() => send(f.adapter, f.store), code('hub_dispatch_pending'));
+  assert.deepEqual([f.calls.admit.length, f.calls.dispatch.length], [0, 0]);
+});
+
+for (const scenario of ['Hub success', 'Hub supplies turn', 'mirror retry', 'lookup before mirror retry']) {
+  test(`SP-A13 recovered journal and detached ledger agree after ${scenario}`, async () => {
+    const failFirstMirror = scenario.includes('mirror retry');
+    const f = recoveredDetached({ localTurn: scenario !== 'Hub supplies turn',
+      remoteOutcome: failFirstMirror ? undefined : 'success', failFirstMirror });
+    f.recover();
+    if (failFirstMirror) {
+      await assert.rejects(f.reconcile, code('hub_dispatch_pending'));
+      const outstanding = f.store.journal(f.opKey);
+      assert.equal(outstanding.state, 'terminal');
+      assert.equal(f.saved().status, 'admitted');
+      if (scenario === 'lookup before mirror retry') {
+        await f.lookup();
+        assert.deepEqual(f.store.journal(f.opKey), outstanding);
+        assert.equal(f.saved().status, 'admitted');
+      }
+    }
+    await f.reconcile();
+    const final = f.store.journal(f.opKey);
+    assert.deepEqual([final.state, final.nativeTurn, final.outcome],
+      ['acknowledged', f.nativeTurn, failFirstMirror ? 'owner_lost' : 'success']);
+    const { version, sessionId, ...receipt } = f.saved();
+    assert.deepEqual([version, sessionId], [1, WORK]);
+    assert.deepEqual(await f.lookup(), receipt);
+    assert.deepEqual(receipt, { operationId: f.operationId, status: 'terminal', turnId: f.nativeTurn,
+      outcome: failFirstMirror ? 'interrupted' : 'success' });
+    await f.reconcile();
+    assert.deepEqual(f.store.journal(f.opKey), final);
+    assert.equal(f.mirrorAttempts(), failFirstMirror ? 2 : 1);
+    assert.equal(f.store.usedUnits(), 0);
+    assert.deepEqual([f.calls.report.length, f.calls.admit.length, f.calls.dispatch.length], [Number(failFirstMirror), 0, 0]);
+  });
+}
+
+for (const acknowledged of [false, true]) {
+  test(`SP-A12 correction: upgrade reads a legacy ${acknowledged ? 'acknowledged' : 'outstanding'} receipt`,
+    { skip: !process.env.SP_A12_LEGACY_OUT && 'Set SP_A12_LEGACY_OUT to a build of 55077a5' }, async () => {
+      const oldOut = process.env.SP_A12_LEGACY_OUT;
+      const { HubAdapter: OldAdapter } = require(path.join(oldOut, 'backend/hubAdapter'));
+      const { HubInterlockStore: OldStore } = require(path.join(oldOut, 'backend/hubInterlockStore'));
+      const { DetachedReceipts: OldLedger } = require(path.join(oldOut, 'backend/detachedReceipt'));
+      const f = recoveredDetached();
+      f.recover();
+      const oldStore = new OldStore(f.store.file);
+      const oldLedger = new OldLedger(f.file, 'receiving', () => true);
+      const runOld = preserve => OldAdapter.reconcile(oldStore, f.client, COMPANY, undefined, undefined, undefined, preserve);
+      await assert.rejects(() => runOld(() => { throw Error('Fixture mirror unavailable'); }), code('hub_dispatch_pending'));
+      if (!acknowledged) oldStore.acknowledge = () => { throw Error('Fixture stopped after ledger commit'); };
+      const mirror = () => runOld((receipt, row, ctx) =>
+        oldLedger.preserveHubReceipt(receipt, row.identityKey, ctx.binding, ctx.revision, ctx.digest));
+      if (acknowledged) await mirror();
+      else await assert.rejects(mirror, /Fixture stopped after ledger commit/);
+      assert.equal(oldLedger.lookup(f.operationId, f.binding, f.digest).outcome, 'owner_lost');
+      assert.equal(f.store.journal(f.opKey).state, acknowledged ? 'acknowledged' : 'terminal');
+      await f.reconcile();
+      await f.reconcile();
+      assert.equal(f.store.usedUnits(), 0);
+      assert.equal(f.saved().outcome, 'interrupted');
+      assert.equal((await f.lookup()).outcome, 'interrupted');
+      assert.equal((await send(f.adapter, f.store)).status, 'admitted');
+      assert.deepEqual([f.calls.admit.length, f.calls.dispatch.length], [1, 1]);
+    });
+}
+
+for (const localTurn of [true, false]) {
+  test(`SP-A12 correction: owner audit survives a Hub success with local turn=${localTurn}`, async () => {
+    const f = recoveredDetached({ localTurn, remoteOutcome: 'success' });
+    f.settleOwner();
+    f.recover();
+    await f.reconcile();
+    await f.reconcile();
+    const { ownerSettled, outcome, turnId } = f.saved();
+    assert.deepEqual([ownerSettled, outcome, turnId], [true, 'success', f.nativeTurn]);
+    assert.deepEqual(await f.lookup(), { operationId: f.operationId, status: 'terminal', outcome, turnId });
+    assert.equal(f.store.journal(f.opKey).state, 'acknowledged');
+  });
+
+  test(`SP-A13 correction: lookup completes recovery after a stop between commits with local turn=${localTurn}`, async () => {
+    const f = recoveredDetached({ localTurn, remoteOutcome: 'success' });
+    f.recover();
+    const interrupted = new HubInterlockStore(f.store.file);
+    interrupted.acknowledge = () => { throw Error('Fixture stopped after ledger commit'); };
+    await assert.rejects(() => f.reconcile(interrupted), /Fixture stopped after ledger commit/);
+    assert.equal(f.saved().outcome, 'success');
+    assert.equal(f.store.usedUnits(), 3);
+    const receipt = await f.lookup((value, digest) => f.ledger.preserveHubReceipt(value, WORK, f.binding, 1, digest));
+    assert.deepEqual(receipt, { operationId: f.operationId, status: 'terminal', outcome: 'success', turnId: f.nativeTurn });
+    assert.deepEqual([f.store.journal(f.opKey).state, f.store.usedUnits()], ['acknowledged', 0]);
+    assert.equal(f.calls.dispatch.length, 0);
+  });
+}
+
+for (const legacyCase of ['premature lookup', 'Hub success with local turn', 'Hub success without local turn']) {
+  test(`SP-A12 cycle 2: repairs an acknowledged legacy receipt after ${legacyCase}`,
+    { skip: !process.env.SP_A12_LEGACY_OUT && 'Set SP_A12_LEGACY_OUT to a build of 55077a5' }, async () => {
+      const oldOut = process.env.SP_A12_LEGACY_OUT;
+      const { HubAdapter: OldAdapter } = require(path.join(oldOut, 'backend/hubAdapter'));
+      const { HubInterlockStore: OldStore } = require(path.join(oldOut, 'backend/hubInterlockStore'));
+      const { DetachedReceipts: OldLedger } = require(path.join(oldOut, 'backend/detachedReceipt'));
+      const premature = legacyCase === 'premature lookup';
+      const f = recoveredDetached({ localTurn: legacyCase !== 'Hub success without local turn',
+        remoteOutcome: premature ? undefined : 'success' });
+      f.recover();
+      const oldStore = new OldStore(f.store.file);
+      const oldLedger = new OldLedger(f.file, 'receiving', () => true);
+      const old = new OldAdapter({ ...f.adapter.deps, store: oldStore });
+      const runOld = mirror => OldAdapter.reconcile(oldStore, f.client, COMPANY, undefined, undefined, undefined, mirror);
+      if (premature) {
+        f.ageLedger();
+        await assert.rejects(() => runOld(() => { throw Error('Fixture mirror unavailable'); }), code('hub_dispatch_pending'));
+        await f.lookup(undefined, undefined, old);
+        assert.equal(f.saved().status, 'outcome-unknown');
+        f.setRemoteTurn('wrong-turn');
+        await f.reconcile();
+        assert.equal(f.saved().status, 'outcome-unknown');
+        assert.equal(f.ledger.claim('insufficient-proof', WORK, f.binding, 'probe-digest', 1), true);
+        assert.throws(() => f.ledger.beforeWrite('insufficient-proof'), /receipt_unresolved_dispatch/);
+        f.setRemoteTurn(f.nativeTurn);
+      } else await runOld((receipt, row, ctx) =>
+        oldLedger.preserveHubReceipt(receipt, row.identityKey, ctx.binding, ctx.revision, ctx.digest));
+      assert.deepEqual([f.store.journal(f.opKey).state, f.store.usedUnits()], ['acknowledged', 0]);
+      await f.reconcile();
+      const repaired = f.store.journal(f.opKey);
+      await f.reconcile();
+      assert.equal(f.mirrorAttempts(), 1);
+      const { version, sessionId, ...receipt } = f.saved();
+      assert.deepEqual(receipt, { operationId: f.operationId, status: 'terminal', turnId: f.nativeTurn,
+        outcome: premature ? 'interrupted' : 'success' });
+      assert.deepEqual(await f.lookup(), receipt);
+      assert.deepEqual(f.store.journal(f.opKey), repaired);
+      assert.deepEqual([repaired.state, repaired.nativeTurn, repaired.outcome, f.store.usedUnits()],
+        ['acknowledged', f.nativeTurn, premature ? 'owner_lost' : 'success', 0]);
+      assert.equal((await send(f.adapter, f.store)).status, 'admitted');
+      assert.equal(f.nextReceipt().turnId, 'next-turn');
+      assert.deepEqual([f.calls.admit.length, f.calls.dispatch.length], [1, 1]);
+    });
+}
+
+for (const localTurn of [true, false]) for (const outage of [true, false]) {
+  test(`SP-A13 cycle 2: durable success survives ${outage ? 'Hub outage' : 'refused repeat mirror'} with local turn=${localTurn}`, async () => {
+    const f = recoveredDetached({ localTurn, remoteOutcome: 'success' });
+    f.recover();
+    const interrupted = new HubInterlockStore(f.store.file);
+    interrupted.acknowledge = () => { throw Error('Fixture stopped after ledger commit'); };
+    await assert.rejects(() => f.reconcile(interrupted), /Fixture stopped after ledger commit/);
+    f.setLookupUnavailable(outage);
+    const receipt = await f.lookup(() => { throw Error('Fixture repeat mirror refused'); }, f.ledger.lookup.bind(f.ledger));
+    assert.deepEqual(receipt, { operationId: f.operationId, status: 'terminal', outcome: 'success', turnId: f.nativeTurn });
+    assert.deepEqual([f.store.journal(f.opKey).state, f.store.usedUnits()], ['terminal', 3]);
+    f.setLookupUnavailable(false);
+    await f.reconcile();
+    assert.deepEqual(await f.lookup(), receipt);
+    assert.deepEqual([f.store.journal(f.opKey).state, f.store.usedUnits()], ['acknowledged', 0]);
+  });
+}
+
 test('an existing admitted receipt refreshes to a matching terminal disposition without dispatch', async () => {
   let terminal = false;
   const { adapter, store, calls } = fixture({ hub: {
