@@ -13,6 +13,7 @@ const { lanAddress } = require('./remote-test-helpers.cjs');
 // config.ts pins CONFIG_PATH at import, so the isolated environment is set up before
 // anything from out/backend is loaded. node --test runs each file in its own process.
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-access-log-'));
+require('./fixtures/runtime-home.cjs')(root);
 const cfgFile = path.join(root, 'config.json');
 fs.writeFileSync(cfgFile, JSON.stringify({ allowNetworkAccess: true }));
 Object.assign(process.env, {
@@ -70,7 +71,7 @@ before(async () => {
 after(() => {
   server?.close();
   accessLog.closeAccessLog();
-  fs.rmSync(root, { recursive: true, force: true });
+  return fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 beforeEach(() => {
   // Every test starts from an empty log, no password and no lockout.

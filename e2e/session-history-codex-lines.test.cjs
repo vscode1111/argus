@@ -41,6 +41,7 @@ test('saved native session reports its text lines in the workspace list', async 
     const updated = await codexProvider.list(workspace);
     assert.equal(updated[0].lines, 7);
 
+    require('./fixtures/runtime-home.cjs')(root);
     const { startServer } = require('../out/backend/index');
     const { chromium } = require('@playwright/test');
     server = await startServer({ port: 0 });
@@ -63,6 +64,6 @@ test('saved native session reports its text lines in the workspace list', async 
     if (previousConfig === undefined) delete process.env.ARGUS_CONFIG; else process.env.ARGUS_CONFIG = previousConfig;
     if (previousPoll === undefined) delete process.env.ARGUS_USAGE_POLL; else process.env.ARGUS_USAGE_POLL = previousPoll;
     if (previousBin === undefined) delete process.env.ARGUS_CODEX_BIN; else process.env.ARGUS_CODEX_BIN = previousBin;
-    fs.rmSync(root, { recursive: true, force: true });
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

@@ -10,7 +10,8 @@ test('request-local transcript lookup preserves fallback and reflects later file
   const repo = path.resolve(__dirname, '..'), parent = path.join(repo, 'tmp');
   fs.mkdirSync(parent, { recursive: true });
   const scratch = fs.mkdtempSync(path.join(parent, 'path-index-'));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  require('./fixtures/runtime-home.cjs')(scratch);
+  t.after(() => fs.promises.rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const out = path.join(scratch, 'out');
   const build = spawnSync(process.execPath, [path.join(repo, 'node_modules/typescript/bin/tsc'), '--outDir', out], { cwd: repo, encoding: 'utf8', windowsHide: true });
   assert.equal(build.status, 0, build.stderr || build.stdout);

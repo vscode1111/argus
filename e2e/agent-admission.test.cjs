@@ -1,6 +1,7 @@
 const { test, after } = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-admission-'));
+require('./fixtures/runtime-home.cjs')(dir);
 process.env.ARGUS_CONFIG = path.join(dir, 'settings.json'); process.env.ARGUS_STATS_DB = path.join(dir, 'stats.sqlite');
 process.env.ARGUS_USAGE_POLL = '0';
 process.env.ARGUS_MODEL_REFRESH = '0';

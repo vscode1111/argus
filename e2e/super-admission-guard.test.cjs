@@ -24,7 +24,7 @@ test('two-server regression runs in a clean source export', { timeout: 30000 }, 
   fs.copyFileSync(path.resolve(__dirname, '../tsconfig.json'), path.join(dir, 'tsconfig.json'));
   fs.mkdirSync(path.join(dir, 'e2e/fixtures'), { recursive: true });
   fs.copyFileSync(__filename, path.join(dir, 'e2e/super-admission-guard.test.cjs'));
-  for (const name of ['delivery-provider.cjs', 'delivery-spawn.cjs', 'super-admission-two-server.cjs'])
+  for (const name of ['delivery-provider.cjs', 'delivery-spawn.cjs', 'runtime-home.cjs', 'super-admission-two-server.cjs'])
     fs.copyFileSync(path.join(__dirname, 'fixtures', name), path.join(dir, 'e2e/fixtures', name));
   fs.symlinkSync(path.resolve(__dirname, '../node_modules'), path.join(dir, 'node_modules'), 'junction');
   const env = { ...process.env }; delete env.NODE_TEST_CONTEXT; delete env.ARGUS_ADMISSION_NEGATIVE;
@@ -92,7 +92,7 @@ test('two servers keep a notice pending when writer ownership is unknown', { tim
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const retained = path.resolve(__dirname, 'fixtures');
   fs.mkdirSync(path.join(dir, 'e2e/fixtures'), { recursive: true });
-  for (const name of ['delivery-provider.cjs', 'delivery-spawn.cjs']) fs.copyFileSync(path.join(retained, name), path.join(dir, 'e2e/fixtures', name));
+  for (const name of ['delivery-provider.cjs', 'delivery-spawn.cjs', 'runtime-home.cjs']) fs.copyFileSync(path.join(retained, name), path.join(dir, 'e2e/fixtures', name));
   fs.copyFileSync(path.join(retained, 'super-admission-two-server.cjs'), path.join(dir, 'e2e/admission-recheck.test.cjs'));
   const compiled = cp.spawnSync(process.execPath, [path.resolve(__dirname, '../node_modules/typescript/bin/tsc'), '--outDir', path.join(dir, 'out')], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8', windowsHide: true });
   assert.equal(compiled.status, 0, compiled.stdout || compiled.stderr);

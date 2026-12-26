@@ -179,12 +179,15 @@ test('retargeting a graph directory alias cannot redirect a cached service', asy
 test('hard-linked graph paths are refused', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'graph-hardlink-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(require('./fixtures/runtime-home.cjs')(dir));
   const file = path.join(dir, 'graph.sqlite');
   fs.writeFileSync(file, '');
   fs.linkSync(file, path.join(dir, 'alias.sqlite'));
   const { acquireGraphRuntimeLease } = require(modulePath);
-  assert.throws(() => acquireGraphRuntimeLease(file, false), /hardlinks/);
-  assert.throws(() => acquireGraphRuntimeLease(file, true), /hardlinks/);
+  for (const protectedMode of [false, true]) {
+    assert.equal(os.userInfo().homedir, fs.realpathSync.native(dir));
+    assert.throws(() => acquireGraphRuntimeLease(file, protectedMode), /hardlinks/);
+  }
 });
 
 test('graph-only restore retains protection and older unprotected graphs remain usable', async t => {

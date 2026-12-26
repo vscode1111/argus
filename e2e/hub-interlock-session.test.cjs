@@ -20,6 +20,7 @@ process.env.ARGUS_MODEL_REFRESH = '0';
 // listAllSessions scans the home folder's transcripts: point it at an empty one.
 process.env.USERPROFILE = process.env.HOME = path.join(dir, 'home');
 fs.mkdirSync(process.env.HOME);
+require('./fixtures/runtime-home.cjs')(process.env.HOME);
 
 const { startServer } = require(path.join(out, 'backend/index'));
 const { providers } = require(path.join(out, 'backend/providers/registry'));
@@ -102,7 +103,7 @@ after(async () => {
   for (const runtime of runtimes) { try { runtime.dispose(); } catch { /* scripted transport */ } }
   server?.close();
   require(path.join(out, 'backend/sessionStats')).closeStatsDatabase();
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   // The guard stays until no timer can fire through the restored OS call: each one still armed is cleared first.
   let late = 0;
   for (const state of states) if (state.stopKillTimer) { clearTimeout(state.stopKillTimer); state.stopKillTimer = null; late++; }

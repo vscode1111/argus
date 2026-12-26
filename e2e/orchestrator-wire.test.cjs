@@ -7,6 +7,7 @@ const WebSocket = require('ws');
 
 test('Argus serves goals and configures a worker without changing defaults', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scub-orchestrator-wire-'));
+  require('./fixtures/runtime-home.cjs')(dir);
   const runs = path.join(dir, 'runs');
   process.env.ARGUS_CONFIG = path.join(dir, 'settings.json');
   process.env.ARGUS_ORCHESTRATOR_RUNS = runs;
@@ -120,6 +121,6 @@ test('Argus serves goals and configures a worker without changing defaults', asy
     await new Promise(resolve => { ws.once('close', resolve); setTimeout(resolve, 1000); });
     server.close();
     require('../out/backend/sessionStats').closeStatsDatabase();
-    fs.rmSync(dir, { recursive: true, force: true });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

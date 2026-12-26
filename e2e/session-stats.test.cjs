@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-stats-'));
+require('./fixtures/runtime-home.cjs')(root);
 process.env.ARGUS_CONFIG = path.join(root, 'config.json');
 const legacyFile = path.join(root, 'session-stats.jsonl');
 fs.writeFileSync(legacyFile, JSON.stringify({
@@ -14,7 +15,7 @@ fs.writeFileSync(legacyFile, JSON.stringify({
 }) + '\n');
 const { createSessionState } = require('../out/backend/sessionState');
 const { beginRequest, noteRequestEvent, noteClaudeUsage, noteCodexUsage, readRequestStats, setSessionTaskKey, readSessionTaskKey, readSessionTaskKeys, deleteSessionStats, closeStatsDatabase } = require('../out/backend/sessionStats');
-after(() => { closeStatsDatabase(); fs.rmSync(root, { recursive: true, force: true }); });
+after(() => { closeStatsDatabase(); return fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 test('legacy records migrate once and remain available after reopening', () => {
   assert.equal(readRequestStats('legacy-session')[0].inputTokens, 7);

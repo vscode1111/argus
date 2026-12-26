@@ -17,6 +17,7 @@ test.describe('slash commands (integration)', () => {
   test.beforeAll(async ({ browser }) => {
     void browser;
     fixtureHome = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-slash-home-'));
+    require('./fixtures/runtime-home.cjs')(fixtureHome);
     const commands = path.join(fixtureHome, '.claude', 'commands');
     const skill = path.join(fixtureHome, '.claude', 'skills', 'quality-check');
     fs.mkdirSync(commands, { recursive: true });

@@ -136,7 +136,8 @@ test('private Windows package and host rehearsal', { skip: process.platform !== 
       ARGUS_CONFIG: config, ARGUS_DAEMON_FILE: discovery, ARGUS_DAEMON_PORT: '0', ARGUS_GRAPH_DB: path.join(home, 'graph.sqlite'),
       ARGUS_AUTH_FILE: path.join(home, 'auth.json'), ARGUS_STATS_DB: path.join(home, 'stats.sqlite'), ARGUS_ACCESS_LOG_DB: path.join(home, 'access.sqlite'),
       ARGUS_USAGE_POLL: '0', ARGUS_MODEL_REFRESH: '0' };
-    const child = spawn(executable, [path.join(out, 'backend/daemon.js')], { cwd: stage, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    env.ARGUS_TEST_RUNTIME_HOME = home;
+    const child = spawn(executable, ['--require', path.join(repo, 'e2e/fixtures/private-runtime-home.cjs'), path.join(out, 'backend/daemon.js')], { cwd: stage, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let errors = ''; child.stderr.on('data', chunk => { errors += chunk; }); child.stdout.resume();
     try {
       await wait(() => fs.existsSync(discovery) || child.exitCode !== null, `daemon startup timeout: ${errors}`);

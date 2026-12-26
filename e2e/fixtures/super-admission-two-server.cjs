@@ -11,6 +11,7 @@ test('opt-in supervised dispatch refuses while exclusion is unavailable', { time
   const root = path.resolve(__dirname, '../tmp');
   fs.mkdirSync(root, { recursive: true });
   const dir = fs.mkdtempSync(path.join(root, 'admission-review-'));
+  require('./fixtures/runtime-home.cjs')(dir);
   const config = path.join(dir, 'settings.json');
   fs.writeFileSync(config, JSON.stringify({ defaultProvider: 'claude', watchdogEnabled: false, errorRetryEnabled: false }));
   Object.assign(process.env, {
@@ -68,6 +69,7 @@ test('opt-in supervised dispatch refuses while exclusion is unavailable', { time
   ws.send(JSON.stringify({ type: 'registerAgentSuper', company: 'inventory', requestId: register, agentToken: idle.agentScopeToken }));
   assert.equal((await waitFor(() => frames.find(f => f.requestId === register))).ok, true);
   const childSource = `
+    require('./e2e/fixtures/runtime-home.cjs')(process.env.REVIEW_WORKSPACE);
     const { WebSocket } = require('ws');
     require('./e2e/fixtures/delivery-spawn.cjs');
     const target = process.env.REVIEW_TARGET;

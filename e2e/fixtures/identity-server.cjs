@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+require('./runtime-home.cjs')(process.env.ARGUS_TEST_RUNTIME_HOME || path.dirname(process.env.ARGUS_GRAPH_DB));
 process.env.ARGUS_USAGE_POLL = '0';
 process.env.ARGUS_MODEL_REFRESH = '0';
 const { startServer } = require(path.resolve(__dirname, '../../out/backend/index.js'));

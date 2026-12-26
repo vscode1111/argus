@@ -21,10 +21,11 @@ test('Hub notification HTTP and registration wire use the exact company session'
   const scratch = path.resolve(__dirname, '../tmp');
   fs.mkdirSync(scratch, { recursive: true });
   const dir = fs.mkdtempSync(path.join(scratch, 'super-notify-'));
+  require('./fixtures/runtime-home.cjs')(dir);
   let dispose = () => {};
-  t.after(() => {
+  t.after(async () => {
     try { dispose(); }
-    finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    finally { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
   });
   const config = path.join(dir, 'settings.json');
   fs.writeFileSync(config, JSON.stringify({ defaultProvider: 'claude', watchdogEnabled: false, errorRetryEnabled: false }));
@@ -375,6 +376,7 @@ test('Hub notification HTTP and registration wire use the exact company session'
     const accepted = await post(batch(company));
     assert.deepEqual(await accepted.json(), { sessionId: session.id, queued: true });
     const childSource = `
+      require('./e2e/fixtures/runtime-home.cjs')(require('node:path').dirname(process.env.ARGUS_GRAPH_DB));
       require('./e2e/fixtures/delivery-spawn.cjs');
       const { SuperInbox } = require('./out/backend/superInbox');
       const admit = SuperInbox.prototype.admit;

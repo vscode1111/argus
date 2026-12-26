@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import { WebSocket } from 'ws';
+import { daemonEnv } from './daemonHelpers';
 
 test('the development server still answers after its output readers disconnect', { tag: ['@shared'] }, async () => {
   const reservation = net.createServer();
@@ -21,7 +22,7 @@ test('the development server still answers after its output readers disconnect',
     });
   `], {
     cwd: root,
-    env: { ...process.env, ARGUS_SERVER_PORT: String(port), ARGUS_USAGE_POLL: '0' },
+    env: daemonEnv({ ARGUS_SERVER_PORT: String(port), ARGUS_USAGE_POLL: '0' }),
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
   });
