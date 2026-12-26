@@ -1,7 +1,7 @@
 import { nativeClaudeSessionId } from '../../shared/sessionId';
 import { statSync } from 'fs';
 import * as path from 'path';
-import { requireWritableInput, stageInputEvents } from './nativeInput';
+import { reportRetryMessage, requireWritableInput, stageInputEvents, unpublishedReportRetries } from './nativeInput';
 import { AdmissionCancelled } from './types';
 import { spawn } from 'child_process';
 import { agentEnvironment } from '../agentEnvironment';
@@ -66,7 +66,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
     // after the frame's commit, so a refusal leaves the question and the retry slot as they were.
     if (hub && !approvalNotice) hub.gate.check('inject');
     const injectEffects = () => {
-      s.lastMessage = { text, images, mode: msg.mode };
+      s.lastMessage = reportRetryMessage(msg, { text, images, mode: msg.mode });
       s.lastInputMode = msg.mode;
       // A question still open in this process blocks the CLI, so the message would never be
       // read. Writing instead of choosing is an answer of its own: decline the question and
@@ -135,9 +135,10 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
   }
 
   hub?.gate.check('start');
-  if (!msg._silent && !beforeSubmit) {
+  const publishMessage = () => {
     s.broadcast(JSON.stringify({ type: 'message', message: { id: String(Date.now()), role: 'user', content: text, images } }));
-  }
+  };
+  if (!msg._silent && !beforeSubmit && !local?.consume) publishMessage();
 
   const isPlan = msg.mode === 'plan';
   const tools = isPlan ? ALLOWED_TOOLS.filter(t => !PLAN_BLOCKED_TOOLS.includes(t)) : ALLOWED_TOOLS;
@@ -181,8 +182,10 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
     args.push('--resume', nativeClaudeSessionId(s.sessionId));
   }
 
+  const retryMessage = beforeSubmit ? null : reportRetryMessage(msg, { text, images, mode: msg.mode });
   if (!msg._silent) {
-    s.lastMessage = beforeSubmit ? null : { text, images, mode: msg.mode };
+    s.lastMessage = retryMessage;
+    if (local?.consume && retryMessage) unpublishedReportRetries.add(retryMessage);
     s.lastInputMode = msg.mode;
     s.watchdog.state.autoRetryCount = 0;
   }
@@ -271,9 +274,10 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
     s.pendingBgTasks.clear();
     broadcastBgTasks(s);
   }
-  if (!msg._askResume && !beforeSubmit) {
+  const publishThinking = () => {
     s.broadcast(JSON.stringify({ type: 'thinking_start', reused: canReuse }));
-  }
+  };
+  if (!msg._askResume && !beforeSubmit && !local?.consume) publishThinking();
   s.watchdog.state.lastEventTime = Date.now();
   s.watchdog.state.active = true;
 
@@ -311,8 +315,8 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
   }
   if (beforeSubmit) {
     const publish = stageInputEvents(s, () => {
-      s.broadcast(JSON.stringify({ type: 'message', message: { id: String(Date.now()), role: 'user', content: text, images } }));
-      s.broadcast(JSON.stringify({ type: 'thinking_start', reused: canReuse }));
+      publishMessage();
+      publishThinking();
     });
     let input: ReturnType<typeof requireWritableInput>;
     try {
@@ -341,6 +345,8 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
       }
     }
     (localInput ?? proc.stdin!).write(frame);
+    if (retryMessage && unpublishedReportRetries.delete(retryMessage)) publishMessage();
+    if (local?.consume && !msg._askResume) publishThinking();
   }
   if (hub) awaitClaudeTurnEnd(s, proc, hub.gate);
 }

@@ -6,7 +6,7 @@ import type { SessionState } from '../sessionState';
 import { createCodexSessionMetaReader, type ReplayMessage } from '../sessions';
 import type { RateLimitInfo } from '../accountUsage';
 import { AppServerRpc, ProviderRequestError, object, array, string, type JsonObject } from './rpc';
-import { stageInputEvents } from './nativeInput';
+import { reportRetryMessage, stageInputEvents } from './nativeInput';
 import { records, sessionRecord, saveSession, forgetSession, sameWorkspace, physicalWorkspaceIdentity } from './store';
 import type { ProviderInteraction, ProviderModel, ProviderSelection } from '../../shared/provider';
 import { readConfig } from '../config';
@@ -624,7 +624,8 @@ export class CodexSession implements AgentSession {
     this.lastUsageOutputTotal = undefined;
     this.state.liveInputTokens = 0; this.state.completedOutputTokens = 0; this.state.liveOutputChars = 0;
     if (!admission?.relaySessionId) {
-      this.state.lastMessage = admission?.inboxOnly || admission?.approvalNotice ? null : { text: input.text || '', images: input.images, mode: input.mode };
+      this.state.lastMessage = admission?.inboxOnly || admission?.approvalNotice ? null
+        : reportRetryMessage(input, { text: input.text || '', images: input.images, mode: input.mode });
       this.state.lastInputMode = input.mode;
     }
     if (!admission && !hubGate) this.announceInput(input);

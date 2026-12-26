@@ -1110,7 +1110,181 @@ for (const failure of ['Codex closed input', 'Codex unavailable final graph', 'C
           return !!announced;
         }, 'report thinking_start');
         assert.equal(announced.notificationOrigin, 'graph');
+      } else if (retry) {
+        const published = () => claude.ws.seen.slice(eventMark).filter(frame =>
+          frame.type === 'message' && frame.message?.role === 'user' && frame.message.content === candidate).length;
+        await request(claude.ws, { type: 'getSessionControl' }, 'sessionControl');
+        assert.equal(published(), 1, 'the first successful submission publishes the report');
+        send(claude.ws, { type: 'retry' });
+        await until(() => texts().length === baselineInitial + 2, 'already-published Retry wrote the report');
+        await finish();
+        await request(claude.ws, { type: 'getSessionControl' }, 'sessionControl');
+        assert.equal(published(), 1, 'a repeat submission stays silent');
       }
+    });
+  }
+}
+
+for (const duringPreparation of ['child completion', 'unchanged question', 'failed validation']) {
+  test(`SP-A5 consumed question report handles ${duringPreparation}`, async t => {
+    const parentWs = await panel('inventory-parent');
+    const parent = await firstTurn(parentWs, 'Prepare the inventory audit');
+    await complete(parent);
+    const childWs = await panel('inventory-child');
+    const child = await firstTurn(childWs, 'Count receiving stock');
+    enableUnbound(parent.state.sessionId);
+    const fixture = retryGuardDelivery(t, parent.state, true, child.state);
+    const broadcast = child.state.broadcast;
+    child.state.broadcast = frame => { broadcast(frame); fixture.delivery.observe(child.state, JSON.parse(frame)); };
+    t.after(() => { child.state.broadcast = broadcast; });
+
+    const questionId = 'receiving-section';
+    child.receive('item/completed', { threadId: child.threadId, turnId: child.activeTurnId,
+      item: { type: 'agentMessage', id: questionId, text: 'Which section?', delivery: 'async',
+        questions: [{ title: 'Section', options: ['Stock', 'Orders'] }] } });
+    assert.equal(child.state.interaction?.id, questionId);
+    const entered = deferred(), resume = deferred();
+    const validate = parent.validate;
+    parent.validate = async () => {
+      entered.resolve();
+      await resume.promise;
+      if (duringPreparation === 'failed validation') throw Error('Fixture validation refused');
+    };
+    const mark = calls.length, wireMark = parentWs.seen.length;
+    const starts = () => calls.slice(mark).filter(frame => frame.method === 'turn/start' && frame.input.threadId === parent.threadId);
+    const pending = fixture.flush();
+    try {
+      await Promise.race([entered.promise, pending.then(() => assert.fail('Report did not enter validation'))]);
+      assert.equal(fixture.delivery.stats().reports, 0);
+      assert.equal(starts().length, 0);
+      if (duringPreparation === 'child completion') await complete(child);
+    } finally {
+      resume.resolve();
+      await pending;
+      parent.validate = validate;
+    }
+    if (runtimeOf(parent.state)?.busy) await complete(runtimeOf(parent.state));
+    if (duringPreparation === 'failed validation') {
+      await fixture.flush();
+      assert.equal(starts().length, 0);
+      await complete(child);
+    }
+    await fixture.flush();
+    if (runtimeOf(parent.state)?.busy) await complete(runtimeOf(parent.state));
+    await request(parentWs, { type: 'getSessionControl' }, 'sessionControl');
+    const published = parentWs.seen.slice(wireMark).filter(frame => frame.type === 'message' && frame.message?.role === 'user');
+    assert.deepEqual([starts().length, published.length], [1, 1]);
+    const text = starts()[0].input.input[0].text;
+    assert.equal(text.includes('question pending'), duringPreparation !== 'failed validation');
+    assert.equal(text.includes('turn ended'), duringPreparation !== 'unchanged question');
+    assert.equal(child.state.interaction?.id, questionId);
+    const reverse = fixture.graph.snapshot().edges[0].reverse;
+    assert.deepEqual([reverse.awaitingReply, reverse.questionId],
+      duringPreparation === 'failed validation' ? [false, undefined] : [true, questionId]);
+    assert.equal(fixture.delivery.stats().reports, 0);
+    if (duringPreparation === 'unchanged question') await complete(child);
+  });
+}
+
+for (const provider of ['codex', 'claude']) {
+  for (const scenario of ['Retry', 'error', 'tool failure', 'question first', 'tool first',
+    ...(provider === 'claude' ? ['publication'] : [])]) {
+    test(`SP-A5 correction: ${provider} replacement preserves ${scenario}`, async t => {
+      const child = await firstTurn(await panel('receiving-child'), 'Count receiving stock');
+      const claude = provider === 'claude' ? await retryGuardClaude(t) : undefined;
+      const ws = claude?.ws ?? await panel('receiving-parent');
+      const parent = claude ? undefined : await firstTurn(ws, 'Prepare an inventory audit');
+      if (parent) {
+        await complete(parent);
+        enableUnbound(parent.state.sessionId);
+      }
+      await reply(ws, frame => frame.type === 'message' && frame.message?.role === 'user' &&
+        frame.message?.content === (claude ? 'Completed stock audit' : 'Prepare an inventory audit'), 'initial parent input published');
+      const state = claude?.state ?? parent.state;
+      const fixture = retryGuardDelivery(t, state, true, child.state);
+      const { graph, delivery } = fixture;
+      const from = state.sessionId, to = child.state.sessionId;
+      const parallel = scenario.endsWith(' first');
+      const milestone = parallel || scenario === 'tool failure';
+      let questionEdge = 'delegates';
+      if (parallel) {
+        graph.link(from, to, 'reviews');
+        const questionFirst = scenario === 'question first';
+        questionEdge = delivery.graph.edges[questionFirst ? 0 : 1].kind;
+        for (const { kind } of delivery.graph.edges) {
+          const questions = kind === questionEdge;
+          graph.configurePush(from, to, kind, { questions, errors: false, turnEnd: !questions,
+            milestones: questions ? [] : ['tool-failure'] }, graph.snapshot().storeRevision);
+        }
+        assert.deepEqual(delivery.graph.edges.map(edge => [edge.push.questions, edge.push.turnEnd]),
+          [[questionFirst, !questionFirst], [!questionFirst, questionFirst]]);
+      } else if (milestone) {
+        graph.configurePush(from, to, 'delegates', { questions: true, errors: true, turnEnd: true,
+          milestones: ['tool-failure'] }, graph.snapshot().storeRevision);
+      }
+      const broadcast = child.state.broadcast;
+      child.state.broadcast = frame => { broadcast(frame); delivery.observe(child.state, JSON.parse(frame)); };
+      t.after(() => { child.state.broadcast = broadcast; });
+      const receive = (method, fields) => child.receive(method, { threadId: child.threadId, turnId: child.activeTurnId, ...fields });
+      if (milestone) receive('item/completed', { item: { type: 'commandExecution', id: 'receiving-check', status: 'failed' } });
+      if (scenario === 'error') child.state.broadcast(JSON.stringify({ type: 'error', text: 'Receiving check failed' }));
+      else receive('item/completed', { item: { type: 'agentMessage', id: 'receiving-section', text: 'Which section?',
+        delivery: 'async', questions: [{ title: 'Section', options: ['Stock', 'Orders'] }] } });
+
+      const wireMark = claude ? claude.fake.writes.length : calls.length, eventMark = ws.seen.length;
+      const inputs = () => claude
+        ? claude.fake.writes.slice(wireMark).map(frame => JSON.parse(frame)).filter(frame => frame.type === 'user')
+          .map(frame => frame.message.content.find(block => block.type === 'text').text)
+        : calls.slice(wireMark).filter(frame => frame.method === 'turn/start' && frame.input.threadId === parent.threadId)
+          .map(frame => frame.input.input[0].text);
+      const finish = async () => {
+        if (parent && runtimeOf(state)?.busy) await complete(runtimeOf(state));
+        if (claude && !state.cliDone) {
+          claude.fake.finish();
+          await until(() => state.cliDone, 'Claude report completed');
+        }
+      };
+      let invalidated = false;
+      const replace = () => {
+        if (invalidated) return;
+        invalidated = true;
+        assert.equal(delivery.stats().reports, 0);
+        assert.equal(inputs().length, 0);
+        receive('turn/completed', { turn: { id: child.activeTurnId, status: 'completed' } });
+      };
+      const { sendLog } = state, validate = parent?.validate;
+      if (parent) parent.validate = async () => { replace(); };
+      else state.sendLog = (level, message) => { sendLog(level, message); if (message.startsWith('stdin:')) replace(); };
+      try { await fixture.flush(); } finally {
+        state.sendLog = sendLog;
+        if (parent) parent.validate = validate;
+      }
+      assert.equal(invalidated, true);
+      assert.deepEqual(inputs(), []);
+      if (scenario === 'Retry') {
+        send(ws, { type: 'retry' });
+        await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+        await settle();
+        await finish();
+      }
+      await fixture.flush();
+      await finish();
+      await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+      const submissions = inputs();
+      assert.equal(submissions.length, 1, JSON.stringify(submissions));
+      const facts = submissions[0].split('. Details:')[0];
+      assert.equal(facts.includes('question pending'), scenario !== 'error');
+      assert.equal(facts.includes('error'), scenario === 'error');
+      assert.equal(facts.includes('tool failure'), milestone);
+      assert.match(facts, /turn ended/);
+      const published = ws.seen.slice(eventMark).filter(frame => frame.type === 'message' && frame.message?.role === 'user');
+      assert.deepEqual(published.map(frame => frame.message.content), submissions);
+      if (scenario !== 'error') {
+        assert.equal(child.state.interaction?.id, 'receiving-section');
+        const reverse = graph.snapshot().edges.find(edge => edge.kind === questionEdge).reverse;
+        assert.deepEqual([reverse?.awaitingReply, reverse?.questionId], [true, 'receiving-section']);
+      }
+      assert.equal(delivery.stats().reports, 0);
     });
   }
 }
