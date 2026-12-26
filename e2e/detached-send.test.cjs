@@ -912,8 +912,10 @@ test('S3a round 1: the real controller refuses fresh setup and the pilot command
   assert.deepEqual((await request(parent, { type: 'getIdleQueue', ...scope })).entries, []);
   const plain = { company: 'inventory', goal: 'parallel' };
   const data = { ...before.data, workers: {} };
-  assert.equal((await request(parent, { type: 'updateAgentScope', ...plain, expectedRevision: 0, data })).ok, true);
+  // Unlike the base, caller identity now fences a pilot session even for an unrelated company.
+  assert.equal((await request(parent, { type: 'updateAgentScope', ...plain, expectedRevision: 0, data })).error?.code, 'hub_s3b_only');
   const ordinary = await server.connect();
+  assert.equal((await request(ordinary, { type: 'updateAgentScope', ...plain, expectedRevision: 0, data })).ok, true);
   const plainParent = await server.connect();
   plainParent.send({ type: 'configureSession', providerId: 'codex', model: 'inventory-model', effort: 'low' });
   await plainParent.wait(frame => frame.type === 'sessionConfigured');
@@ -1348,6 +1350,81 @@ test('A1 replays only the original immutable launch metadata without a second na
   }
   assert.equal(server.spawns.filter(frame => frame.type === 'nativeStart').length, before);
 });
+
+for (const action of ['replay', 'recordCorrection']) test(`SP-S6 correction: review slot ${action} checks its stored pilot worker`, async t => {
+  const setup = await fixture(t, true, undefined, false, 'claude', undefined, true);
+  const { server, request, parent } = setup;
+  const slots = reviewSlotsFixture(setup);
+  assert.equal((await slots.enable()).ok, true);
+  const reviewer = await slots.reviewer('review-ledger', 'Ledger');
+  assert.equal((await reviewer.reserve()).ok, true);
+  assert.equal((await reviewer.prepare((await slots.read()).revision)).pending, true);
+  const id = await reviewer.start();
+  const { HubInterlockStore } = require('../out/backend/hubInterlockStore');
+  const authority = new HubInterlockStore(path.join(server.dir, 'interlock.sqlite'));
+  authority.beginTransition(id, 'adopt', 'slot-pilot', 'scub111g');
+  authority.resolveTransition(id, 'slot-pilot', 'commit', { bindingGeneration: 1 });
+  authority.setCompanyMode('scub111g', 'hub', 1);
+  const before = await slots.read();
+  const writes = server.spawns.filter(frame => frame.type === 'nativeStart').length;
+  const result = action === 'replay' ? await reviewer.reserve(await server.connect())
+    : await request(parent, { ...slots.scope, type: 'recordCorrection', agentToken: slots.token,
+      deliverable: 'inventory', correctionId: 'inventory-fix' });
+  assert.equal(result.error?.code, 'hub_s3b_only', JSON.stringify(result));
+  assert.deepEqual(await slots.read(), before);
+  assert.equal(server.spawns.filter(frame => frame.type === 'nativeStart').length, writes);
+});
+
+for (const scenario of ['activation', 'retained release', 'explicit cleanup', 'disconnect cleanup', 'ordinary cleanup']) {
+  test(`SP-S6 delayed review slot handles ${scenario}`, async t => {
+    const setup = await fixture(t, true, undefined, false, 'claude', undefined, true, undefined, 'scub111g');
+    const { server, request, operation } = setup;
+    const slots = reviewSlotsFixture(setup);
+    const { HubInterlockStore } = require('../out/backend/hubInterlockStore');
+    const authority = new HubInterlockStore(path.join(server.dir, 'interlock.sqlite'));
+    if (scenario !== 'activation') authority.setCompanyMode(slots.scope.company, 'hub', 1);
+    assert.equal((await slots.enable()).ok, true);
+    const slot = await slots.reviewer('review-delayed', 'Ledger');
+    assert.equal((await slot.reserve()).ok, true);
+    const revision = (await slots.read()).revision;
+    assert.equal((await slot.prepare(revision)).pending, true);
+    const prepared = await slots.read();
+    const writes = () => server.spawns.filter(frame => frame.type === 'nativeStart').length;
+    const before = writes();
+    const sibling = operation.sessionId, company = slots.scope.company;
+    const replay = scenario === 'activation' || scenario === 'retained release';
+    if (scenario !== 'ordinary cleanup') {
+      authority.beginTransition(sibling, 'adopt', 'adopt-sibling', company);
+      authority.resolveTransition(sibling, 'adopt-sibling', 'commit', { bindingGeneration: 1,
+        ...(scenario !== 'activation' && { node: { role: 'work', nodeKey: 'receiving', workspace: server.dir,
+          parent: 'super', team: replay ? 'inventory-pilot' : slots.scope.goal } }) });
+      if (scenario === 'activation') authority.setCompanyMode(company, 'hub', 2);
+      if (scenario === 'retained release') {
+        authority.beginTransition(sibling, 'release', 'release-sibling', company);
+        assert.equal(authority.identity(sibling).state, 'pending');
+      }
+      assert.equal((await slot.reserve(await server.connect())).error?.code, 'hub_s3b_only');
+    }
+    if (replay) {
+      assert.equal((await slot.link(revision)).error?.code, 'hub_s3b_only');
+      assert.deepEqual(await slots.read(), prepared);
+    } else {
+      if (scenario === 'disconnect cleanup') {
+        await new Promise(resolve => { slot.socket.ws.once('close', resolve); slot.socket.ws.close(); });
+      } else assert.equal((await request(slot.socket, { type: 'releaseAgentTurn' })).ok, true);
+      const after = await slots.read();
+      if (scenario === 'ordinary cleanup') {
+        assert.equal(after.data.workers[slot.claim.key], undefined);
+        assert.equal(after.revision, prepared.revision + 1);
+      } else assert.deepEqual(after, prepared);
+      if (scenario !== 'ordinary cleanup') {
+        authority.setCompanyMode(company, 'legacy', 3);
+        assert.equal((await slot.reserve(await server.connect())).error?.code, 'graph_worker_claim_needs_reconciliation');
+      }
+    }
+    assert.equal(writes(), before);
+  });
+}
 
 test('A1 shared controller negotiates expansion, runs and resumes exact reviewer keys', async t => {
   const controller = process.env.ARGUS_TEST_CONTROLLER ||
@@ -3127,6 +3204,26 @@ test('A3 review queue status reveals only the current direct supervisor metadata
   const owner = server.spawns.find(f => f.type === 'identity' && f.agentToken === operation.agentToken).id;
   assert.ok((await request(parent, { type: 'unlinkAgents', parent: owner, child: operation.sessionId, kind: 'delegates' })).ok);
   assert.deepEqual((await request(parent, status)).entries, []);
+});
+
+test('SP-S6 an existing ordinary goal queue remains readable during the company pilot', async t => {
+  const { server, parent, client, operation, request } = await fixture(t, true, undefined, false, 'claude', undefined, true, undefined, 'scub111g');
+  await beginStreaming(client, 'Hold inventory');
+  const queued = await request(parent, { ...operation, type: 'sendWhenIdle', text: 'Inspect receiving stock' });
+  assert.equal(queued.receipt?.status, 'queued');
+  const { HubInterlockStore } = require('../out/backend/hubInterlockStore');
+  const store = new HubInterlockStore(path.join(server.dir, 'interlock.sqlite'));
+  const id = 'codex:bound-pilot-stock';
+  store.recordFirst(id, 'plain');
+  store.beginTransition(id, 'adopt', 'bind-stock', 'scub111g');
+  store.resolveTransition(id, 'bind-stock', 'commit', { bindingGeneration: 1, node: {
+    team: 'pilot-stock', nodeKey: 'worker', role: 'work', workspace: server.dir, parent: 'super',
+  } });
+  store.setCompanyMode('scub111g', 'hub', 1);
+  const fields = { type: 'getIdleQueue', company: 'scub111g', agentToken: operation.agentToken };
+  assert.deepEqual((await request(parent, { ...fields, goal: 'pilot-stock' })).entries, []);
+  const visible = await request(parent, { ...fields, goal: operation.goal });
+  assert.deepEqual(visible.entries?.map(entry => entry.operationId), [operation.operationId]);
 });
 
 async function fiveQueueTargets(t) {

@@ -302,11 +302,12 @@ export class AgentGraph {
     }
   }
   putNodes(nodes: unknown[]): void { this.write(graph => this.nodes(graph, nodes)); }
-  registerSuper(company: string, id: string, providerId: string, workspace: string): void {
+  registerSuper(company: string, id: string, providerId: string, workspace: string, checkIncumbent?: (id: string | undefined) => void): void {
     name(company); id = sessionId(id);
     this.write((graph, db) => {
       const node = graph.nodes.find(candidate => candidate.id === id);
       const registration = this.superRegistrations(db).find(row => row.company === company);
+      checkIncumbent?.(registration?.sessionId);
       const registered = registration?.sessionId === id;
       if (!node || (!registered && !!db.prepare('SELECT 1 FROM graph_transfer_enrollment WHERE sessionId=?').get(id)) ||
         (node.role !== 'orchestrator' && !registered) ||
@@ -623,11 +624,12 @@ export class AgentGraph {
       return this.scope(graph, db, company, goal, { ...scope.data, workers: { ...scope.data.workers, [key]: binding } }, scope.revision);
     });
   }
-  releaseUnusedWorkerSlot(company: string, goal: string, key: string, claim: WorkerBinding): void {
+  releaseUnusedWorkerSlot(company: string, goal: string, key: string, claim: WorkerBinding, check?: (graph: StoredGraph) => void): void {
     this.write((graph, db) => {
       const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
       if (!ownsDetachedStore(this.file) || scope?.data?.reviewSlots !== 2 || !claim.slotClaimId ||
           JSON.stringify(scope.data.workers[key]) !== JSON.stringify(claim)) return;
+      check?.(graph);
       const workers = { ...scope.data.workers };
       delete workers[key];
       this.scope(graph, db, company, goal, { ...scope.data, workers }, scope.revision);
