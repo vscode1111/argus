@@ -87,7 +87,7 @@ let pilotOwner: JournalOwner | undefined;
 export function preserveRecoveredReceipt(graph: AgentGraph, receipt: Receipt, record: JournalRecord, context: LegacyRecovery): void {
   const receipts = detachedReceipts(graph.file);
   if (!receipts) throw Error('detached_owner_unavailable');
-  receipts.preserveHubReceipt(receipt, record.identityKey, context.binding, context.revision, context.digest);
+  receipts.preserveHubReceipt(receipt, record.identityKey, context.binding, context.revision, context.digest, record.state === 'acknowledged');
 }
 
 async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, init: Init, reserved: Reserved) {
@@ -120,7 +120,7 @@ async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, in
     if (latest.identity !== selected.identity) throw new AdapterError('detached_binding_changed');
     receipts.preserveHubReceipt(receipt, sessionId, selected.identity, selected.revision, digest);
   };
-  if (msg.type === 'getDetachedReceipt') return response(await adapter.getDetachedReceipt(msg, preserve));
+  if (msg.type === 'getDetachedReceipt') return response(await adapter.getDetachedReceipt(msg, preserve, receipts.lookup.bind(receipts)));
   const validate = (target: ManagedNode) => {
     let current: Authority;
     try { current = authority(); }

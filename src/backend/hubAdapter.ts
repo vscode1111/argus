@@ -89,9 +89,10 @@ interface GraphView { storeId: string; company: string; supers: { key: string; s
 /** The Hub's disposition for a key it already holds, in the receipt vocabulary. */
 export function receiptOfDisposition(operationId: string, disposition: { state: string; nativeTurn?: string; outcome?: string }): Receipt {
   const base = { operationId, ...(disposition.nativeTurn && { turnId: disposition.nativeTurn }) };
+  const outcome = disposition.outcome === OWNER_LOST ? 'interrupted' : disposition.outcome;
   switch (disposition.state) {
     case 'admitted': return { ...base, status: disposition.nativeTurn ? 'admitted' : 'dispatch-unknown' };
-    case 'terminal': return disposition.nativeTurn ? { ...base, status: 'terminal', ...(disposition.outcome && { outcome: disposition.outcome }) }
+    case 'terminal': return disposition.nativeTurn ? { ...base, status: 'terminal', ...(outcome && { outcome }) }
       : { ...base, status: 'dispatch-unknown' };
     case 'abandoned': return { ...base, status: 'refused', outcome: disposition.outcome ?? 'abandoned' };
     default: return { ...base, status: 'dispatch-unknown' };
@@ -221,6 +222,7 @@ export class HubAdapter {
     };
     for (const record of store.unsettled(company)) {
       const { opKey } = record;
+      const repair = record.state === 'acknowledged' && record.outcome === OWNER_LOST;
       if (opKey === exclude) continue;
       if (record.state === 'admitted' && store.isSupervised(opKey)) {
         if (record.identityKey === target) throw new AdapterError('hub_dispatch_pending');
@@ -231,7 +233,16 @@ export class HubAdapter {
       if (record.state === 'reserved' && !existing) throw new AdapterError('hub_dispatch_pending');
       let disposition: HubDisposition;
       try { disposition = await withTimeout(hub.lookup(opKey), timeout); }
-      catch { throw new AdapterError('hub_unavailable'); }
+      catch { if (repair) continue; throw new AdapterError('hub_unavailable'); }
+      if (repair) {
+        const context = store.legacyRecovery(opKey), { state, nativeTurn, outcome } = disposition;
+        if (disposition.operationKey === opKey && state === 'terminal' && nativeTurn && outcome && (!record.nativeTurn || record.nativeTurn === nativeTurn)
+          && preserve && context && operationKeyOf(context.operationId) === opKey) try {
+          preserve(receiptOfDisposition(context.operationId, disposition), record, context);
+          store.acknowledge(opKey, { nativeTurn, outcome });
+        } catch { /* Keep the legacy fence when settlement cannot be verified. */ }
+        continue;
+      }
       if (disposition.operationKey !== opKey) throw new AdapterError('hub_dispatch_pending');
       const { state, nativeTurn, outcome, version } = disposition;
       existing = store.existingDisposition(opKey) ?? existing;
@@ -261,7 +272,8 @@ export class HubAdapter {
       if (current?.state === 'abandoned' || current?.state === 'terminal') {
         // A row finished locally as owner_lost may meet a Hub that already holds the real terminal fact for that turn.
         const lostAgreed = current.state === 'terminal' && current.outcome === OWNER_LOST && state === 'terminal'
-          && (!current.nativeTurn || current.nativeTurn === nativeTurn);
+          && (!nativeTurn || !!outcome) && (!current.nativeTurn || current.nativeTurn === nativeTurn);
+        let recovered = lostAgreed && nativeTurn && outcome ? { nativeTurn, outcome } : undefined;
         if (state === 'terminal' && !lostAgreed
           && (current.state !== 'terminal' || current.nativeTurn !== nativeTurn || current.outcome !== outcome)) {
           throw new AdapterError('hub_dispatch_pending');
@@ -276,15 +288,17 @@ export class HubAdapter {
         }
         // The detached ledger keeps the lost send open and fences its worker; a proven native turn settles it too.
         // Without a native turn the write is unproven and the fence stays (receipt dispatch-unknown).
-        const context = current.state === 'terminal' && current.outcome === OWNER_LOST && preserve ? store.legacyRecovery(opKey) : undefined;
+        const context = current.outcome === OWNER_LOST ? store.legacyRecovery(opKey) : undefined;
         if (context) {
-          const settled = lostAgreed ? receiptOfDisposition(context.operationId, { state, nativeTurn, outcome })
+          const settled = recovered ? receiptOfDisposition(context.operationId, { state, ...recovered })
             : receiptOf(context.operationId, current);
           if (settled.status === 'terminal') {
-            try { preserve!(settled, current, context); } catch { throw new AdapterError('hub_dispatch_pending'); }
+            if (!preserve) throw new AdapterError('hub_dispatch_pending');
+            try { preserve(settled, current, context); } catch { throw new AdapterError('hub_dispatch_pending'); }
+            recovered ??= { nativeTurn: settled.turnId!, outcome: OWNER_LOST };
           }
         }
-        try { store.acknowledge(opKey); } catch (error) { if (store.journal(opKey)?.state !== 'acknowledged') throw error; }
+        try { store.acknowledge(opKey, recovered); } catch (error) { if (store.journal(opKey)?.state !== 'acknowledged') throw error; }
       } else if (current?.state !== 'acknowledged') {
         throw new AdapterError('hub_dispatch_pending');
       }
@@ -474,7 +488,8 @@ export class HubAdapter {
    * committed or authorized a key that has no local intent, so the key is abandoned, once. A Hub that cannot be
    * reached leaves the row unknown.
    */
-  async getDetachedReceipt(msg: Record<string, unknown>, preserve?: DetachedExecution['preserveReceipt']): Promise<Receipt> {
+  async getDetachedReceipt(msg: Record<string, unknown>, preserve?: DetachedExecution['preserveReceipt'],
+    read?: import('./detachedReceipt').DetachedReceipts['lookup']): Promise<Receipt> {
     const { operationId, sessionId } = this.checkFields(msg, true);
     this.authorize(msg, sessionId);
     const opKey = operationKeyOf(operationId);
@@ -491,14 +506,31 @@ export class HubAdapter {
       return this.preserve(opKey, operationId, preserve);
     }
     if (record.state === 'terminal') {
-      // The receipt is already durable locally. A matching Hub terminal fact also proves
-      // that the report was accepted even if its acknowledgement was lost.
+      let receipt = receiptOf(operationId, record);
+      const context = this.deps.store.legacyRecovery(opKey);
+      if (record.outcome === OWNER_LOST && context) try {
+        const saved = read?.(context.operationId, context.binding, context.digest);
+        if (saved?.operationId === operationId && saved.sessionId === sessionId && saved.status === 'terminal'
+          && saved.turnId && saved.outcome && (!record.nativeTurn || record.nativeTurn === saved.turnId))
+          receipt = { operationId, status: 'terminal', turnId: saved.turnId, outcome: saved.outcome };
+      } catch { /* The journal receipt remains when the ledger cannot be read. */ }
       try {
         const remote = await this.withTimeout(this.deps.hub.lookup(opKey));
-        if (remote.operationKey === opKey && remote.state === 'terminal' && remote.nativeTurn === record.nativeTurn
-          && remote.outcome === record.outcome && (remote.version ?? 0) >= record.version) this.deps.store.acknowledge(opKey);
+        if (remote.operationKey !== opKey || remote.state !== 'terminal') return receipt;
+        const recovered = record.outcome === OWNER_LOST && remote.nativeTurn && remote.outcome
+          && (!record.nativeTurn || remote.nativeTurn === record.nativeTurn)
+          ? { nativeTurn: remote.nativeTurn, outcome: remote.outcome } : undefined;
+        if (!recovered && (record.outcome === OWNER_LOST || remote.nativeTurn !== record.nativeTurn
+          || remote.outcome !== record.outcome || (remote.version ?? 0) < record.version)) return receipt;
+        if (context) {
+          const settled = receiptOfDisposition(operationId, remote);
+          if (!preserve || settled.status !== 'terminal') return receipt;
+          preserve(settled, context.digest);
+          receipt = settled;
+        } else if (recovered) return receipt;
+        this.deps.store.acknowledge(opKey, recovered);
       } catch { /* Release stays fenced unless another caller has already settled it. */ }
-      return receiptOf(operationId, record);
+      return receipt;
     }
     if (record.state !== 'unknown') return receiptOf(operationId, record);
     let disposition: HubDisposition;

@@ -22,6 +22,10 @@ interface Row {
   hub_receipt?: string | null;
 }
 
+function readHubReceipt(stored: string): Receipt {
+  return JSON.parse(stored, (key, value) => key === 'outcome' && value === 'owner_lost' ? 'interrupted' : value);
+}
+
 export interface IdleRequest {
   operation: string; session: string; company: string; goal: string; key: string;
   owner: string; stop: number; expires: number; text: string; revision: number;
@@ -208,17 +212,21 @@ export class DetachedReceipts {
       ON CONFLICT(operation) DO NOTHING`).run(operation, session, binding, digest, revision, incarnation).changes === 1);
   }
 
-  preserveHubReceipt(receipt: Receipt, session: string, binding: string, revision: number, digest?: string): void {
+  preserveHubReceipt(receipt: Receipt, session: string, binding: string, revision: number, digest?: string, existingOnly = false): void {
     this.database(db => {
       db.exec('BEGIN IMMEDIATE');
       try {
-        if (this.isOwnerSettled(db, receipt.operationId)) throw Error('receipt_hub_conflict');
+        const ownerSettled = this.isOwnerSettled(db, receipt.operationId);
+        if (ownerSettled && receipt.status !== 'terminal') return db.exec('COMMIT');
         if (!(db.prepare('PRAGMA table_info(detached_send_v1)').all() as { name: string }[]).some(c => c.name === 'hub_receipt')) {
           db.exec('ALTER TABLE detached_send_v1 ADD COLUMN hub_receipt TEXT');
         }
         const row = db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(receipt.operationId) as Row | undefined;
-        if (row && (row.session !== session || row.binding !== binding || digest && row.digest !== digest
-          || row.native && row.native !== receipt.turnId || row.status === 'terminal' && receipt.status !== 'terminal')) {
+        const previousOutcome = row?.hub_receipt ? readHubReceipt(row.hub_receipt).outcome : row?.outcome;
+        if (existingOnly && (!row || !digest) || row && (row.session !== session || row.binding !== binding || digest && row.digest !== digest
+          || row.native && row.native !== receipt.turnId
+          || row.status === 'terminal' && (receipt.status !== 'terminal'
+            || (!ownerSettled || row.hub_receipt) && receipt.outcome !== previousOutcome))) {
           throw Error('receipt_hub_conflict');
         }
         const status = receipt.status === 'terminal' || receipt.status === 'admitted' ? receipt.status : 'dispatch-unknown';
@@ -238,9 +246,10 @@ export class DetachedReceipts {
       const row = db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(operation) as Row | undefined;
       if (!row || row.binding !== binding) throw Error('receipt_unavailable');
       if (digest !== undefined && row.digest !== digest) throw Error('receipt_payload_conflict');
-      if (row.status === 'terminal' && this.isOwnerSettled(db, operation)) return this.settledReceipt(row);
-      if (row.hub_receipt) return { version: 1, sessionId: row.session, ...JSON.parse(row.hub_receipt) } as
+      if (row.hub_receipt) return { version: 1, sessionId: row.session,
+        ...(this.isOwnerSettled(db, operation) && this.settledReceipt(row)), ...readHubReceipt(row.hub_receipt) } as
         { version: number; sessionId: string; operationId: string; status: string; turnId?: string; outcome?: string };
+      if (row.status === 'terminal' && this.isOwnerSettled(db, operation)) return this.settledReceipt(row);
       const idle = this.idleEnabled
         ? db.prepare('SELECT state FROM detached_idle WHERE operation=?').get(operation) as { state: string } | undefined
         : undefined;
