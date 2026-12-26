@@ -494,6 +494,11 @@ export class HubInterlockStore {
     return this.database(db => (db.prepare(`${managedBindings} WHERE b.company=? ORDER BY b.team,b.node_key`)
       .all(key(company, 'company')) as ManagedRow[]).map(managedFromRow));
   }
+  /** Include bindings still held during a pending transition. */
+  companyBindings(company: string): { identityKey: string; team: string; role: string }[] {
+    return this.database(db => db.prepare('SELECT identity_key AS identityKey, team, role FROM hub_binding WHERE company=?')
+      .all(key(company, 'company')) as { identityKey: string; team: string; role: string }[]);
+  }
   companyTransitions(company: string): IdentityRecord[] {
     return this.database(db => (db.prepare("SELECT * FROM hub_identity WHERE company=? AND state IN ('pending','managed') ORDER BY key")
       .all(key(company, 'company')) as IdentityRow[]).map(identityFromRow));

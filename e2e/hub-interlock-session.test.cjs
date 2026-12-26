@@ -390,7 +390,268 @@ function fakeClaudeSpawn(t) {
 }
 
 const correctionMembership = new Set();
+const pilotCompany = 'scub111g';
+const pilotGoal = 'bound-inventory';
+const pilotWorker = 'codex:bound-inventory-worker';
+const pilotSuper = 'codex:bound-inventory-owner';
+const scopeData = { version: 1, goal: { title: 'Inventory', status: 'active', profile: 'normal',
+  profileRevision: 1, createdAt: 1, updatedAt: 1 }, workers: {}, reviewCycles: [] };
+
+function isolatedPilot(t, superMetadata = true) {
+  const authority = new HubInterlockStore(path.join(dir, `pilot-${randomUUID()}.sqlite`));
+  for (const [id, node] of [
+    [pilotSuper, { role: 'super', nodeKey: 'super', workspace: dir }],
+    [pilotWorker, { role: 'work', nodeKey: 'worker', team: pilotGoal, workspace: dir, parent: 'super' }],
+  ]) {
+    authority.recordFirst(id, 'plain');
+    authority.beginTransition(id, 'adopt', id, pilotCompany);
+    authority.resolveTransition(id, id, 'commit', { bindingGeneration: 1, ...(id !== pilotSuper || superMetadata ? { node } : {}) });
+  }
+  authority.setCompanyMode(pilotCompany, 'hub', 1);
+  installHubInterlockForTest(new HubInterlock({ store: authority, hub: hubDouble, pilotCompany }));
+  t.after(() => installHubInterlockForTest(interlock));
+  return authority;
+}
+
+test('SP-S6 baseline: a bound goal keeps the pilot refusals and empty reads', async t => {
+  isolatedPilot(t);
+  const ws = await panel('bound-goal');
+  const fields = { company: pilotCompany, goal: pilotGoal };
+  for (const type of ['registerAgentSuper', 'updateAgentScope', 'reserveAgentTurn', 'linkAgents', 'requestRelay']) {
+    const result = await request(ws, { type, ...fields, fresh: true }, 'agentGraph');
+    assert.deepEqual(result.error, { code: 'hub_s3b_only', message: 'This pilot command requires S3b' });
+  }
+  for (const [type, key] of [['getIdleQueue', 'entries'], ['filterLegacyAgentGoals', 'goals'], ['listArchivedAgentScopes', 'archived']]) {
+    const result = await request(ws, { type, ...fields, goals: [pilotGoal] }, 'agentGraph');
+    assert.deepEqual([result.ok, result[key]], [true, []]);
+  }
+});
+
+test('SP-S6 legacy goal registers, updates, reserves and writes the initial worker input', async t => {
+  const parent = await panel('ordinary-pilot-company-parent');
+  const runtime = await firstTurn(parent, 'Prepare receiving');
+  await complete(runtime);
+  isolatedPilot(t);
+  const { agentGraphService } = require(path.join(out, 'backend/agentGraphRequests'));
+  const graph = agentGraphService().store;
+  const id = runtime.state.sessionId;
+  const goal = 'ordinary-receiving', fields = { company: pilotCompany, goal };
+  graph.putNodes([{ id, ...fields, role: 'orchestrator', providerId: 'codex', workspace: dir, title: 'Receiving', createdAt: 1, updatedAt: 1 }]);
+  const registered = await request(parent, { ...fields, type: 'registerAgentSuper', agentToken: runtime.state.agentScopeToken }, 'agentGraph');
+  assert.deepEqual([registered.ok, registered.sessionId], [true, id]);
+  const agentToken = runtime.state.agentToken;
+  const scoped = await request(parent, { ...fields, type: 'updateAgentScope', agentToken,
+    data: { ...scopeData, orchestratorConfiguration: { sessionId: id } }, expectedRevision: 0 }, 'agentGraph');
+  assert.equal(scoped.ok, true, JSON.stringify(scoped));
+  const workerWs = await panel('ordinary-pilot-company-worker');
+  const worker = { role: 'work', providerId: 'claude', model: '', effort: '', workspace: dir,
+    title: 'Receiving', profile: 'normal', sessionId: null };
+  const target = { ...fields, key: 'worker', worker, agentToken };
+  const reserved = await request(workerWs, { ...target, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+  assert.equal(reserved.ok, true, JSON.stringify(reserved));
+  const { selection } = await request(workerWs, { type: 'getSessionControl' }, 'sessionControl');
+  if (selection.providerId !== 'claude' || selection.model !== '' || selection.effort !== '') {
+    const configured = await request(workerWs, { type: 'configureSession', agentToken, providerId: 'claude', model: '', effort: '' }, 'sessionConfigured');
+    assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
+  }
+  const linked = await request(workerWs, { ...target, type: 'linkAgents', child: null, parent: id, expectedRevision: scoped.scope.revision }, 'agentGraph');
+  assert.equal(linked.pending, true, JSON.stringify(linked));
+  const fake = fakeClaudeSpawn(t);
+  const before = admits.length;
+  send(workerWs, { type: 'send', agentToken, mode: 'edit', text: 'Count the receiving stock' });
+  await until(() => fake.writes.length === 1, 'legacy worker input');
+  const workerId = randomUUID();
+  fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: workerId }) + '\n'));
+  const registration = await reply(workerWs, f => f.type === 'agentRegistration', 'legacy worker registration');
+  assert.equal(registration.ok, true);
+  // This fixture checks the initial input, not the upstream report it would schedule.
+  graph.unlink(id, registration.sessionId, 'delegates');
+  fake.finish();
+  await reply(workerWs, f => f.type === 'done', 'legacy worker completion');
+  assert.equal(fake.writes.length, 1);
+  assert.equal(admits.length, before);
+});
+
+test('SP-S6 pilot sessions remain fenced from an unrelated goal and from other callers', async t => {
+  const parent = await panel('unrelated-pilot-company-goal');
+  const runtime = await firstTurn(parent, 'Prepare inventory');
+  await complete(runtime);
+  const actor = await panel('pilot-identity');
+  const pilot = await firstTurn(actor, 'Prepare pilot inventory');
+  await complete(pilot);
+  const authority = isolatedPilot(t);
+  authority.recordFirst(pilot.state.sessionId, 'plain');
+  authority.beginTransition(pilot.state.sessionId, 'adopt', 'pilot-caller', pilotCompany);
+  authority.resolveTransition(pilot.state.sessionId, 'pilot-caller', 'commit', { bindingGeneration: 1 });
+  const fields = { company: pilotCompany, goal: 'unrelated' };
+  const commands = [
+    { type: 'linkAgents', parent: runtime.state.sessionId, child: pilotWorker, kind: 'delegates' },
+    { type: 'requestRelay', sessionId: pilotWorker, agentToken: runtime.state.agentToken },
+    { type: 'reserveAgentTurn', sessionId: pilotWorker, key: 'worker', fresh: false },
+    { type: 'updateAgentScope', agentToken: pilot.state.agentToken, data: scopeData, expectedRevision: 0 },
+    { type: 'registerAgentSuper', agentToken: pilot.state.agentScopeToken },
+  ];
+  for (const command of commands) {
+    const result = await request(parent, { ...fields, ...command }, 'agentGraph');
+    assert.equal(result.error?.code, 'hub_s3b_only', JSON.stringify(result));
+  }
+  const result = await request(actor, { ...fields, type: 'updateAgentScope', data: scopeData, expectedRevision: 0 }, 'agentGraph');
+  assert.equal(result.error?.code, 'hub_s3b_only');
+});
+
+test('SP-S6 scoped reads expose legacy goals and archives and fail closed on unreadable bindings', async t => {
+  const authority = isolatedPilot(t);
+  const ws = await panel('pilot-scoped-reads');
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+  for (const goal of [pilotGoal, 'archived-receiving']) {
+    graph.updateScope(pilotCompany, goal, scopeData, 0);
+    graph.archiveScope(pilotCompany, goal, () => null);
+  }
+  const legacy = await request(ws, { type: 'filterLegacyAgentGoals', company: pilotCompany, goals: [pilotGoal, 'receiving'] }, 'agentGraph');
+  assert.deepEqual(legacy.goals, ['receiving']);
+  const archived = await request(ws, { type: 'listArchivedAgentScopes', company: pilotCompany }, 'agentGraph');
+  assert.deepEqual(archived.archived.map(scope => scope.goal), ['archived-receiving']);
+  t.mock.method(authority, 'companyBindings', () => { throw Error('Fixture store unreadable'); });
+  const refused = await request(ws, { type: 'updateAgentScope', company: pilotCompany, goal: 'receiving', data: scopeData, expectedRevision: 0 }, 'agentGraph');
+  assert.equal(refused.error?.code, 'hub_identity_unavailable');
+  assert.equal(graph.readScope(pilotCompany, 'receiving'), undefined);
+});
+
+for (const metadata of [true, false]) test(`SP-S6 an ordinary registration cannot replace the pilot super (node metadata ${metadata})`, async t => {
+  const parent = await panel('ordinary-super-replacement');
+  const runtime = await firstTurn(parent, 'Prepare receiving');
+  await complete(runtime);
+  isolatedPilot(t, metadata);
+  const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
+  const { handleAgentCommand } = require(path.join(out, 'backend/agentCommands'));
+  const graph = new AgentGraph(path.join(dir, `pilot-registration-${metadata}.sqlite`));
+  const id = runtime.state.sessionId;
+  graph.putNodes([pilotSuper, id].map(sessionId => ({ id: sessionId, company: pilotCompany, providerId: 'codex',
+    workspace: dir, role: 'orchestrator', goal: 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 })));
+  graph.registerSuper(pilotCompany, pilotSuper, 'codex', dir);
+  const frames = [];
+  const ws = { readyState: 1, send: raw => frames.push(JSON.parse(raw)) };
+  await handleAgentCommand(ws, { getClientState: () => runtime.state }, { type: 'registerAgentSuper',
+    requestId: 'ordinary-super', company: pilotCompany, goal: 'receiving', agentToken: runtime.state.agentScopeToken }, graph, () => {});
+  assert.equal(frames[0].error?.code, 'hub_s3b_only');
+  assert.equal(graph.isRegisteredSuper(pilotSuper), true);
+  assert.equal(graph.isRegisteredSuper(id), false);
+});
+
+test('SP-S6 an unrelated scope cannot name a pilot orchestrator or worker', async t => {
+  isolatedPilot(t);
+  const ws = await panel('pilot-scope-identities');
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+  const sends = admits.length;
+  const references = [
+    { orchestratorConfiguration: { sessionId: pilotSuper } },
+    { coordinatorConfiguration: { sessionId: pilotSuper } },
+    { workers: { receiving: { sessionId: pilotWorker, workspace: dir, role: 'work', providerId: 'codex',
+      title: 'Receiving', model: '', effort: '', profile: 'normal' } } },
+  ];
+  for (const [index, data] of references.entries()) {
+    const goal = 'unrelated-reference-' + index;
+    const response = await request(ws, { type: 'updateAgentScope', company: pilotCompany,
+      goal, expectedRevision: 0, data: { ...scopeData, ...data } }, 'agentGraph');
+    assert.deepEqual(response.error, { code: 'hub_s3b_only', message: 'This pilot command requires S3b' });
+    assert.equal(graph.readScope(pilotCompany, goal), undefined);
+  }
+  assert.equal(admits.length, sends);
+});
+
 const unavailableMembership = new Set();
+for (const type of ['archiveAgentScope', 'unarchiveAgentScope', 'updateAgentScope']) {
+  test(`SP-S6 correction: ${type} checks stored membership`, async t => {
+    isolatedPilot(t);
+    const ws = await panel('stored-pilot-membership');
+    const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+    const goal = 'stored-' + type;
+    const fields = { company: pilotCompany, goal };
+    if (!graph.snapshot().nodes.some(node => node.id === pilotWorker)) graph.putNodes([{
+      id: pilotWorker, ...fields, role: 'work', providerId: 'codex', workspace: dir, title: 'Inventory', createdAt: 1, updatedAt: 1,
+    }]);
+    const data = { ...scopeData, workers: { receiving: { sessionId: pilotWorker, workspace: dir,
+      role: 'work', providerId: 'codex', title: 'Inventory', model: '', effort: '', profile: 'normal' } } };
+    graph.updateScope(pilotCompany, goal, data, 0);
+    const before = graph.readScope(pilotCompany, goal);
+    if (type === 'unarchiveAgentScope') graph.archiveScope(pilotCompany, goal, () => null);
+    const response = await request(ws, { ...fields, type, expectedRevision: before.revision, data: null }, 'agentGraph');
+    assert.equal(response.error?.code, 'hub_s3b_only', JSON.stringify(response));
+    assert.deepEqual(graph.readScope(pilotCompany, goal), type === 'unarchiveAgentScope' ? undefined : before);
+    assert.equal(graph.listArchivedScopes(pilotCompany).some(scope => scope.goal === goal), type === 'unarchiveAgentScope');
+  });
+}
+
+for (const supplied of [true, false]) test(`SP-S6 correction: relationship checks ${supplied ? 'supplied' : 'stored'} endpoint goals`, async t => {
+  isolatedPilot(t);
+  const ws = await panel('pilot-endpoint-goal');
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+  const parent = 'codex:' + randomUUID(), child = 'codex:' + randomUUID();
+  const node = (id, role, goal) => ({ id, role, goal, company: pilotCompany, workspace: dir,
+    providerId: 'codex', title: 'Inventory', createdAt: 1, updatedAt: 1 });
+  const nodes = [node(parent, 'orchestrator', 'ordinary'), node(child, 'work', pilotGoal)];
+  if (!supplied) graph.putNodes(nodes);
+  const response = await request(ws, { type: 'linkAgents', company: pilotCompany, goal: 'ordinary',
+    parent, child, kind: 'delegates', ...(supplied && { nodes }) }, 'agentGraph');
+  assert.equal(response.error?.code, 'hub_s3b_only', JSON.stringify(response));
+  assert.equal(graph.snapshot().edges.some(edge => edge.from === parent && edge.to === child), false);
+});
+
+for (const [target, late, activatePilot] of [
+  ['parent', false], ['parent', true],
+  ['sibling', false], ['sibling', true, true], ['parent goal', false], ['parent goal', true],
+]) test(`SP-S6 delayed link checks the ${target} ${late ? 'at binding' : 'before input'}`, async t => {
+  const parentWs = await panel('pending-ordinary-parent');
+  const parent = await firstTurn(parentWs, 'Prepare receiving');
+  await complete(parent);
+  const authority = isolatedPilot(t);
+  const workerWs = await panel('pending-ordinary-worker');
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+  const fields = { company: pilotCompany, goal: 'pending-receiving-' + randomUUID() };
+  const parentGoal = 'receiving-parent-' + randomUUID();
+  const id = parent.state.sessionId, sibling = 'codex:' + randomUUID();
+  if (target === 'parent goal') graph.putNodes([{ id, company: pilotCompany, goal: parentGoal, role: 'orchestrator',
+    workspace: dir, providerId: 'codex', title: 'Receiving', createdAt: 1, updatedAt: 1 }]);
+  if (activatePilot) authority.setCompanyMode(pilotCompany, 'legacy', 2);
+  const worker = { role: target === 'sibling' ? 'review' : 'work', providerId: 'claude', model: '', effort: '', workspace: dir,
+    title: 'Receiving', profile: 'normal', sessionId: null };
+  const data = target === 'sibling' ? { ...scopeData, workers: { receiving: { ...worker, providerId: 'codex',
+    role: 'work', model: 'inventory-model', effort: 'low', sessionId: sibling } } } : scopeData;
+  if (target === 'sibling') graph.putNodes([{ id: sibling, ...fields, role: 'work', workspace: dir,
+    providerId: 'codex', title: 'Receiving', createdAt: 1, updatedAt: 1 }]);
+  const scope = graph.updateScope(fields.company, fields.goal, data, 0);
+  const claim = { ...fields, key: 'worker', worker };
+  assert.equal((await request(workerWs, { ...claim, type: 'reserveAgentTurn', fresh: true }, 'agentGraph')).ok, true);
+  await request(workerWs, { type: 'configureSession', providerId: 'claude', model: '', effort: '' }, 'sessionConfigured');
+  const link = { ...claim, type: 'linkAgents', child: null, parent: id, parentProviderId: 'codex', expectedRevision: scope.revision };
+  const linked = await request(workerWs, link, 'agentGraph');
+  assert.equal(linked.pending, true, JSON.stringify(linked));
+  const adopt = () => {
+    const adopted = target === 'parent' ? id : sibling;
+    authority.recordFirst(adopted, 'plain');
+    authority.beginTransition(adopted, 'adopt', 'pending-adoption', pilotCompany);
+    authority.resolveTransition(adopted, 'pending-adoption', 'commit', { bindingGeneration: 1,
+      ...(target === 'parent goal' && { node: { role: 'work', nodeKey: 'receiving', team: parentGoal, workspace: dir, parent: 'super' } }) });
+    if (activatePilot) authority.setCompanyMode(pilotCompany, 'hub', 3);
+  };
+  const fake = fakeClaudeSpawn(t);
+  if (!late) adopt();
+  if (!late && target === 'parent goal') {
+    assert.equal((await request(workerWs, link, 'agentGraph')).error?.code, 'hub_s3b_only');
+  }
+  send(workerWs, { type: 'send', text: 'Count receiving stock' });
+  await until(() => fake.writes.length || workerWs.seen.some(f => f.type === 'providerNotice'), 'worker input disposition');
+  if (late) {
+    assert.equal(fake.writes.length, 1);
+    adopt();
+    fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+    assert.equal((await reply(workerWs, f => f.type === 'agentRegistration', 'registration refused')).ok, false);
+  }
+  assert.equal(fake.writes.length, late ? 1 : 0);
+  assert.equal(graph.readScope(fields.company, fields.goal).data.workers.worker.sessionId, null);
+  assert.equal(graph.snapshot().edges.some(edge => edge.from === id), false);
+});
+
 function enableUnbound(sessionId) {
   correctionMembership.add(sessionId);
   const identity = store.identity(sessionId) ?? store.recordFirst(sessionId, 'plain');
