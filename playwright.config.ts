@@ -1,5 +1,6 @@
 import { defineConfig } from '@playwright/test';
 import * as path from 'path';
+import { daemonEnv } from './e2e/daemonHelpers';
 
 const e2eConfig = path.resolve(__dirname, 'e2e', 'argus.json');
 const e2eAuthFile = path.resolve(__dirname, 'e2e', 'argus-auth.e2e.json');
@@ -85,6 +86,8 @@ export default defineConfig({
     // never read - let alone overwrite - the real remote-access credential in
     // ~/.argus/auth.json. Nothing creates this path, so the shared dev server
     // runs with no password, which is the state the gate tests assert against.
-    env: { ARGUS_CONFIG: e2eConfig, ARGUS_USAGE_POLL: '0', ARGUS_AUTH_FILE: e2eAuthFile, ARGUS_STATS_FILE: e2eStatsFile },
+    env: Object.fromEntries(Object.entries(daemonEnv({
+      ARGUS_CONFIG: e2eConfig, ARGUS_USAGE_POLL: '0', ARGUS_AUTH_FILE: e2eAuthFile, ARGUS_STATS_FILE: e2eStatsFile,
+    })).filter(([, value]) => value !== undefined)),
   },
 });

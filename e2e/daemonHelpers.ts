@@ -34,7 +34,7 @@ export interface DaemonHandle {
 }
 
 export function uniqueDaemonFile(tag: string): string {
-  return path.join(os.tmpdir(), `argus-daemon-${tag}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), `argus-daemon-${tag}-`)), 'daemon.json');
 }
 
 // Base environment for every daemon this suite spawns. The only thing it does beyond
@@ -50,7 +50,9 @@ export function uniqueDaemonFile(tag: string): string {
 export function daemonEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
   delete env.ARGUS_DAEMON_FORCE_START;
-  return env;
+  const home = extra.ARGUS_DAEMON_FILE ? path.dirname(extra.ARGUS_DAEMON_FILE) : fs.mkdtempSync(path.join(os.tmpdir(), 'argus-daemon-'));
+  env.ARGUS_GRAPH_DB = extra.ARGUS_GRAPH_DB ?? path.join(home, 'graph.sqlite');
+  return require('./fixtures/runtime-home.cjs').env(home, env);
 }
 
 export interface StartOpts {

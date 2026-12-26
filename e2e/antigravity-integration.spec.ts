@@ -25,6 +25,7 @@ test('antigravity live integration: session create, reply, approval, and clean e
   process.env.ARGUS_DAEMON_FILE = path.join(tempDir, 'daemon.json');
   process.env.ARGUS_USAGE_POLL = '0';
 
+  require('./fixtures/runtime-home.cjs')(tempDir, { pinAgy: false });
   const { startServer } = require('../out/backend/index');
   const { resolveAntigravityBinary } = require('../out/backend/providers/executable');
   const server = await startServer({ port: 0 });

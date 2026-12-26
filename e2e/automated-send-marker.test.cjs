@@ -13,6 +13,7 @@ const WebSocket = require('ws');
 // the control: a build that marked every send would fail it.
 test('a send from a script carries the automatic marker and a UI send does not', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scub-automated-send-'));
+  require('./fixtures/runtime-home.cjs')(dir);
   process.env.ARGUS_CONFIG = path.join(dir, 'settings.json');
   process.env.ARGUS_ORCHESTRATOR_RUNS = path.join(dir, 'runs');
   process.env.ARGUS_USAGE_POLL = '0';
@@ -91,6 +92,6 @@ test('a send from a script carries the automatic marker and a UI send does not',
     nativeProvider.validate = previousValidate;
     server.close();
     require('../out/backend/sessionStats').closeStatsDatabase();
-    fs.rmSync(dir, { recursive: true, force: true });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

@@ -791,6 +791,7 @@ test('host worker controls and approval enrollment and decisions require the sam
     ARGUS_USAGE_POLL: '0', ARGUS_MANAGED_APPROVALS: '1',
   });
   writeFileSync(join(root, 'daemon.json'), JSON.stringify({ watchdogEnabled: false }));
+  require('./fixtures/runtime-home.cjs')(mkdtempSync(join(tmpdir(), 'approval-runtime-')));
   const { startServer } = require('../out/backend/index');
   const channels = require('../out/backend/channel');
   const tlsPort = await unusedPort(local);

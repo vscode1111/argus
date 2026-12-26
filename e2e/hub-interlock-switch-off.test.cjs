@@ -27,6 +27,7 @@ delete process.env.ARGUS_HUB_INTERLOCK_DB;
 // listAllSessions scans the home folder's transcripts: point it at an empty one.
 process.env.USERPROFILE = process.env.HOME = path.join(dir, 'home');
 fs.mkdirSync(process.env.HOME);
+require('./fixtures/runtime-home.cjs')(process.env.HOME);
 // The default config: no `hubInterlock` key at all.
 fs.writeFileSync(process.env.ARGUS_CONFIG, JSON.stringify({ claudeVpnMode: 'normal' }));
 
@@ -96,7 +97,7 @@ after(async () => {
   server?.close();
   fs.readFileSync = realReadFileSync; canaryServer.close();
   try { require(path.join(out, 'backend/sessionStats')).closeStatsDatabase(); } catch { /* older build */ }
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 async function until(predicate, label, ms = 5000) {

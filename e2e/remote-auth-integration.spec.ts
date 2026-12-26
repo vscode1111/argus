@@ -77,8 +77,9 @@ test.describe('remote access gate (integration)', () => {
     const priorAuthFile = process.env.ARGUS_AUTH_FILE;
     const priorConfig = process.env.ARGUS_CONFIG;
     const priorUsagePoll = process.env.ARGUS_USAGE_POLL;
-    const authFile = path.join(os.tmpdir(), `argus-e2e-auth-${Date.now()}.json`);
-    const cfgFile = path.join(os.tmpdir(), `argus-e2e-authcfg-${Date.now()}.json`);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-e2e-auth-'));
+    const restoreRuntimeHome = require('./fixtures/runtime-home.cjs')(home);
+    const authFile = path.join(home, 'auth.json'), cfgFile = path.join(home, 'config.json');
     fs.writeFileSync(cfgFile, JSON.stringify({ allowNetworkAccess: true }));
     process.env.ARGUS_AUTH_FILE = authFile;
     process.env.ARGUS_CONFIG = cfgFile;
@@ -142,7 +143,8 @@ test.describe('remote access gate (integration)', () => {
       process.env.ARGUS_AUTH_FILE = priorAuthFile;
       if (priorConfig === undefined) delete process.env.ARGUS_CONFIG; else process.env.ARGUS_CONFIG = priorConfig;
       if (priorUsagePoll === undefined) delete process.env.ARGUS_USAGE_POLL; else process.env.ARGUS_USAGE_POLL = priorUsagePoll;
-      for (const f of [authFile, cfgFile]) { try { fs.unlinkSync(f); } catch { /* gone */ } }
+      restoreRuntimeHome();
+      await fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

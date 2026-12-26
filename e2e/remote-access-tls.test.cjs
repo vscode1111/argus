@@ -12,6 +12,7 @@ const WebSocket = require('ws');
 const { lanAddress, makeCerts } = require('./remote-test-helpers.cjs');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-tls-test-'));
+require('./fixtures/runtime-home.cjs')(root);
 const cfgFile = path.join(root, 'config.json');
 fs.writeFileSync(cfgFile, JSON.stringify({ allowNetworkAccess: true }));
 Object.assign(process.env, {
@@ -93,7 +94,7 @@ before(async () => {
 after(() => {
   server?.close();
   accessLog.closeAccessLog();   // Windows cannot delete a database file that is still open
-  fs.rmSync(root, { recursive: true, force: true });
+  return fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 // ---- loadTlsSettings -------------------------------------------------------------
@@ -336,10 +337,10 @@ test('a real daemon with a broken key command reports why on /health, with its o
     tlsPort: 3202, tlsCertFile: certs.certFile, tlsKeyCommand: keyCommand(certs.keyFile, 3),
   }));
   const { spawn } = require('node:child_process');
-  const child = spawn(process.execPath, [path.resolve(__dirname, '..', 'out', 'backend', 'daemon.js')], {
+  const child = spawn(process.execPath, ['--require', path.join(__dirname, 'fixtures/private-runtime-home.cjs'), path.resolve(__dirname, '..', 'out', 'backend', 'daemon.js')], {
     stdio: 'ignore', windowsHide: true,
     env: {
-      ...process.env, ARGUS_CONFIG: cfg, ARGUS_DAEMON_PORT: '3201', ARGUS_DAEMON_FILE: path.join(dir, 'daemon.json'),
+      ...process.env, ARGUS_TEST_RUNTIME_HOME: dir, ARGUS_CONFIG: cfg, ARGUS_DAEMON_PORT: '3201', ARGUS_DAEMON_FILE: path.join(dir, 'daemon.json'),
       ARGUS_MODEL_REFRESH: '0', ARGUS_USAGE_POLL: '0', ARGUS_AUTH_FILE: path.join(dir, 'auth.json'),
       ARGUS_ACCESS_LOG_DB: path.join(dir, 'access.sqlite'), ARGUS_DAEMON_FORCE_START: '',
     },

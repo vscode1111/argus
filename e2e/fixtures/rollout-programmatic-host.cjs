@@ -1,5 +1,6 @@
 const os = require('node:os'), cp = require('node:child_process'), path = require('node:path');
 os.homedir = () => process.env.REHEARSAL_HOME;
+require('./runtime-home.cjs')(process.env.REHEARSAL_HOME);
 const original = cp.execFileSync;
 cp.execFileSync = (binary, args, options) => binary === 'where' ? process.env.REHEARSAL_CLAUDE_CMD + '\r\n' : original(binary, args, options);
 const out = process.env.REHEARSAL_OUT;

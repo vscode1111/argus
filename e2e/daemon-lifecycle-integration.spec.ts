@@ -137,7 +137,7 @@ test.describe('daemon lifecycle (integration)', () => {
       '-e',
       `require(${JSON.stringify(path.resolve(__dirname, '..', 'out', 'backend', 'index.js'))})`
       + `.startServer({ port: ${PORT} }).then(() => console.log('up'));`,
-    ], { cwd: path.resolve(__dirname, '..'), env: { ...process.env, ARGUS_CONFIG: uniqueConfigFile('nodaemon') }, stdio: 'ignore' });
+    ], { cwd: path.resolve(__dirname, '..'), env: daemonEnv({ ARGUS_CONFIG: uniqueConfigFile('nodaemon') }), stdio: 'ignore' });
     try {
       expect(await waitFor(() => isPortUp(PORT), 10_000)).toBe(true);
       const nonce = await new Promise<string>((resolve, reject) => {

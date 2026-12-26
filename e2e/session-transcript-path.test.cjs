@@ -43,6 +43,7 @@ test('server info returns the transcript path for the current provider session',
     process.env.ARGUS_CONFIG = path.join(root, 'scub-settings.json');
     process.env.ARGUS_USAGE_POLL = '0';
     const { saveSession } = require('../out/backend/providers/store');
+    require('./fixtures/runtime-home.cjs')(root);
     const { startServer } = require('../out/backend/index');
     saveSession({ id: sessionId, cwd: root, title: 'scub-session', updatedAt: Date.now(),
       selection: { providerId: 'codex', model: 'scub-model', effort: '', thinking: true } });
@@ -80,6 +81,6 @@ test('server info returns the transcript path for the current provider session',
     if (previousHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previousHome;
     if (previousConfig === undefined) delete process.env.ARGUS_CONFIG; else process.env.ARGUS_CONFIG = previousConfig;
     if (previousPoll === undefined) delete process.env.ARGUS_USAGE_POLL; else process.env.ARGUS_USAGE_POLL = previousPoll;
-    fs.rmSync(root, { recursive: true, force: true });
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

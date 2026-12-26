@@ -22,6 +22,7 @@ async function startIsolatedBackend(tempDir: string) {
     ARGUS_CODEX_BIN: process.env.ARGUS_CODEX_BIN,
     ARGUS_AGY_TEST_CLEANED_FILE: process.env.ARGUS_AGY_TEST_CLEANED_FILE,
   };
+  require('./fixtures/runtime-home.cjs')(tempDir);
   process.env.ARGUS_CONFIG = path.join(tempDir, 'argus.json');
   process.env.ARGUS_AUTH_FILE = path.join(tempDir, 'auth.json');
   process.env.ARGUS_STATS_FILE = path.join(tempDir, 'stats.jsonl');
