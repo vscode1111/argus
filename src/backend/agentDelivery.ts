@@ -2,6 +2,7 @@ import type { AgentGraph, GraphEdge, GraphNode, StoredGraph } from './agentGraph
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
 import { AdmissionCancelled } from './providers/types';
+import { trackReportRetry } from './providers/nativeInput';
 import { SuperInbox, type SuperNotice } from './superInbox';
 import type { SuperOwner } from './superOwnership';
 import { withAutomaticMarker } from './automaticMarker';
@@ -50,6 +51,8 @@ export class AgentDelivery {
   private graph: StoredGraph;
   private generations = new Map<string, object>();
   private reports = new Map<string, Report>();
+  // Locally consumed reports still participate in validation, but never in scheduling.
+  private localInFlight = new Map<string, { report: Report; replace(source: SessionState): boolean }>();
   private approvals = new Map<SessionState, ApprovalHead>();
   private lastAttempt = new Map<string, number>();
   private turns = new WeakMap<SessionState, { ended: boolean; question?: string }>();
@@ -94,20 +97,24 @@ export class AgentDelivery {
   private sync() {
     const before = new Map(this.graph.edges.map(e => [e.id, e])); this.graph = this.store.snapshot();
     const ids = new Set(this.graph.edges.map(e => e.id));
-    for (const id of this.generations.keys()) if (!ids.has(id)) { this.generations.delete(id); this.reports.delete(id); this.lastAttempt.delete(id); }
+    for (const id of this.generations.keys()) if (!ids.has(id)) { this.generations.delete(id); this.dropReport(id); this.lastAttempt.delete(id); }
     for (const edge of this.graph.edges) {
       if (!this.generations.has(edge.id) || JSON.stringify(before.get(edge.id)?.push) !== JSON.stringify(edge.push)) {
-        this.generations.set(edge.id, {}); this.reports.delete(edge.id);
+        this.generations.set(edge.id, {}); this.dropReport(edge.id);
       }
-      if (this.graph.nodes.find(n => n.id === edge.from)?.userStopped) this.reports.delete(edge.id);
+      if (this.graph.nodes.find(n => n.id === edge.from)?.userStopped) this.dropReport(edge.id);
     }
     this.refreshSuperTargets();
     for (const [state, head] of this.approvals) this.refreshApproval(state, head);
     this.schedule();
   }
+  private dropReport(id: string) {
+    this.reports.delete(id);
+    this.localInFlight.delete(id);
+  }
   stop(state: SessionState) {
     if (state.sessionId && this.graph.nodes.some(n => n.id === state.sessionId)) this.store.setUserStopped(state.sessionId, true);
-    for (const edge of this.graph.edges) if (edge.from === state.sessionId) this.reports.delete(edge.id);
+    for (const edge of this.graph.edges) if (edge.from === state.sessionId) this.dropReport(edge.id);
     this.schedule();
   }
   manual(state: SessionState) {
@@ -146,6 +153,8 @@ export class AgentDelivery {
       if (edge.kind === 'peer' || edge.to !== child || this.graph.nodes.find(n => n.id === edge.from)?.userStopped) continue;
       const push = edge.push!; const q = !!question && push.questions, e = error && push.errors, d = end && push.turnEnd, m = milestone && push.milestones.includes('tool-failure');
       if (!q && !e && !d && !m) continue;
+      const consumed = this.localInFlight.get(edge.id);
+      if (consumed && !consumed.replace(state)) continue;
       let report = this.reports.get(edge.id);
       if (!report) {
         if (this.reports.size >= this.limits.reports) continue;
@@ -310,8 +319,9 @@ export class AgentDelivery {
       else this.superRetryAt.set(push.id, this.now() + this.limits.interval);
     }
   }
-  private valid(edge: GraphEdge, report: Report, locallyConsumed = false) {
-    return !this.closed && (locallyConsumed || this.reports.get(edge.id) === report) && this.generations.get(edge.id) === report.generation
+  private valid(edge: GraphEdge, report: Report) {
+    return !this.closed && (this.reports.get(edge.id) === report || this.localInFlight.get(edge.id)?.report === report)
+      && this.generations.get(edge.id) === report.generation
       && !this.graph.nodes.find(n => n.id === edge.from)?.userStopped && (!report.source.deref() || report.source.deref()?.sessionId === edge.to);
   }
   hasQueuedPush(ids: ReadonlySet<string>): boolean {
@@ -384,6 +394,9 @@ export class AgentDelivery {
     }).filter(item => item.edge.from === parent);
     if (!selected.length) return;
     selected = selected.filter(item => item.edge.to === selected[0].edge.to);
+    const clearLocal = () => {
+      for (const { edge, report } of selected) if (this.localInFlight.get(edge.id)?.report === report) this.localInFlight.delete(edge.id);
+    };
     this.busy.set(parent, selected[0].edge.to); let owned: ReturnType<Dependencies['acquire']> | undefined, operationKey: string | undefined;
     try {
       owned = this.acquireTarget(node, live); const state = owned.state;
@@ -394,7 +407,7 @@ export class AgentDelivery {
           const durable = this.store.snapshot();
           return state.sessionId === parent && sameWorkspace(state.workspaceDir, node.workspace) && !state.interaction && !scheduledRetry(state)
             && selected.every(({ edge, report, version }) => durable.edges.some(current => current.id === edge.id && JSON.stringify(current.push) === JSON.stringify(edge.push))
-              && this.valid(edge, report, locallyConsumed) && report.version === version
+              && this.valid(edge, report) && report.version === version
               && (!report.question || !report.source.deref() || report.source.deref()?.interaction?.id === report.question));
         } catch { return false; }
       };
@@ -407,15 +420,40 @@ export class AgentDelivery {
       const facts = [selected.some(i => i.report.question) && 'question pending', selected.some(i => i.report.error) && 'error',
         selected.some(i => i.report.end) && 'turn ended', selected.some(i => i.report.milestone) && 'tool failure'].filter(Boolean);
       const text = withAutomaticMarker(`${facts.join(', ')}. Details: watch --session ${child}`.slice(0, 1500));
-      for (const { edge } of selected) this.lastAttempt.set(edge.id, this.now());
+      const message = { text, images: undefined, mode: automaticMode(state) };
+      const input = { type: 'send' as const, ...message };
+      let retireRetry: (() => void) | undefined;
+      const replace = (source: SessionState) => {
+        const current = selected.filter(({ edge, report }) => this.valid(edge, report));
+        if (this.reports.size + current.length > this.limits.reports) return false;
+        const due = this.now() + this.limits.coalesce;
+        for (const { edge, report } of current) {
+          const next = this.newReport(edge, source);
+          next.due = due;
+          next.question = report.question === source.interaction?.id ? report.question : undefined;
+          next.error = report.error; next.end = report.end; next.milestone = report.milestone;
+          report.version++;
+          this.reports.set(edge.id, next);
+        }
+        retireRetry?.();
+        clearLocal();
+        return true;
+      };
+      const attemptedAt = this.now();
+      for (const { edge } of selected) this.lastAttempt.set(edge.id, attemptedAt);
       // A retry of these exact reports names the same interlock operation; a later report never does.
       operationKey = hubInterlockEnabled()
         ? `parent:${parent}:` + selected.map(({ edge, report, version }) => `${edge.id}@${report.id}.${version}`).join(',') : undefined;
       if (operationKey) for (const { report } of selected) this.sending.add(report);
-      await this.deps.send(state, { type: 'send', text, mode: automaticMode(state) }, {
+      await this.deps.send(state, input, {
         automatic: true, ...(operationKey && { operationKey }), valid,
-        consumeLocalReport: () => { consume(); locallyConsumed = true; },
-        admitted: () => { admitted = true; if (!locallyConsumed) consume(); },
+        consumeLocalReport: () => {
+          consume();
+          retireRetry = trackReportRetry(input, state, message);
+          for (const { edge, report } of selected) this.localInFlight.set(edge.id, { report, replace });
+          locallyConsumed = true;
+        },
+        admitted: () => { admitted = true; if (locallyConsumed) clearLocal(); else consume(); },
       });
       // Returned without admitting: the provider handled a failure before the write, so nothing was written.
       if (operationKey && !admitted) this.keepUnwritten(selected, false);
@@ -440,6 +478,7 @@ export class AgentDelivery {
       }
     }
     finally {
+      clearLocal();
       for (const { report } of selected) this.sending.delete(report);
       if (owned && owned.release()) this.owners.delete(owned.state);
       this.busy.delete(parent);
@@ -463,7 +502,7 @@ export class AgentDelivery {
     this.superInbox?.releaseDispatch();
     this.superInbox = undefined;
     this.unsubscribe(); if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.timerDue = undefined;
-    this.reports.clear(); this.approvals.clear(); this.superPushes.length = 0; this.generations.clear(); this.lastAttempt.clear();
+    this.reports.clear(); this.localInFlight.clear(); this.approvals.clear(); this.superPushes.length = 0; this.generations.clear(); this.lastAttempt.clear();
     for (const owned of this.owners.values()) owned.release(true);
     this.owners.clear();
   }

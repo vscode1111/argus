@@ -15,6 +15,7 @@ import { selectionFor, records, sameWorkspace } from './providers/store';
 import { handleProviderRequest } from './providers/requests';
 import { abortPendingStop } from './providers/claudeExecution';
 import type { TurnInput, SendAdmission } from './providers/types';
+import { trackReportRetry, unpublishedReportRetries } from './providers/nativeInput';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { WebSocket } from 'ws';
@@ -715,6 +716,7 @@ export function attachClientHandlers(
         s.broadcast(JSON.stringify({ type: 'retry_clean' }));
         beginRequest(s);
         const retryInput: TurnInput = { type: 'send', text: s.lastMessage.text, images: s.lastMessage.images, mode: s.lastMessage.mode, _silent: true };
+        if (unpublishedReportRetries.has(s.lastMessage)) trackReportRetry(retryInput, s, s.lastMessage);
         if (hubInterlockEnabled()) tagHubPrincipal(retryInput, requestPrincipal(ws, msg.agentToken), msg.agentToken);
         handleSend(s, retryInput, false, controlAdmission);
       }
