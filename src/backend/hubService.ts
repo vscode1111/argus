@@ -108,6 +108,9 @@ export class HubServiceClient {
   private connection?: Connection;
   private connecting?: { discovery: HubDiscovery; promise: Promise<Connection> };
   private lastInstance?: string;
+  /** Handshake attempts in progress, from before the TCP connect to the end: `close` cancels them, so no key read
+   *  starts or outlives the client. */
+  private readonly attempts = new Set<AbortController>();
   constructor(private readonly options: HubServiceOptions) {}
 
   private discover(): HubDiscovery {
@@ -166,7 +169,11 @@ export class HubServiceClient {
     }
     return reply.body;
   }
-  close(): void { this.connecting = undefined; this.drop(); }
+  close(): void {
+    this.connecting = undefined;
+    for (const attempt of this.attempts) attempt.abort();
+    this.drop();
+  }
   private drop(): void { this.connection?.close(); this.connection = undefined; }
   private open(discovery: HubDiscovery): Promise<Connection> {
     const pending = this.connecting;
@@ -181,27 +188,51 @@ export class HubServiceClient {
   }
 
   private async handshake(discovery: HubDiscovery): Promise<Connection> {
+    const attempt = new AbortController();
+    this.attempts.add(attempt);
+    try { return await this.authenticate(discovery, attempt.signal); }
+    finally { this.attempts.delete(attempt); attempt.abort(); }
+  }
+
+  private async authenticate(discovery: HubDiscovery, cancelled: AbortSignal): Promise<Connection> {
     const timeout = this.options.connectTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     const deadline = performance.now() + timeout;
     const remaining = () => deadline - performance.now();
     const socket = await new Promise<Socket>((resolve, reject) => {
+      if (cancelled.aborted) { reject(new HubUnavailable()); return; }
       const s = connect({ host: '127.0.0.1', port: discovery.port });
-      const timer = setTimeout(() => { s.destroy(); reject(new HubUnavailable()); }, timeout);
-      s.once('connect', () => { clearTimeout(timer); resolve(s); });
-      s.once('error', () => { clearTimeout(timer); reject(new HubUnavailable()); });
+      const stop = () => { clearTimeout(timer); s.destroy(); reject(new HubUnavailable()); };
+      const timer = setTimeout(stop, timeout);
+      cancelled.addEventListener('abort', stop, { once: true });
+      s.once('connect', () => { clearTimeout(timer); cancelled.removeEventListener('abort', stop); resolve(s); });
+      s.once('error', () => { clearTimeout(timer); cancelled.removeEventListener('abort', stop); reject(new HubUnavailable()); });
     });
     // One reader serves the socket for its whole life, so no line is lost between the handshake and the session.
     let onLine: (line: string) => void = () => { /* before the first read */ };
     let onEnd: () => void = () => { /* before the first read */ };
     const early: string[] = [];
     lineReader(socket, line => onLine(line), () => onEnd());
+    // The handshake owns the provider's buffer: it is wiped after its last use on every path, and a key that
+    // arrives after the handshake stopped waiting is wiped on arrival.
+    let key: Buffer | undefined;
     try {
       // The key is read only now, once per handshake, so a rotated key is used by the next connection.
+      // The deadline and `close` cancel the read itself, not only the wait for it.
+      if (cancelled.aborted) throw new HubUnavailable();
+      const read = new AbortController();
+      const stop = () => read.abort();
+      cancelled.addEventListener('abort', stop, { once: true });
       let keyTimer: NodeJS.Timeout | undefined;
-      const key = await Promise.race([
-        this.options.keys(),
-        new Promise<never>((_, reject) => { keyTimer = setTimeout(() => reject(new HubUnavailable()), remaining()); }),
-      ]).finally(() => clearTimeout(keyTimer));
+      let waiting = true;
+      const provided = Promise.resolve().then(() => this.options.keys(read.signal));
+      void provided.then(late => { if (!waiting && Buffer.isBuffer(late)) late.fill(0); }, () => { /* refused below */ });
+      key = await Promise.race([
+        provided,
+        new Promise<never>((_, reject) => {
+          keyTimer = setTimeout(stop, remaining());
+          read.signal.addEventListener('abort', () => reject(new HubUnavailable()), { once: true });
+        }),
+      ]).finally(() => { waiting = false; clearTimeout(keyTimer); cancelled.removeEventListener('abort', stop); read.abort(); });
       if (socket.destroyed || remaining() <= 0) throw new HubUnavailable();
       const cn = nonce();
       const protocol = discovery.protocols[0];
@@ -232,7 +263,7 @@ export class HubServiceClient {
     } catch (error) {
       socket.destroy();
       throw error instanceof HubUnavailable ? error : new HubUnavailable();
-    }
+    } finally { key?.fill(0); }
   }
 }
 

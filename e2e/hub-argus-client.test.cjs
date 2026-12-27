@@ -82,7 +82,7 @@ function fakeDaemon({ key = randomBytes(32), instance = randomUUID(), serverKey,
     resolve(state);
   }));
 }
-const clientFor = (daemon, extra = {}) => new HubServiceClient({ data: daemon.data, keys: async () => daemon.key, callTimeoutMs: 400, connectTimeoutMs: 800, ...extra });
+const clientFor = (daemon, extra = {}) => new HubServiceClient({ data: daemon.data, keys: async () => Buffer.from(daemon.key), callTimeoutMs: 400, connectTimeoutMs: 800, ...extra });
 
 const company = 'inventory';
 function admissionFixture(t, route, client) {
@@ -162,7 +162,7 @@ for (const route of ['owner UI', 'detached']) {
   test(`${route}: a cold key read does not consume the admission timeout or window`, async t => {
     const daemon = await fakeDaemon({ handlers: admissionHandlers });
     const client = clientFor(daemon, {
-      keys: async () => { await delay(3000); return daemon.key; },
+      keys: async () => { await delay(3000); return Buffer.from(daemon.key); },
       connectTimeoutMs: 5000, callTimeoutMs: 5000,
     });
     const fixture = admissionFixture(t, route, client);
@@ -175,7 +175,7 @@ for (const route of ['owner UI', 'detached']) {
     const daemon = await fakeDaemon({ handlers: admissionHandlers });
     let releaseKeys;
     const client = clientFor(daemon, {
-      keys: () => new Promise(resolve => { releaseKeys = () => resolve(daemon.key); }),
+      keys: () => new Promise(resolve => { releaseKeys = () => resolve(Buffer.from(daemon.key)); }),
       connectTimeoutMs: 400,
     });
     const fixture = admissionFixture(t, route, client);
@@ -279,7 +279,7 @@ test('a discovery change while a handshake waits never sends requests to the old
   const connected = [];
   const hold = new Promise(resolve => { release = resolve; });
   const waiting = new Promise(resolve => { started = resolve; });
-  const client = clientFor(old, { keys: async () => { started(); await hold; return key; },
+  const client = clientFor(old, { keys: async () => { started(); await hold; return Buffer.from(key); },
     onConnect: instance => connected.push(instance) });
   try {
     const first = client.call('status', { request: 'first' }).catch(error => error);
@@ -308,7 +308,7 @@ test('a call for replacement discovery authenticates without waiting for the old
   let reads = 0;
   const client = clientFor(old, { keys: async () => {
     if (++reads === 1) { started(); await hold; }
-    return key;
+    return Buffer.from(key);
   } });
   const stale = client.call('status', {}).catch(error => error);
   try {
@@ -490,7 +490,7 @@ test('keys are read at each handshake (a rotated key is picked up) and discovery
   const first = randomBytes(32), second = randomBytes(32);
   const daemon = await fakeDaemon({ key: first, handlers: { status: () => ({ ok: true, body: {} }) } });
   let current = first, reads = 0;
-  const client = new HubServiceClient({ data: daemon.data, keys: async () => { reads++; return current; }, callTimeoutMs: 400, connectTimeoutMs: 800 });
+  const client = new HubServiceClient({ data: daemon.data, keys: async () => { reads++; return Buffer.from(current); }, callTimeoutMs: 400, connectTimeoutMs: 800 });
   await client.call('status', {});
   assert.equal(reads, 1);
   client.close();
@@ -517,6 +517,254 @@ test('the vault key provider reads the service record through the vault library 
     fs.writeFileSync(file, `HUB_MCP_PROXY_KEY=${'a'.repeat(64)}\n`);
     await assert.rejects(() => peers.vaultServiceKey(), error => error.message === 'Hub peer key unavailable', 'the proxy record is never used');
   } finally { delete process.env.ARGUS_VAULT_LIB; delete process.env.ARGUS_HUB_PEERS_FILE; }
+});
+
+// SP-A3: the daemon's vault read runs in a worker. These fixtures live in a disposable folder; the real vault and
+// the owner's credentials are never read. A fixture library logs `start` and `end` around a busy wait, so a worker
+// that was cancelled leaves `start` without `end`.
+const workerThreads = require('node:worker_threads');
+function countWorkers(t) {
+  const Original = workerThreads.Worker;
+  const counts = { created: 0, exited: 0 };
+  workerThreads.Worker = class extends Original {
+    constructor(...args) { super(...args); counts.created++; this.once('exit', () => { counts.exited++; }); }
+  };
+  t.after(() => { workerThreads.Worker = Original; });
+  return counts;
+}
+function slowVault(t, ms, extra = '') {
+  const hex = randomBytes(32).toString('hex');
+  const home = fs.mkdtempSync(path.join(dir, 'slow-home-'));
+  const lib = path.join(home, 'slow-vault.cjs');
+  const file = path.join(home, 'slow-peers');
+  const log = path.join(home, 'reads.log');
+  fs.writeFileSync(file, `HUB_ARGUS_SERVICE_KEY=${hex}\n`);
+  fs.writeFileSync(lib, `const fs = require('fs'); ${extra}
+    exports.getKey = () => Buffer.alloc(32, 9);
+    exports.showFile = (f) => { fs.appendFileSync(${JSON.stringify(log)}, 'start\\n'); const end = Date.now() + ${ms}; while (Date.now() < end);
+      fs.appendFileSync(${JSON.stringify(log)}, 'end\\n'); return fs.readFileSync(f, 'utf8'); };`);
+  process.env.ARGUS_VAULT_LIB = lib; process.env.ARGUS_HUB_PEERS_FILE = file;
+  t.after(() => { delete process.env.ARGUS_VAULT_LIB; delete process.env.ARGUS_HUB_PEERS_FILE; });
+  return { hex, lib, file, reads: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [] };
+}
+
+test('SP-A3: a slow vault key read does not block the event loop and stays inside the connect deadline', async t => {
+  const vault = slowVault(t, 1500);
+  const workers = countWorkers(t);
+  const daemon = await fakeDaemon();
+  const client = new HubServiceClient({ data: daemon.data, keys: peers.vaultServiceKey, callTimeoutMs: 400, connectTimeoutMs: 400 });
+  let last = Date.now(), gap = 0;
+  const probe = setInterval(() => { const now = Date.now(); gap = Math.max(gap, now - last); last = now; }, 20);
+  const started = Date.now();
+  let elapsed = 0;
+  try { await assert.rejects(() => client.call('status', {}), HubUnavailable); elapsed = Date.now() - started; await delay(60); } finally { clearInterval(probe); }
+  assert.ok(gap < 400, `the event loop stalled for ${gap} ms`);
+  assert.ok(elapsed < 1200, `the connect deadline was overrun: ${elapsed} ms`);
+  // The deadline cancels the read: the worker exits well before the 1.5 second read could finish.
+  await until(() => workers.exited === 1, 1000);
+  assert.equal(workers.created, 1);
+  // A slow worker start may not reach the library inside the limit, so only `end` is ruled out.
+  assert.ok(!vault.reads().includes('end'), 'the cancelled read did not run to its end');
+  // A retry starts one more worker, which the deadline ends the same way.
+  await assert.rejects(() => client.call('status', {}), HubUnavailable);
+  await until(() => workers.exited === 2, 1000);
+  assert.equal(workers.created, 2);
+  await delay(1600);
+  assert.ok(!vault.reads().includes('end'), 'no cancelled read ran to its end');
+  assert.equal(daemon.authenticated, 0);
+  client.close();
+});
+
+test('SP-A3: closing the client cancels a key read in progress', async t => {
+  const vault = slowVault(t, 1500);
+  const workers = countWorkers(t);
+  const daemon = await fakeDaemon();
+  const client = new HubServiceClient({ data: daemon.data, keys: peers.vaultServiceKey, connectTimeoutMs: 5000 });
+  const call = client.call('status', {});
+  await until(() => vault.reads().length === 1);
+  const closed = Date.now();
+  client.close();
+  await assert.rejects(call, HubUnavailable);
+  await until(() => workers.exited === 1, 1000);
+  assert.ok(Date.now() - closed < 1000);
+  await delay(1600);
+  assert.deepEqual(vault.reads(), ['start']);
+  assert.equal(daemon.authenticated, 0);
+});
+
+test('SP-A3: a slow read that finishes inside the deadline authenticates once, with one transferred key buffer', async t => {
+  const vault = slowVault(t, 300);
+  const workers = countWorkers(t);
+  const key = await peers.vaultServiceKey();
+  assert.equal(key.toString('hex'), vault.hex);
+  assert.equal(key.buffer.byteLength, 32, 'the key owns its transferred buffer, no pooled or extra copy');
+  key.fill(0);
+  await until(() => workers.exited === 1, 1000);
+  const daemon = await fakeDaemon({ key: Buffer.from(vault.hex, 'hex') });
+  const client = new HubServiceClient({ data: daemon.data, keys: peers.vaultServiceKey, callTimeoutMs: 400, connectTimeoutMs: 2000 });
+  await assert.rejects(() => client.call('status', {}), HubRefusal);
+  assert.equal(daemon.authenticated, 1);
+  client.close();
+});
+
+test('SP-A3: a cancelled read delivers no key, and the standalone limit ends a held worker', async t => {
+  const vault = slowVault(t, 1500);
+  const workers = countWorkers(t);
+  const control = new AbortController();
+  const cancelled = peers.vaultServiceKey(control.signal);
+  await until(() => vault.reads().length === 1);
+  control.abort();
+  await assert.rejects(cancelled, error => error instanceof peers.PeerKeyError && error.message === 'Hub peer key unavailable');
+  await assert.rejects(() => peers.vaultServiceKey(AbortSignal.abort()), peers.PeerKeyError);
+  assert.equal(workers.created, 1, 'an aborted signal starts no worker');
+  const started = Date.now();
+  await assert.rejects(() => peers.readServiceKeyInWorker(vault.lib, vault.file, { limitMs: 300 }), peers.PeerKeyError);
+  assert.ok(Date.now() - started < 1000);
+  await until(() => workers.exited === 2, 1000);
+  await delay(1600);
+  assert.deepEqual(vault.reads(), ['start', 'start']);
+});
+
+test('SP-A3: a worker that exits early or a library that fails to load is refused at once', async t => {
+  const workers = countWorkers(t);
+  const home = fs.mkdtempSync(path.join(dir, 'early-home-'));
+  const file = path.join(home, 'peers');
+  fs.writeFileSync(file, `HUB_ARGUS_SERVICE_KEY=${'b'.repeat(64)}\n`);
+  const exiting = path.join(home, 'exiting.cjs');
+  fs.writeFileSync(exiting, `exports.getKey = () => Buffer.alloc(32); exports.showFile = () => process.exit(3);`);
+  const broken = path.join(home, 'broken.cjs');
+  fs.writeFileSync(broken, `throw Error('broken fixture library');`);
+  for (const lib of [exiting, broken]) {
+    const started = Date.now();
+    await assert.rejects(() => peers.readServiceKeyInWorker(lib, file), error => error instanceof peers.PeerKeyError && error.message === 'Hub peer key unavailable');
+    assert.ok(Date.now() - started < 2000, 'refused by the exit or error, not the 10 second limit');
+  }
+  await assert.rejects(() => peers.readServiceKeyInWorker(path.join(home, 'absent.cjs'), file), peers.PeerKeyError);
+  await until(() => workers.exited === 2, 1000);
+  assert.equal(workers.created, 2, 'an unresolvable library starts no worker');
+});
+
+test('SP-A3: a refused startup selection stays refused after the settings change, without a worker', async () => {
+  const home = fs.mkdtempSync(path.join(dir, 'latch-home-'));
+  const settings = path.join(home, 'settings.json');
+  const marker = path.join(home, 'fixture-loaded');
+  const fixture = path.join(home, 'fixture-vault.cjs');
+  const peersFile = path.join(home, 'peers');
+  fs.writeFileSync(peersFile, `HUB_ARGUS_SERVICE_KEY=${'c'.repeat(64)}\n`);
+  fs.writeFileSync(fixture, `require('fs').writeFileSync(${JSON.stringify(marker)}, '');
+    exports.getKey = () => Buffer.alloc(32); exports.showFile = f => require('fs').readFileSync(f, 'utf8');`);
+  fs.writeFileSync(settings, JSON.stringify({ hubVaultLib: 'relative-vault.cjs' }));
+  const script = `const path = require('node:path'); const fs = require('node:fs');
+    const out = process.argv[1], settings = process.argv[2], fixture = process.argv[3];
+    const threads = require('node:worker_threads'); const Original = threads.Worker; let created = 0;
+    threads.Worker = class extends Original { constructor(...a) { super(...a); created++; } };
+    const config = require(path.join(out, 'backend/config'));
+    const pinned = config.selectHubVaultLib(config.readConfig());
+    fs.writeFileSync(settings, JSON.stringify({ hubVaultLib: fixture }));
+    require(path.join(out, 'backend/hubPeerKeys')).vaultServiceKey().then(
+      () => process.stdout.write(JSON.stringify({ pinned, created, result: 'key' })),
+      error => process.stdout.write(JSON.stringify({ pinned, created, result: error.message })));`;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^ARGUS_(VAULT_LIB|HUB_PEERS_FILE|CONFIG)$/.test(name)));
+  const child = require('node:child_process').spawn(process.execPath, ['-e', script, out, settings, fixture],
+    { env: { ...env, ARGUS_CONFIG: settings, ARGUS_HUB_PEERS_FILE: peersFile }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', value => { stdout += value; });
+  child.stderr.on('data', value => { stderr += value; });
+  assert.equal(await new Promise(resolve => child.once('exit', resolve)), 0, stderr);
+  const reply = JSON.parse(stdout);
+  assert.deepEqual(reply.pinned, { source: 'config' });
+  assert.equal(reply.result, 'Hub peer key unavailable');
+  assert.equal(reply.created, 0, 'no worker for a refused selection');
+  assert.equal(fs.existsSync(marker), false, 'the library written after startup is never loaded');
+  assert.ok((stderr.match(/shadow_effective/g) || []).length <= 1, stderr);
+});
+
+test('SP-A3: closing the client before the TCP connect completes starts no key read', async t => {
+  const vault = slowVault(t, 0);
+  const workers = countWorkers(t);
+  const daemon = await fakeDaemon();
+  const client = new HubServiceClient({ data: daemon.data, keys: peers.vaultServiceKey, connectTimeoutMs: 5000 });
+  const call = client.call('status', {});
+  client.close();
+  await assert.rejects(call, HubUnavailable);
+  await delay(300);
+  assert.equal(workers.created, 0, 'no worker starts after the close');
+  assert.deepEqual(vault.reads(), []);
+  assert.deepEqual(daemon.received, [], 'not even a hello left the process');
+  assert.equal(daemon.authenticated, 0);
+});
+
+test('the handshake wipes the service key after success, a refused server proof and an expired attempt', async () => {
+  const key = randomBytes(32);
+  const handed = [];
+  const provide = () => { const copy = Buffer.from(key); handed.push(copy); return copy; };
+  const wiped = index => handed[index].length === 32 && handed[index].every(byte => byte === 0);
+  const daemon = await fakeDaemon({ key, handlers: { status: () => ({ ok: true, body: { n: 1 } }) } });
+  const client = new HubServiceClient({ data: daemon.data, keys: async () => provide(), callTimeoutMs: 400, connectTimeoutMs: 800 });
+  assert.deepEqual(await client.call('status', {}), { n: 1 });
+  assert.ok(wiped(0), 'wiped after a successful handshake');
+  assert.deepEqual(await client.call('status', {}), { n: 1 }, 'the derived session keys outlive the wipe');
+  assert.equal(handed.length, 1);
+  client.close();
+  const impostor = await fakeDaemon({ key, serverKey: randomBytes(32) });
+  await assert.rejects(() => new HubServiceClient({ data: impostor.data, keys: async () => provide(), connectTimeoutMs: 800 }).call('status', {}), HubUnavailable);
+  assert.ok(wiped(1), 'wiped after a refused server proof');
+  // Accepted, then refused: the provider hands the key over only after the connect limit passed.
+  const slow = () => { const end = performance.now() + 400; while (performance.now() < end); return Promise.resolve(provide()); };
+  await assert.rejects(() => new HubServiceClient({ data: daemon.data, keys: slow, connectTimeoutMs: 300 }).call('status', {}), HubUnavailable);
+  assert.ok(wiped(2), 'wiped when the attempt expired after the key arrived');
+  // Expired before the key arrived: the late key is wiped on arrival.
+  await assert.rejects(() => new HubServiceClient({ data: daemon.data, keys: async () => { await delay(500); return provide(); }, connectTimeoutMs: 200 }).call('status', {}), HubUnavailable);
+  await until(() => handed.length === 4, 2000);
+  await delay(20);
+  assert.ok(wiped(3), 'a key that arrives after the attempt ended is wiped');
+});
+
+test('SP-A3: a key reply that arrives after cancellation is wiped on arrival', async t => {
+  slowVault(t, 0);
+  const Original = workerThreads.Worker;
+  const held = [];
+  workerThreads.Worker = class extends Original {
+    on(event, listener) {
+      if (event !== 'message') return super.on(event, listener);
+      return super.on(event, value => { held.push({ value, deliver: () => listener(value) }); });
+    }
+  };
+  t.after(() => { workerThreads.Worker = Original; });
+  const control = new AbortController();
+  // The worker exits right after posting, so the read may settle by that exit before the abort.
+  const read = peers.vaultServiceKey(control.signal).catch(error => error);
+  await until(() => held.length === 1, 3000);
+  control.abort();
+  assert.ok(await read instanceof peers.PeerKeyError, 'no key is delivered');
+  const reply = held[0].value;
+  assert.ok(reply instanceof ArrayBuffer && reply.byteLength === 32);
+  assert.ok(new Uint8Array(reply).some(byte => byte !== 0), 'the held reply carries the key');
+  held[0].deliver();
+  assert.ok(new Uint8Array(reply).every(byte => byte === 0), 'the late reply is wiped');
+});
+
+test('SP-A3: the worker sees the sealing variable under the case the daemon thread sees', { skip: process.platform !== 'win32' }, async () => {
+  const home = fs.mkdtempSync(path.join(dir, 'env-home-'));
+  const hex = randomBytes(32).toString('hex');
+  const file = path.join(home, 'peers');
+  fs.writeFileSync(file, `HUB_ARGUS_SERVICE_KEY=${hex}\n`);
+  const lib = path.join(home, 'env-vault.cjs');
+  fs.writeFileSync(lib, `exports.getKey = () => { if (process.env.SPA3_SEAL !== 'yes') throw Error('no sealing variable'); return Buffer.alloc(32); };
+    exports.showFile = f => require('fs').readFileSync(f, 'utf8');`);
+  const script = `const path = require('node:path'); const peers = require(path.join(process.argv[1], 'backend/hubPeerKeys'));
+    const thread = process.env.SPA3_SEAL;
+    peers.readServiceKeyInWorker(process.argv[2], process.argv[3]).then(
+      key => process.stdout.write(JSON.stringify({ thread, key: key.toString('hex') })),
+      () => process.stdout.write(JSON.stringify({ thread, key: 'refused' })));`;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== 'SPA3_SEAL'));
+  const child = require('node:child_process').spawn(process.execPath, ['-e', script, out, lib, file],
+    { env: { ...env, spa3_seal: 'yes' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', value => { stdout += value; });
+  child.stderr.on('data', value => { stderr += value; });
+  assert.equal(await new Promise(resolve => child.once('exit', resolve)), 0, stderr);
+  assert.deepEqual(JSON.parse(stdout), { thread: 'yes', key: hex });
 });
 
 test('conformance: Argus and the Hub source compute identical MACs and digests', async (t) => {

@@ -1491,7 +1491,7 @@ test('owner UI supervisor turn reaches an isolated S3a Hub and releases occupanc
   new Ledger(ledgerPath, false, { create: true }).close();
   const key = randomBytes(32);
   const daemon = await startDaemon({ data, ledgerPath, port: 0, registry: () => [company], keys: async () => key });
-  const client = new HubServiceClient({ data, keys: async () => key, callTimeoutMs: 1000 });
+  const client = new HubServiceClient({ data, keys: async () => Buffer.from(key), callTimeoutMs: 1000 });
   t.after(async () => { client.close(); await daemon.close(); });
   const graph = readArgusGraph(graphPath);
   const confirmation = { quote: 'Use the disposable inventory team.', quoteDate: '2026-12-18' };
@@ -1562,8 +1562,13 @@ test('owner UI supervisor turn reaches an isolated S3a Hub and releases occupanc
     { bindingGeneration: projection.super.bindingGeneration, selection: SELECTION, mode: projection.super.mode });
   productionStore.setCompanyMode(company, 'hub', 1);
   const script = `const path=require('node:path');
-    const out=process.argv[1], key=Buffer.from(process.argv[2],'hex'), sessionId=process.argv[3];
-    require(path.join(out,'backend/hubPeerKeys')).vaultServiceKey=async()=>key;
+    const out=process.argv[1], key=Buffer.from(process.argv[2],'hex'), sessionId=process.argv[3], mode=process.argv[4];
+    // SP-A2: a cold key read longer than the admission timeout (1500 ms) must stay outside the timed admission,
+    // which only the preparation hook of the production wiring guarantees. A read held past the 5 second connect
+    // limit refuses before any native start. Mode 'vault' keeps the real provider and its worker (SP-A3).
+    const threads=require('node:worker_threads');const Original=threads.Worker;const workers={created:0,exited:0};
+    threads.Worker=class extends Original{constructor(...a){super(...a);workers.created++;this.once('exit',()=>workers.exited++)}};
+    if(mode!=='vault')require(path.join(out,'backend/hubPeerKeys')).vaultServiceKey=async()=>{await new Promise(r=>setTimeout(r,Number(mode)));return Buffer.from(key)};
     const hub=require(path.join(out,'backend/hubInterlock'));
     const {CodexSession}=require(path.join(out,'backend/providers/codex'));
     const {createSessionState}=require(path.join(out,'backend/sessionState'));
@@ -1576,18 +1581,35 @@ test('owner UI supervisor turn reaches an isolated S3a Hub and releases occupanc
         onResult?.(result);return result}};
     const runtime=new CodexSession(state,rpc,async()=>{});state.runtime=runtime;runtime.threadId=sessionId.slice(6);
     const input={text:'Inspect stock',mode:'edit'};hub.tagHubPrincipal(input,'owner-ui');
-    runtime.send(input).then(()=>{process.stdout.write(JSON.stringify({starts}));process.exit(starts===1?0:2)},
-      error=>{console.error(error.code||error.message);process.exit(1)});`;
-  const child = spawn(process.execPath, ['-e', script, out, key.toString('hex'), superId], {
-    env: { ...process.env, ARGUS_CONFIG: config, ARGUS_HUB_INTERLOCK_DB: db, ARGUS_HUB_DATA: data, ARGUS_TEST_WORKSPACE: data },
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-  });
-  let stdout = '', stderr = '';
-  child.stdout.on('data', value => { stdout += value; });
-  child.stderr.on('data', value => { stderr += value; });
-  const result = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
-  assert.equal(result, 0, stderr);
-  assert.equal(JSON.parse(stdout).starts, 1);
+    const report=async body=>{if(mode==='vault'){const end=Date.now()+1500;
+      while(workers.exited<workers.created&&Date.now()<end)await new Promise(r=>setTimeout(r,20));Object.assign(body,workers)}
+      process.stdout.write(JSON.stringify(body));process.exit(0)};
+    runtime.send(input).then(()=>report({starts}),error=>report({starts,code:error.code||error.message}));`;
+  async function singleton(mode, extraEnv = {}) {
+    const child = spawn(process.execPath, ['-e', script, out, key.toString('hex'), superId, String(mode)], {
+      env: { ...process.env, ARGUS_CONFIG: config, ARGUS_HUB_INTERLOCK_DB: db, ARGUS_HUB_DATA: data, ARGUS_TEST_WORKSPACE: data, ...extraEnv },
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', value => { stdout += value; });
+    child.stderr.on('data', value => { stderr += value; });
+    const result = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
+    assert.equal(result, 0, stderr);
+    return JSON.parse(stdout);
+  }
+  assert.deepEqual(await singleton(6000), { starts: 0, code: 'hub_unavailable' });
+  // SP-A3: the production wiring with the real provider. A fixture library reads for 9 seconds; the 5 second connect
+  // limit must cancel the worker through the signal the client passes, well before the read could finish. It runs
+  // before the started turn below, whose pending operation would make the next start reconcile first.
+  const vaultHome = fs.mkdtempSync(path.join(data, 'slow-vault-'));
+  const vaultLib = path.join(vaultHome, 'slow-vault.cjs');
+  const peersFile = path.join(vaultHome, 'peers');
+  fs.writeFileSync(peersFile, `HUB_ARGUS_SERVICE_KEY=${key.toString('hex')}\n`);
+  fs.writeFileSync(vaultLib, `exports.getKey = () => Buffer.alloc(32, 7);
+    exports.showFile = f => { const end = Date.now() + 9000; while (Date.now() < end); return require('fs').readFileSync(f, 'utf8'); };`);
+  assert.deepEqual(await singleton('vault', { ARGUS_VAULT_LIB: vaultLib, ARGUS_HUB_PEERS_FILE: peersFile }),
+    { starts: 0, code: 'hub_unavailable', created: 1, exited: 1 });
+  assert.deepEqual(await singleton(2000), { starts: 1 });
 });
 
 test('Codex: re-adoption with the same generation and changed mode before reservation prevents a stale write', async () => {
