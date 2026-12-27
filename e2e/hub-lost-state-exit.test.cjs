@@ -107,6 +107,15 @@ function send(interlock, id, principal) {
   if (!route.local) return 'admission';
   try { route.veto(); return 'local:clear'; } catch (error) { return `local:veto:${error.code}`; }
 }
+// SP-A6d correction 2: the same send carried through admission, naming the entry refusal and whether it is marked.
+async function enter(interlock, id, principal) {
+  const input = { prompt: 'go' };
+  interlock.tagPrincipal(input, principal);
+  const route = interlock.route({ sessionId: id, providerId: 'codex' }, input, {});
+  if (route.local) return 'local';
+  try { await route.admit(); return 'admitted'; }
+  catch (error) { return `entry:${error.code}:${hubModule.markedAsFreeze(error) ? 'marked' : 'unmarked'}`; }
+}
 
 test('SP-F4 the exit refuses a live or ending provider and local work outside the watch maps, naming what blocks it', async t => {
   t.after(() => installHubInterlockForTest(undefined));
@@ -360,9 +369,8 @@ test('SP-F4 after the exit a send is verified at admission and at the frame, wit
   assert.equal((await operatorFor(lost, { projection: HUB.shadow })({ to: 'legacy' })).ok, true);
   const successor = new HubInterlock({ store: new HubInterlockStore(lost.file), evidenceOf: member, pilotCompany: COMPANY });
   assert.equal(send(successor, 'codex:uncached-member', 'owner-ui'), 'local:clear');
-  // Known gap (I2, unchanged code, also after an ordinary rollback): the member tried during the loss keeps its
-  // unknown record and is refused at the frame.
-  assert.equal(send(successor, 'codex:tried-member', 'owner-ui'), 'local:veto:hub_identity_changed');
+  // SP-A6d (closes I2): the member tried during the loss keeps its unknown record and takes the local path under legacy.
+  assert.equal(send(successor, 'codex:tried-member', 'owner-ui'), 'local:clear');
   assert.equal(send(successor, 'codex:never-seen', 'owner-ui'), 'admission');
 
   // The store-wide flag still closes the unbound route: an owner send to a member the Hub does not bind, after a
@@ -428,6 +436,125 @@ test('SP-F4 an import on an exited lost store starts from unknown, so an aborted
   assert.equal(store.resolveTransition('codex:import-member', 'import-aborted', 'abort').state, 'unknown');
   // A store that was never lost keeps the plain start.
   assert.equal(operatorModule.importStart(new HubInterlockStore(next()), 'codex:import-member').state, 'plain');
+});
+
+// SP-A6d with SP-F4c (backlog 2026-12-28): a member routed during the pilot, a freeze or a lost store keeps a visible
+// `unknown` record. Under `legacy` it takes the local path like an untouched member, while the company still reads
+// `legacy` at the frame. Hub mode, the freeze and records bound to a launch keep their checks.
+test('SP-A6d an ordinary rollback: a member tried in hub and while frozen takes the local path under legacy like an untouched member', async t => {
+  t.after(() => installHubInterlockForTest(undefined));
+  const store = new HubInterlockStore(next());
+  store.setCompanyMode(COMPANY, 'hub', 1);
+  const interlock = new HubInterlock({ store, evidenceOf: member, pilotCompany: COMPANY });
+  assert.equal(send(interlock, 'codex:pilot-member', 'owner-ui'), 'local:clear', 'hub mode: the unbound exception');
+  store.setCompanyMode(COMPANY, 'frozen', 2);
+  assert.equal(send(interlock, 'codex:pilot-member', 'owner-ui'), 'admission', 'frozen');
+  store.quarantineLaunchSession('launch:a6d', 'codex:launch-member');
+  store.setCompanyMode(COMPANY, 'legacy', 3);
+  assert.equal(store.identity('codex:pilot-member').state, 'unknown');
+  assert.equal(send(interlock, 'codex:pilot-member', 'owner-ui'), 'local:clear', 'the tried member under legacy');
+  assert.equal(send(interlock, 'codex:untouched-member', 'owner-ui'), 'local:clear', 'an untouched member under legacy');
+  assert.notEqual(send(interlock, 'codex:launch-member', 'owner-ui'), 'local:clear', 'a record bound to a launch under legacy');
+  // The frame reads the company again: a freeze between the route and the frame refuses the write.
+  const route = interlock.route({ sessionId: 'codex:pilot-member', providerId: 'codex' }, { prompt: 'go' }, {});
+  assert.equal(route.local, true);
+  store.setCompanyMode(COMPANY, 'frozen', 4);
+  assert.throws(() => route.veto(), error => error.code === 'hub_identity_changed', 'the frame passed a frozen company');
+  assert.equal(send(interlock, 'codex:pilot-member', 'owner-ui'), 'admission', 'frozen again');
+  store.setCompanyMode(COMPANY, 'hub', 5);
+  assert.equal(send(interlock, 'codex:pilot-member', 'owner-ui'), 'local:clear', 'hub mode again: the unbound exception');
+});
+
+test('SP-A6d an import aborted on a lost store, then legacy: the member takes the local path', async t => {
+  t.after(() => installHubInterlockForTest(undefined));
+  const store = bareLost();
+  assert.equal((await operatorFor(store)()).ok, true);
+  operatorModule.importStart(store, 'codex:import-member');
+  store.beginTransition('codex:import-member', 'import', 'import-aborted', COMPANY);
+  assert.equal(store.resolveTransition('codex:import-member', 'import-aborted', 'abort').state, 'unknown');
+  assert.equal((await owner({ projection: HUB.shadow })('legacy')).ok, true);
+  const successor = new HubInterlock({ store: new HubInterlockStore(store.file), evidenceOf: member, pilotCompany: COMPANY });
+  assert.equal(send(successor, 'codex:import-member', 'owner-ui'), 'local:clear', 'the member of the aborted import');
+  assert.equal(send(successor, 'codex:uncached-member', 'owner-ui'), 'local:clear', 'an untouched member');
+});
+
+// SP-A6d correction 1 (supervisor decision 2026-12-28): one predicate for the legacy frame, the admission mark and the
+// Stop decision. A leftover record counts as untouched when it is visible, unknown and names no launch, every live scope
+// of the session is in one company (any number of scopes), the record names that company or none, and that company reads
+// `legacy` now. Each term below changes an outcome.
+const agentClient = { ui: false, agentToken: 'agent-token' }, scriptClient = { ui: false };
+test('SP-A6d a member of two live scopes tried in hub mode takes the local path and can be stopped under legacy like an untouched one', async t => {
+  t.after(() => installHubInterlockForTest(undefined));
+  const store = new HubInterlockStore(next());
+  store.setCompanyMode(COMPANY, 'hub', 1);
+  const twoScopes = () => ({ kind: 'company', company: COMPANY, multipleScopes: true });
+  const interlock = new HubInterlock({ store, evidenceOf: twoScopes, pilotCompany: COMPANY });
+  assert.equal(send(interlock, 'codex:two-scope-member', 'owner-ui'), 'admission', 'hub mode: no unbound exception for two scopes');
+  assert.equal(store.identity('codex:two-scope-member').state, 'unknown');
+  store.setCompanyMode(COMPANY, 'frozen', 2);
+  store.setCompanyMode(COMPANY, 'legacy', 3);
+  assert.equal(send(interlock, 'codex:two-scope-untouched', 'owner-ui'), 'local:clear', 'an untouched member of two scopes');
+  assert.equal(send(interlock, 'codex:two-scope-member', 'owner-ui'), 'local:clear', 'the tried member of two scopes');
+  for (const client of [agentClient, scriptClient]) {
+    assert.deepEqual(interlock.stopDecision({ sessionId: 'codex:two-scope-member' }, client), { allowed: true }, 'Stop of the tried member');
+  }
+});
+
+test('SP-A6d Stop, /clear and the force-error kill by a non-owner client treat the leftover record as untouched under legacy only', async t => {
+  t.after(() => installHubInterlockForTest(undefined));
+  const store = new HubInterlockStore(next());
+  store.setCompanyMode(COMPANY, 'hub', 1);
+  const interlock = new HubInterlock({ store, evidenceOf: member, pilotCompany: COMPANY });
+  assert.equal(send(interlock, 'codex:stop-member', 'owner-ui'), 'local:clear');
+  // In hub mode the record is unbound work of the pilot company: a delegated Stop needs a grant, a script is refused.
+  assert.deepEqual(interlock.stopDecision({ sessionId: 'codex:stop-member' }, agentClient), { allowed: false, code: 'hub_grant_required' });
+  assert.deepEqual(interlock.stopDecision({ sessionId: 'codex:stop-member' }, scriptClient), { allowed: false, code: 'hub_stop_forbidden' });
+  store.setCompanyMode(COMPANY, 'frozen', 2);
+  store.setCompanyMode(COMPANY, 'legacy', 3);
+  for (const id of ['codex:untouched-member', 'codex:stop-member']) {
+    for (const client of [agentClient, scriptClient]) assert.deepEqual(interlock.stopDecision({ sessionId: id }, client), { allowed: true }, id);
+  }
+  store.setCompanyMode(COMPANY, 'frozen', 4);
+  assert.deepEqual(interlock.stopDecision({ sessionId: 'codex:stop-member' }, agentClient), { allowed: false, code: 'hub_grant_required' }, 'frozen again');
+});
+
+test('SP-A6d a visible unknown record that names a launch is refused at the entry under legacy, unmarked', async () => {
+  const store = new HubInterlockStore(next());
+  const quarantined = store.quarantineLaunchSession('launch:a6d-visible', 'codex:revealed-member');
+  const revealed = store.ownerRevealLaunch('codex:revealed-member', quarantined.version);
+  const record = store.reclassify('codex:revealed-member', revealed.version, 'unknown', COMPANY);
+  assert.deepEqual([record.state, record.hidden, record.launchId], ['unknown', false, 'launch:a6d-visible']);
+  store.setCompanyMode(COMPANY, 'legacy', 1);
+  const interlock = new HubInterlock({ store, evidenceOf: member, pilotCompany: COMPANY });
+  assert.equal(await enter(interlock, 'codex:revealed-member', 'owner-ui'), 'entry:hub_identity_unknown:unmarked');
+  assert.deepEqual(interlock.stopDecision({ sessionId: 'codex:revealed-member' }, agentClient), { allowed: false, code: 'hub_grant_required' });
+});
+
+test('SP-A6d an unknown record that names no company passes under legacy; one that names another company is refused at the entry', async () => {
+  const store = new HubInterlockStore(next());
+  store.recordFirst('codex:nameless-member', 'unknown');
+  store.setCompanyMode(COMPANY, 'hub', 1);
+  const pilot = new HubInterlock({ store, evidenceOf: member, pilotCompany: COMPANY });
+  assert.equal(send(pilot, 'codex:moved-member', 'owner-ui'), 'local:clear', 'hub mode: the unbound exception');
+  store.setCompanyMode(COMPANY, 'legacy', 2);
+  store.setCompanyMode('acme', 'legacy', 1);
+  assert.equal(send(pilot, 'codex:nameless-member', 'owner-ui'), 'local:clear', 'a record with no company');
+  // The session now belongs to acme only, while its record names the pilot company.
+  const moved = new HubInterlock({ store, evidenceOf: () => ({ kind: 'company', company: 'acme' }), pilotCompany: COMPANY });
+  assert.equal(send(moved, 'codex:acme-untouched', 'owner-ui'), 'local:clear', 'an untouched acme member');
+  assert.equal(await enter(moved, 'codex:moved-member', 'owner-ui'), 'entry:hub_identity_unknown:unmarked', 'a record of another company');
+});
+
+test('SP-A6d a freeze after a legacy route refuses a leftover record where no pilot mode check applies', () => {
+  const store = new HubInterlockStore(next());
+  store.setCompanyMode('acme', 'hub', 1);
+  const interlock = new HubInterlock({ store, evidenceOf: () => ({ kind: 'company', company: 'acme' }) });
+  assert.equal(send(interlock, 'codex:acme-member', 'owner-ui'), 'local:clear', 'hub mode: the unbound exception');
+  store.setCompanyMode('acme', 'legacy', 2);
+  const route = interlock.route({ sessionId: 'codex:acme-member', providerId: 'codex' }, { prompt: 'go' }, {});
+  assert.equal(route.local, true);
+  store.setCompanyMode('acme', 'frozen', 3);
+  assert.throws(() => route.veto(), error => error.code === 'hub_identity_changed', 'the write passed the frame of a frozen company');
 });
 
 test('SP-F4 on the real Hub build: legacy is refused while the Hub is in pilot and accepted once it is in shadow', {

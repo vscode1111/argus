@@ -38,10 +38,11 @@ export const DELIVERY_LIMITS = { coalesce: 2000, interval: 5000, reports: 4000, 
 /**
  * Local entry refusals that an owner action clears (thaw, import or abort of a transition): a report refused with one
  * waits, with no time limit, until it is delivered or the owner stops the parent (SP-A6, supervisor decision 2026-12-27).
- * `hub_identity_unknown` is kept only with the interlock's own mark (`markedAsFreeze`, corrections 4 and 5).
+ * A refusal with the interlock's own mark (`markedAsFreeze`: the unbound proof held, or a rollback to legacy since the
+ * route's read, SP-A6d) is kept too: the next attempt routes afresh.
  */
 const KEPT_ENTRY_REFUSALS = new Set(['hub_company_frozen', 'hub_identity_pending']);
-const keptEntryRefusal = (error: HubStartRefused) => KEPT_ENTRY_REFUSALS.has(error.code) || error.code === 'hub_identity_unknown' && markedAsFreeze(error);
+const keptEntryRefusal = (error: HubStartRefused) => KEPT_ENTRY_REFUSALS.has(error.code) || markedAsFreeze(error);
 /** The interlock's own vetoes at the frame (SP-A6); a provider's target check is not one of them. */
 const FRAME_VETOES = new Set(['hub_company_frozen', 'hub_identity_changed', 'hub_identity_unavailable']);
 let active: AgentDelivery | undefined;
