@@ -1648,3 +1648,196 @@ test('S3b-only messages are refused naming S3b, queue reads are empty, and local
   }
   assert.deepEqual([calls.admit.length, calls.dispatch.length], [0, 0], 'setup and refused messages never write native input');
 });
+
+// A worker thread holds the journal write lock until released (or 15 seconds, so a mutated run still ends).
+async function f3Lock(t, file) {
+  const { Worker } = require('node:worker_threads');
+  const worker = new Worker("const { parentPort, workerData } = require('node:worker_threads');"
+    + "const db = new (require('node:sqlite').DatabaseSync)(workerData);"
+    + "db.exec('BEGIN IMMEDIATE'); parentPort.postMessage('locked');"
+    + "const release = () => { db.exec('ROLLBACK'); db.close(); parentPort.close(); };"
+    + "const timer = setTimeout(release, 15000); parentPort.once('message', () => { clearTimeout(timer); release(); });",
+  { eval: true, workerData: file });
+  const exited = new Promise(resolve => worker.once('exit', resolve));
+  t.after(() => worker.terminate());
+  await new Promise((resolve, reject) => { worker.once('message', resolve); worker.once('error', reject); });
+  return { release: async () => { worker.postMessage('release'); await exited; } };
+}
+
+for (const route of ['transition', 'provider result']) test(`SP-F3 M6 a parked ${route} write commits by itself after the lock clears`, async t => {
+  const { store, adapter, calls } = fixture();
+  let key;
+  if (route === 'transition') store.reserve(key = 'op:m6-busy', WORK, 'fingerprint', OWNER);
+  else {
+    assert.equal((await send(adapter, store)).status, 'admitted');
+    key = calls.admit[0].operationKey;
+  }
+  const warnings = [], warn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  t.after(() => { console.warn = warn; });
+  const lock = await f3Lock(t, store.file);
+  const reports = [];
+  if (route === 'transition') assert.equal(store.persistTransition(key, () => store.markUnknown(key)), undefined);
+  else store.recordProviderResult(key, 'success', 'turn-1', row => reports.push(row.state));
+  const parked = () => route === 'transition' ? store.pendingTransitions.get(key)?.retry : store.providerEnds.get(key)?.retry;
+  const pending = () => route === 'transition' ? store.hasTransition(key) : store.hasProviderEnd(key);
+  await f3Wait(parked, 8000);
+  // Parked under the lock with no request: slow retries keep failing without committing or warning again.
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.ok(parked(), 'still parked while the lock is held');
+  await lock.release();
+  await f3Wait(() => !pending(), 4000);
+  const expected = route === 'transition' ? 'unknown' : 'terminal';
+  assert.equal(store.journal(key).state, expected);
+  assert.equal(new HubInterlockStore(store.file).journal(key).state, expected);
+  if (route === 'provider result') assert.deepEqual(reports, ['terminal']);
+  assert.equal(warnings.filter(line => line.includes('[hub-interlock]')).length, route === 'transition' ? 0 : 1);
+});
+
+test('SP-F3 M7 provider result retries yield while a worker holds the journal lock', async t => {
+  const { store, adapter, calls } = fixture();
+  assert.equal((await send(adapter, store)).status, 'admitted');
+  const key = calls.admit[0].operationKey;
+  const lock = await f3Lock(t, store.file);
+  const attempts = [], write = store.markTerminal.bind(store);
+  store.markTerminal = (...args) => {
+    const start = performance.now();
+    try { return write(...args); } finally { attempts.push(performance.now() - start); }
+  };
+  let last = performance.now(), longestGap = 0;
+  const monitor = setInterval(() => {
+    const now = performance.now();
+    longestGap = Math.max(longestGap, now - last);
+    last = now;
+  }, 10);
+  t.after(() => clearInterval(monitor));
+  store.recordProviderResult(key, 'success', 'turn-1', () => {});
+  assert.ok(attempts[0] >= 4000, JSON.stringify(attempts));
+  last = performance.now();
+  // Parked, or committed once a blocking retry outlasted the lock: either way the bound below reports each attempt.
+  await f3Wait(() => store.providerEnds.get(key)?.retry || !store.hasProviderEnd(key), 20000);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(Math.max(longestGap, ...attempts.slice(1)) < 1000, JSON.stringify({ attempts, longestGap }));
+  assert.equal(attempts.length, 6);
+  await lock.release();
+  assert.equal(store.providerEndPending(key), false);
+  assert.deepEqual([store.journal(key).state, store.journal(key).nativeTurn], ['terminal', 'turn-1']);
+});
+
+for (const refusal of ['agent_forbidden', 'receipt_hub_conflict']) test(`SP-F3 M8 the receipt writer's ${refusal} is typed on the first answer, the repeat and the lookup`, async () => {
+  const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  const { pilotReceiptWriter } = require(path.join(out, 'backend/detachedSend'));
+  const { store, adapter, calls } = fixture({ hub: { admit: request => ({ result: 'existing', operationKey: request.operationKey,
+    state: 'terminal', version: 3, nativeTurn: 'copied-turn', outcome: 'success' }) } });
+  const file = storeFile();
+  provisionDetachedReceipts(file, 'frozen');
+  const ledger = new DetachedReceipts(file, 'frozen', () => true);
+  // The production refusals: graph authority gone (resolveAuthority), or a ledger row that holds another binding.
+  const authority = () => { if (refusal === 'agent_forbidden') throw Error('agent_forbidden'); return { identity: 'binding' }; };
+  if (refusal === 'receipt_hub_conflict') assert.equal(ledger.claim('op-1', WORK, 'other-binding', 'legacy-digest', 1), true);
+  const writer = pilotReceiptWriter(authority, { identity: 'binding', revision: 1 }, ledger, WORK);
+  const execution = { binding: 'binding', validate() {}, legacyDigest: 'legacy-digest', legacyRevision: 1, preserveReceipt: writer,
+    dispatch: () => assert.fail('a copied receipt must not dispatch') };
+  await assert.rejects(send(adapter, store, {}, execution), code(refusal));
+  await assert.rejects(send(adapter, store, {}, execution), code(refusal));
+  await assert.rejects(adapter.getDetachedReceipt({ type: 'getDetachedReceipt', operationId: 'op-1', sessionId: WORK,
+    company: COMPANY, goal: 'task-1', key: 'work', agentToken: 'token-super' }, writer, ledger.lookup.bind(ledger)), code(refusal));
+  assert.deepEqual([calls.admit.length, calls.dispatch.length], [1, 0]);
+  const ledgerDb = new (require('node:sqlite').DatabaseSync)(file);
+  try {
+    const row = ledgerDb.prepare('SELECT binding, native FROM detached_send_v1 WHERE operation=?').get('op-1');
+    assert.deepEqual(row && { ...row }, refusal === 'agent_forbidden' ? undefined : { binding: 'other-binding', native: null });
+  } finally { ledgerDb.close(); }
+});
+
+// An `unknown` row of another worker, so the next send must look it up during reconcile before it reserves.
+async function c1PriorUnknown(adapter, store, calls) {
+  const result = await send(adapter, store, { operationId: 'prior', key: 'review', sessionId: REVIEW, expectedMode: 'plan' });
+  assert.equal(result.status, 'dispatch-unknown');
+  const prior = calls.admit[0].operationKey;
+  assert.equal(store.journal(prior).state, 'unknown');
+  return prior;
+}
+
+for (const refusal of ['agent_forbidden', 'receipt_hub_conflict']) test(`correction 1: overlapping repeats both get the writer's typed ${refusal}`, async () => {
+  const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  const { pilotReceiptWriter } = require(path.join(out, 'backend/detachedSend'));
+  let releaseSecond, lookups = 0;
+  const { store, adapter, calls } = fixture({ hub: {
+    admit: request => calls.admit.length === 1 ? { result: 'authorized', operationKey: 'wrong' }
+      : { result: 'existing', operationKey: request.operationKey, state: 'terminal', version: 3, nativeTurn: 'copied-turn', outcome: 'success' },
+    // The first request's lookup answers at once; the overlapping repeat's lookup waits until the first has settled.
+    lookup: async key => {
+      if (++lookups === 2) await new Promise(resolve => { releaseSecond = resolve; });
+      return { operationKey: key, state: 'unknown-key' };
+    },
+  } });
+  await c1PriorUnknown(adapter, store, calls);
+  const file = storeFile();
+  provisionDetachedReceipts(file, 'frozen');
+  const ledger = new DetachedReceipts(file, 'frozen', () => true);
+  const authority = () => { if (refusal === 'agent_forbidden') throw Error('agent_forbidden'); return { identity: 'binding' }; };
+  if (refusal === 'receipt_hub_conflict') assert.equal(ledger.claim('op-1', WORK, 'other-binding', 'legacy-digest', 1), true);
+  const execution = { binding: 'binding', validate() {}, legacyDigest: 'legacy-digest', legacyRevision: 1,
+    preserveReceipt: pilotReceiptWriter(authority, { identity: 'binding', revision: 1 }, ledger, WORK),
+    dispatch: () => assert.fail('a copied receipt must not dispatch') };
+  const first = send(adapter, store, {}, execution).then(() => 'resolved', error => error.code);
+  const second = send(adapter, store, {}, execution).then(() => 'resolved', error => error.code);
+  assert.equal(await first, refusal);
+  await f3Wait(() => releaseSecond);
+  releaseSecond();
+  assert.equal(await second, refusal);
+  const key = calls.admit[1].operationKey;
+  assert.deepEqual([calls.admit.filter(request => request.operationKey === key).length, calls.dispatch.length], [1, 0]);
+});
+
+test('correction 1: a lookup reply that arrives after the deadline while a timer callback holds the loop fails closed', async t => {
+  const { Worker } = require('node:worker_threads');
+  // The reply comes from another thread, like a socket read, and arrives while the loop is held past the deadline.
+  const replier = new Worker("const { parentPort } = require('node:worker_threads');"
+    + "parentPort.on('message', ms => setTimeout(() => parentPort.postMessage('reply'), ms));", { eval: true });
+  t.after(() => replier.terminate());
+  await new Promise(resolve => replier.once('online', resolve));
+  const { store, adapter, calls, client } = fixture({ hub: { admit: () => ({ result: 'authorized', operationKey: 'wrong' }) } });
+  const prior = await c1PriorUnknown(adapter, store, calls);
+  let held = 0;
+  client.prepareLookup = async key => () => {
+    // Deadline 300 ms; a timer callback holds the loop from 100 to 700 ms; the reply arrives at 450 ms.
+    setTimeout(() => { const until = performance.now() + 600; while (performance.now() < until) { /* hold the loop */ } held++; }, 100);
+    replier.postMessage(450);
+    return new Promise(resolve => replier.once('message', () => resolve({ operationKey: key, state: 'unknown-key' })));
+  };
+  await assert.rejects(send(adapter, store, { operationId: 'next' }), code('hub_unavailable'));
+  assert.equal(held, 1);
+  assert.equal(store.journal(prior).state, 'unknown');
+  assert.deepEqual([calls.admit.length, calls.dispatch.length], [1, 0]);
+});
+
+test('correction 1: a parked admission waits for the parked provider end even after its own fault clears', async t => {
+  const { store, adapter, calls } = fixture();
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  for (const state of ['admitted', 'terminal']) db.exec('CREATE TRIGGER c1_' + state
+    + " BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='" + state + "' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  await send(adapter, store, {}, { binding: 'test-binding', validate() {}, dispatch: async gate => {
+    gate.commit('start', undefined, { selection: SELECTION });
+    const proc = new (require('node:events').EventEmitter)();
+    gate.observeProviderEnd(proc, () => true);
+    gate.admitted('native-parked');
+    gate.ended('success', 'native-parked');
+    proc.emit('close');
+  } });
+  const key = calls.admit[0].operationKey;
+  await f3Wait(() => store.pendingTransitions.get(key)?.retry && store.providerEnds.get(key)?.retry);
+  let admittedWrites = 0;
+  const markAdmitted = store.markAdmitted.bind(store);
+  store.markAdmitted = (...args) => { admittedWrites++; return markAdmitted(...args); };
+  db.exec('DROP TRIGGER c1_admitted');
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.deepEqual([store.journal(key).state, admittedWrites, store.hasTransition(key)], ['intent', 0, true]);
+  db.exec('DROP TRIGGER c1_terminal');
+  await f3Wait(() => !store.hasProviderEnd(key) && !store.hasTransition(key), 4000);
+  assert.deepEqual([store.journal(key).nativeTurn, store.journal(key).outcome, admittedWrites], ['native-parked', 'success', 0]);
+  assert.equal(calls.report.filter(fact => fact.operationKey === key && fact.state === 'terminal').length, 1);
+  assert.equal(calls.report.filter(fact => fact.operationKey === key && fact.state === 'admitted').length, 0);
+});

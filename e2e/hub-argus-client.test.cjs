@@ -65,8 +65,9 @@ function fakeDaemon({ key = randomBytes(32), instance = randomUUID(), serverKey,
         const seqOut = state.behavior.replySeq ?? message.seq;
         const reply = wire.sealReply(sealKeys, instanceOut, seqOut, message.id, message.method,
           state.behavior.invalidOk ? 'yes' : result.ok, state.behavior.omitBody ? undefined : result.body);
-        if (message.method === 'admit' && state.behavior.admitReplyDelay) {
-          setTimeout(() => wire.sendLine(socket, reply), state.behavior.admitReplyDelay);
+        const replyDelay = message.method === 'admit' ? state.behavior.admitReplyDelay : state.behavior.replyDelay?.[message.method];
+        if (replyDelay) {
+          setTimeout(() => wire.sendLine(socket, reply), replyDelay);
         } else {
           wire.sendLine(socket, reply);
         }
@@ -138,10 +139,10 @@ function admissionFixture(t, route, client) {
   return {
     store,
     writes: () => writes,
-    async send() {
+    async send(operationId = 'inventory') {
       const receipt = await adapter.sendDetached({
         requestId: 'send', agentToken: 'fixture-caller', company, goal: 'stock', key: 'worker',
-        operationId: 'inventory', sessionId: worker, text: 'Review inventory', expectedStoreId: adapter.authorityId(),
+        operationId, sessionId: worker, text: 'Review inventory', expectedStoreId: adapter.authorityId(),
         expectedRevision: 1, expectedMode: 'edit', observedGrants: [],
       });
       return receipt.outcome ?? receipt.status;
@@ -204,6 +205,79 @@ for (const route of ['owner UI', 'detached']) {
     assert.equal(fixture.writes(), 0);
   });
 }
+
+// SP-A2/A3 follow-up: a pending operation makes the detached send look it up during reconcile, before admission.
+// The connect (key read and handshake) runs under the client's connect deadline; only the lookup itself is timed.
+const lookups = daemon => daemon.requests.filter(request => request.method === 'lookup');
+async function pendingLookupFixture(t, { keyDelay, holdKeys, ...clientOptions } = {}, behavior = {}) {
+  let first = true, hold = false, releaseKeys;
+  const daemon = await fakeDaemon({ behavior, handlers: { ...admissionHandlers,
+    // The first admission reply names another key, so that send stays `unknown` and the next one must look it up.
+    admit: args => ({ ok: true, body: { result: 'authorized', operationKey: first ? (first = false, 'other') : args.operationKey,
+      bindingGeneration: args.bindingGeneration, windowMs: 2500 } }),
+    lookup: args => ({ ok: true, body: { operationKey: args.operationKey, state: 'unknown-key' } }),
+  } });
+  let delayKeys = 0;
+  const client = clientFor(daemon, { ...clientOptions, keys: async () => {
+    if (hold) await new Promise(resolve => { releaseKeys = resolve; });
+    if (delayKeys) await delay(delayKeys);
+    return Buffer.from(daemon.key);
+  } });
+  // Record every decoded reply of a prepared call, including one that settles after the adapter stopped waiting.
+  const decoded = [], ready = client.ready.bind(client);
+  client.ready = async () => {
+    const call = await ready();
+    return async (method, ...rest) => { const reply = await call(method, ...rest); decoded.push(method); return reply; };
+  };
+  const fixture = admissionFixture(t, 'detached', client);
+  assert.equal(await fixture.send(), 'dispatch-unknown');
+  const [pending] = fixture.store.unsettled(company);
+  assert.equal(pending.state, 'unknown');
+  client.close();
+  delayKeys = keyDelay ?? 0;
+  hold = !!holdKeys;
+  return { daemon, fixture, pending, decoded, release: () => releaseKeys?.(), held: () => !!releaseKeys,
+    next: (operationId = 'next') => fixture.send(operationId).catch(error => { if (typeof error.code !== 'string') throw error; return error.code; }) };
+}
+
+test('SP-A3 reconcile: a cold key read does not consume the lookup timeout', async t => {
+  const { daemon, fixture, pending, next } = await pendingLookupFixture(t, { keyDelay: 2500, connectTimeoutMs: 5000, callTimeoutMs: 5000 });
+  assert.equal(await next(), 'admitted');
+  assert.equal(lookups(daemon).length, 1);
+  assert.equal(admissions(daemon).length, 2);
+  assert.equal(fixture.store.journal(pending.opKey).state, 'acknowledged');
+  assert.equal(fixture.writes(), 1);
+});
+
+test('SP-A3 reconcile: a connect past its deadline fails closed and released keys send no late lookup', async t => {
+  const { daemon, fixture, pending, release, held, next } = await pendingLookupFixture(t, { holdKeys: true, connectTimeoutMs: 400 });
+  const result = next();
+  await until(() => held());
+  try {
+    assert.equal(await result, 'hub_unavailable');
+    release();
+    await delay(200);
+    assert.deepEqual([lookups(daemon).length, admissions(daemon).length, fixture.writes()], [0, 1, 0]);
+    assert.equal(fixture.store.journal(pending.opKey).state, 'unknown');
+  } finally { release(); }
+});
+
+test('SP-A3 reconcile: a connected lookup whose reply arrives after the timeout fails closed', async t => {
+  const behavior = { replyDelay: { lookup: 1800 } };
+  const { daemon, fixture, pending, decoded, next } = await pendingLookupFixture(t, { callTimeoutMs: 5000 }, behavior);
+  assert.equal(await next(), 'hub_unavailable');
+  // The late reply reaches the client and is decoded; it must not settle the row or restart the admission.
+  await until(() => decoded.includes('lookup'), 3000);
+  await delay(50);
+  assert.deepEqual([lookups(daemon).length, admissions(daemon).length, fixture.writes()], [1, 1, 0]);
+  assert.equal(fixture.store.journal(pending.opKey).state, 'unknown');
+  // Once replies are prompt, the same retry ID admits once and writes once across two sends.
+  behavior.replyDelay = {};
+  assert.equal(await next('retry'), 'admitted');
+  await next('retry');
+  assert.deepEqual([lookups(daemon).length, admissions(daemon).length, fixture.writes()], [2, 2, 1]);
+  assert.equal(fixture.store.journal(pending.opKey).state, 'acknowledged');
+});
 
 test('prepared admission refuses replacement discovery and the next call authenticates the replacement', async t => {
   const old = await fakeDaemon({ handlers: admissionHandlers });

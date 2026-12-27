@@ -237,8 +237,14 @@ export class HubAdapter {
       if (existing?.state === 'terminal') { mirror(opKey); continue; }
       if (record.state === 'reserved' && !existing) throw new AdapterError('hub_dispatch_pending');
       let disposition: HubDisposition;
-      try { disposition = await withTimeout(hub.lookup(opKey), timeout); }
-      catch { if (repair) continue; throw new AdapterError('hub_unavailable'); }
+      // The connect runs under the client's own deadline; only the lookup spends this budget. Either failure fails closed,
+      // and so does a reply that settles after the budget while the loop held the timer back (as admission checks).
+      try {
+        const send = hub.prepareLookup ? await hub.prepareLookup(opKey) : () => hub.lookup(opKey);
+        const sentAt = performance.now();
+        disposition = await withTimeout(send, timeout);
+        if (performance.now() - sentAt >= (timeout ?? 1500)) throw Error('hub_lookup_late');
+      } catch { if (repair) continue; throw new AdapterError('hub_unavailable'); }
       if (store.hasProviderEnd(opKey) || store.hasTransition(opKey)) throw new AdapterError('hub_dispatch_pending');
       if (repair) {
         const context = store.legacyRecovery(opKey), { state, nativeTurn, outcome } = disposition;
@@ -335,18 +341,20 @@ export class HubAdapter {
     const { store, hub } = this.deps;
     const { identity } = target;
     const authority: PilotReservation = { company: this.deps.company, generation: authorityGeneration, identity, caller: caller.identity, cancellation: generation };
+    let reservation: ReturnType<HubInterlockStore['reserve']>;
     try {
-      const reservation = store.reserve(opKey, identity.key, digest, this.deps.owner, execution?.legacyDigest, authority,
+      reservation = store.reserve(opKey, identity.key, digest, this.deps.owner, execution?.legacyDigest, authority,
         execution?.legacyRevision === undefined ? undefined : { operationId, binding: execution.binding, revision: execution.legacyRevision });
-      if (!reservation.created) {
-        const receipt = this.repeat(operationId, reservation.record, digest);
-        return store.existingDisposition(opKey) ? this.preserve(opKey, operationId, execution?.preserveReceipt) : receipt;
-      }
     }
     catch (error) {
       const code = (error as Error).message;
       if (['hub_identity_changed', 'hub_company_frozen', 'hub_cancelled'].includes(code)) return { operationId, status: 'refused', outcome: code };
       throw new AdapterError(code === 'hub_journal_pressure' ? code : 'hub_identity_unavailable');
+    }
+    // An overlapping repeat answers like the sequential one: its own disposition and the receipt writer's own refusal.
+    if (!reservation.created) {
+      const receipt = this.repeat(operationId, reservation.record, digest);
+      return store.existingDisposition(opKey) ? this.preserve(opKey, operationId, execution?.preserveReceipt) : receipt;
     }
     let reply: HubAdmissionReply | undefined;
     const now = this.deps.now ?? (() => performance.now());
