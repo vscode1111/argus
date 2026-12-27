@@ -1,20 +1,18 @@
 import { createHash, randomUUID } from 'crypto';
-import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { performance } from 'perf_hooks';
-import { CONFIG_PATH } from './config';
+import { CONFIG_PATH, readConfigFile, type ArgusConfig } from './config';
 import { canonicalSessionId } from '../shared/sessionId';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
 import {
-  HubInterlockStore, type ApprovedSelection, type CompanyMode, type IdentityRecord, type JournalOwner, type JournalRecord, type ManagedNode, type NodeBinding, type TransitionKind,
+  hasDurableHubAuthority, HubInterlockStore, type ApprovedSelection, type CompanyMode, type IdentityRecord, type JournalOwner, type JournalRecord, type ManagedNode, type NodeBinding, type TransitionKind,
 } from './hubInterlockStore';
 
 // Argus-local half of the Hub-centric design (Revision 4, rows 2-13 and 24, decision 2).
-// Behind the raw config key `hubInterlock` (true to enable), read once per process and
-// deliberately not in DEFAULT_CONFIG, so `updateSettings` over the WebSocket cannot switch
-// it. Off, nothing in this module runs: every caller checks hubInterlockEnabled() first.
+// Enabled by durable authority or the raw config key `hubInterlock`, which is not
+// in DEFAULT_CONFIG and cannot be switched by `updateSettings` over the WebSocket.
 
 export type HubPrincipal = 'owner-ui' | 'agent' | 'tokenless' | 'system' | 'owner-relay' | 'derived';
 export type HubWriteKind = 'start' | 'inject';
@@ -849,19 +847,53 @@ class ManagedStartGate implements HubWriteGate {
 
 // --- process-wide switch and the entry points the rest of Argus calls -----------------
 let enabled: boolean | undefined;
+let switchError: Error | undefined;
+let startupConfig: ArgusConfig | undefined;
+let startupRetry: (() => ArgusConfig) | undefined;
+let startupRecovery: (() => void) | undefined;
 let instance: HubInterlock | undefined;
 let pilotApi: import('./hubService').HubServiceApi | undefined;
 function readSwitch(): boolean {
-  try { return (JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) as { hubInterlock?: unknown }).hubInterlock === true; }
-  catch { return false; }
+  try { if (((startupConfig ?? readConfigFile()) as { hubInterlock?: unknown }).hubInterlock === true) return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return hasDurableHubAuthority(hubInterlockDbPath());
+}
+export function initializeHubInterlock(config: ArgusConfig | undefined, retry: () => ArgusConfig): boolean {
+  startupConfig = config;
+  if (!config) {
+    startupRetry = retry;
+    switchError = Error('hub_identity_unavailable');
+    return true;
+  }
+  return hubInterlockEnabled();
+}
+/** Recovery becomes eligible only after the daemon is ready and authority is verified. */
+export function recoverHubWhenVerified(recover: () => void): void {
+  startupRecovery = recover;
+  hubInterlockEnabled();
 }
 export function hubInterlockDbPath(): string {
   return process.env.ARGUS_HUB_INTERLOCK_DB || path.join(path.dirname(CONFIG_PATH), 'hub-interlock.sqlite');
 }
-/** Latched for the process lifetime; changing the switch needs a server restart. */
-export function hubInterlockEnabled(): boolean { return enabled ??= readSwitch(); }
-/** WebSocket routing has already latched the switch. Cold local reads must do no I/O. */
-export function hubInterlockActive(): boolean { return enabled === true; }
+/** Latch only a verified result. Uncertainty must use the protected path and retry. */
+export function hubInterlockEnabled(): boolean {
+  try {
+    startupConfig ??= startupRetry?.();
+    enabled ??= readSwitch();
+    if (enabled && startupRecovery) queueMicrotask(startupRecovery);
+    startupRecovery = undefined;
+    startupRetry = undefined;
+    switchError = undefined;
+    return enabled;
+  } catch (error) {
+    switchError = error instanceof HubStartRefused ? error : Error('hub_identity_unavailable');
+    return true;
+  }
+}
+/** Startup or WebSocket routing has checked the switch. Cold local reads do no I/O. */
+export function hubInterlockActive(): boolean { return enabled === true || switchError !== undefined; }
 export function hubPilotService(): import('./hubService').HubServiceApi | undefined {
   if (pilotApi) return pilotApi;
   const service = require('./hubService') as typeof import('./hubService');
@@ -872,6 +904,7 @@ export function hubPilotService(): import('./hubService').HubServiceApi | undefi
 }
 export function hubInterlock(): HubInterlock {
   if (!hubInterlockEnabled()) throw Error('hub_interlock_disabled');
+  if (switchError) throw switchError;
   if (instance) return instance;
   const store = new HubInterlockStore(hubInterlockDbPath());
   const api = hubPilotService();
@@ -892,7 +925,14 @@ export function hubInterlock(): HubInterlock {
   } });
 }
 /** Tests only: install an instance (or disable with undefined) without touching the config. */
-export function installHubInterlockForTest(value: HubInterlock | undefined): void { instance = value; enabled = !!value; }
+export function installHubInterlockForTest(value: HubInterlock | undefined): void {
+  instance = value;
+  enabled = !!value;
+  switchError = undefined;
+  startupConfig = undefined;
+  startupRetry = undefined;
+  startupRecovery = undefined;
+}
 
 /** Owner Stop: never throws, whatever the state of the durable store. */
 export function cancelHubStart(state: SessionState): void {
@@ -948,7 +988,11 @@ export function tagHubPrincipal(input: object, principal: HubPrincipal, token?: 
 /** The provider's entry point: synchronous, so a local conversation keeps its own path and timing. */
 export function routeHubSend(state: SessionState, input: TurnInput, options: HubAdmitOptions): HubRoute {
   let interlock: HubInterlock;
-  try { interlock = hubInterlock(); } catch { refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store is unavailable'); }
+  try { interlock = hubInterlock(); }
+  catch (error) {
+    if (error instanceof HubStartRefused) throw error;
+    refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store is unavailable');
+  }
   return interlock.route(state, input, options);
 }
 

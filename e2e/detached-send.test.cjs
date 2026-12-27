@@ -9,7 +9,7 @@ const { homedir } = require('node:os');
 const { privateQuestionServer } = require('./fixtures/private-question-server.cjs');
 const { WebSocket } = require('ws');
 
-async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot, pilotOwnerKey, company) {
+async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot, pilotOwnerKey, company, daemon = false) {
   const server = await privateQuestionServer({
     providerPreload: path.join(__dirname, 'fixtures/delivery-spawn.cjs'),
     serverPreload: path.join(__dirname, shadow ? 'fixtures/detached-shadow.cjs' : 'fixtures/detached-rpc.cjs'),
@@ -18,6 +18,7 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
     pilotOwnerKey,
     captureIdentity: true,
     detachedOwner,
+    daemon,
     managedApprovals,
     queueLimits,
     entryGraceMs: 30000,
@@ -64,6 +65,62 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
     expectedStoreId: snapshot.storeId, expectedRevision: snapshot.scopes.find(s => s.goal === scope.goal).revision,
     expectedMode: worker.mode, observedGrants: snapshot.edges.filter(e => e.to === id).map(e => e.grantId) };
   return { server, parent, client, request, operation, owner, registerWorker, worker };
+}
+
+for (const [fault, damage] of [
+  ['empty settings', () => ''],
+  ['trailing comma', raw => raw.replace(/}$/, ',}')],
+  ['absent switch', raw => { const config = JSON.parse(raw); delete config.hubInterlock; return JSON.stringify(config); }],
+  ['recreated store', raw => { const config = JSON.parse(raw); delete config.hubInterlock; return JSON.stringify(config); }],
+]) {
+  test(`SP-F1 daemon refuses a managed detached send after restart with ${fault}`, async t => {
+    const { server, operation, request, owner } = await fixture(t, true, undefined, false, 'claude', undefined,
+      false, undefined, 'scub111g', true);
+    const { HubInterlockStore } = require('../out/backend/hubInterlockStore');
+    const file = path.join(server.dir, 'hub-interlock.sqlite');
+    let store = new HubInterlockStore(file);
+    store.recordFirst(operation.sessionId, 'plain');
+    store.beginTransition(operation.sessionId, 'adopt', 'inventory-adopt', operation.company);
+    store.resolveTransition(operation.sessionId, 'inventory-adopt', 'commit', {
+      bindingGeneration: 1,
+      mode: operation.expectedMode,
+      selection: { providerId: 'codex', model: 'inventory-model', effort: 'low', thinking: true },
+    });
+    store.setCompanyMode(operation.company, 'hub', 1);
+    if (fault === 'recreated store') {
+      fs.unlinkSync(file);
+      store = new HubInterlockStore(file);
+      assert.equal(store.companyMode(operation.company).mode, 'frozen');
+    }
+    const raw = JSON.stringify({ ...JSON.parse(fs.readFileSync(server.config, 'utf8')), hubInterlock: true });
+    fs.writeFileSync(server.config, raw);
+    const damaged = damage(raw);
+    fs.writeFileSync(server.config, damaged);
+
+    // Restore only the already-proven caller across the process boundary.
+    const preload = path.join(server.dir, 'fixture-caller.cjs');
+    fs.writeFileSync(preload, `
+      const channel = require(${JSON.stringify(require.resolve('../out/backend/channel'))});
+      const caller = ${JSON.stringify({ sessionId: owner, workspaceDir: server.dir, selection: { providerId: 'claude' } })};
+      const find = channel.findAgentState;
+      channel.findAgentState = token => token === process.env.ARGUS_TEST_RESTORED_TOKEN ? caller : find(token);
+    `);
+    fs.writeFileSync(marker(server, 'count-attempts'), '');
+    await server.restart({ preload, env: { ARGUS_TEST_RESTORED_TOKEN: operation.agentToken } });
+    const socket = await server.connect();
+    const reply = await request(socket, { type: 'sendDetached', ...operation, text: 'Review the inventory' });
+    const preserveDamaged = fault === 'empty settings' || fault === 'trailing comma';
+    assert.deepEqual({
+      refused: !reply.ok,
+      attempts: fs.existsSync(marker(server, 'attempts')),
+      journalUnits: store.usedUnits(),
+      ...(preserveDamaged && { settings: fs.readFileSync(server.config, 'utf8') }),
+    }, {
+      refused: true, attempts: false, journalUnits: 0,
+      ...(preserveDamaged && { settings: damaged }),
+    });
+    if (fault === 'trailing comma') assert.match(fs.readFileSync(server.config, 'utf8'), /"hubInterlock":true/);
+  });
 }
 
 const pilotBuild = {

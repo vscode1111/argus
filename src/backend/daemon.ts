@@ -7,9 +7,9 @@ import { startServer } from './index';
 import { verifyPasswordAsync } from './auth';
 import type { TransferOperatorOptions } from './agentTransferHttp';
 import { broadcastToAllChannels } from './channel';
-import { readConfig, selectHubData, selectHubVaultLib } from './config';
+import { DEFAULT_CONFIG, readStartupConfig, readVerifiedConfig, selectHubData, selectHubVaultLib, type ArgusConfig } from './config';
 import { stopHubVaultProbes } from './hubVaultProbe';
-import { hubInterlock, hubInterlockEnabled } from './hubInterlock';
+import { hubInterlock, HubStartRefused, initializeHubInterlock, recoverHubWhenVerified } from './hubInterlock';
 import { loadTlsSettings } from './tls';
 import { scheduleModelDataRefresh } from './modelData';
 import { readServerVersion } from './version';
@@ -29,20 +29,34 @@ import {
 // clients. Started on demand by the launcher (cmd/start-argus-daemon.bat /
 // `yarn daemon`); the extension is connect-only and never spawns its own server.
 
-const cfg = readConfig();
-selectHubData(cfg);
-selectHubVaultLib(cfg);
-const detachedMode = cfg.detachedMode === true;
-const detachedOwner = (process.env.ARGUS_DETACHED_OWNER ?? (detachedMode ? '1' : '0')) === '1';
-const exclusiveGraphLease = (process.env.ARGUS_TRANSFER_EXCLUSIVE ?? (detachedMode ? '1' : '0')) === '1';
-// Idle precedence: ARGUS_DAEMON_IDLE_MS env (used by e2e) > argus.json daemonIdleMs
-// > 10 min. Port precedence: ARGUS_DAEMON_PORT env > argus.json daemonPort > 3017.
-// The discovery file records the actual port, so the extension and the daemon-served
-// browser pick it up automatically. Both need a daemon restart to apply.
-const IDLE_TIMEOUT_MS = Number(process.env.ARGUS_DAEMON_IDLE_MS) || cfg.daemonIdleMs || 10 * 60 * 1000;
-const PORT = process.env.ARGUS_DAEMON_PORT
-  ? parseInt(process.env.ARGUS_DAEMON_PORT, 10)
-  : (cfg.daemonPort || DEFAULT_DAEMON_PORT);
+// Listener, idle timeout and graph lease options are fixed for the running server.
+function daemonSettings(config: ArgusConfig) {
+  const detached = config.detachedMode === true ? '1' : '0';
+  return {
+    detachedOwner: (process.env.ARGUS_DETACHED_OWNER ?? detached) === '1',
+    exclusiveGraphLease: (process.env.ARGUS_TRANSFER_EXCLUSIVE ?? detached) === '1',
+    idleTimeoutMs: Number(process.env.ARGUS_DAEMON_IDLE_MS) || config.daemonIdleMs || 10 * 60 * 1000,
+    port: process.env.ARGUS_DAEMON_PORT ? parseInt(process.env.ARGUS_DAEMON_PORT, 10) : (config.daemonPort || DEFAULT_DAEMON_PORT),
+  };
+}
+function selectHubSettings(config: ArgusConfig): void {
+  selectHubData(config);
+  selectHubVaultLib(config);
+}
+
+const startupConfig = readStartupConfig();
+const runningSettings = daemonSettings(startupConfig ?? DEFAULT_CONFIG);
+const { detachedOwner, exclusiveGraphLease, idleTimeoutMs: IDLE_TIMEOUT_MS, port: PORT } = runningSettings;
+if (startupConfig) selectHubSettings(startupConfig);
+const recoverHub = initializeHubInterlock(startupConfig, () => {
+  const config = readVerifiedConfig();
+  if (!config) throw Error('hub_identity_unavailable');
+  const recovered = daemonSettings(config);
+  if ((Object.keys(recovered) as (keyof typeof recovered)[]).some(key => recovered[key] !== runningSettings[key]))
+    throw new HubStartRefused('hub_startup_restart_required', 'Restart the daemon to apply the recovered startup settings.');
+  selectHubSettings(config);
+  return config;
+});
 const MODEL = process.env.ARGUS_MODEL ?? '';
 // Explicit maintenance mode retains Hub intake while disabling super dispatch.
 const QUEUE_ONLY_SUPER = process.env.ARGUS_SUPER_NOTIFY_MODE === 'queue-only';
@@ -233,11 +247,11 @@ async function listen(attempt = 0): Promise<void> {
       startedAt: Date.now(),
     };
     writeDaemonInfo(registration);
-    if ((cfg as { hubInterlock?: unknown }).hubInterlock === true && hubInterlockEnabled()) {
-      // Startup recovery may wait for the Hub. Leave the local server ready, and the admission gate
-      // will repeat reconciliation if startup cannot obtain the required proof.
-      void Promise.resolve().then(() => hubInterlock().recoverPilotAtStartup()).catch(error => {
-        console.warn('[argus-daemon] Pilot recovery pending:', (error as Error).message);
+    if (recoverHub) {
+      recoverHubWhenVerified(() => {
+        void Promise.resolve().then(() => hubInterlock().recoverPilotAtStartup()).catch(error => {
+          console.warn('[argus-daemon] Pilot recovery pending:', (error as Error).message);
+        });
       });
     }
     // unref: re-asserting our registration is housekeeping, never a reason to keep the

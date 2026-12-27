@@ -37,8 +37,12 @@ async function privateQuestionServer(options = {}) {
   if (options.captureIdentity) env.ARGUS_TEST_CAPTURE_IDENTITY = '1';
   for (const key of Object.keys(env)) if (/^(CODEX_|CLAUDE|ANTHROPIC_|VSCODE_|ARGUS_AGENT_(?:SCOPE_)?TOKEN$|ARGUS_DAEMON_PORT$)/.test(key)) delete env[key];
   const preload = options.serverPreload || process.env.ARGUS_TEST_SERVER_PRELOAD;
+  if (options.daemon) Object.assign(env, { ARGUS_DAEMON_PORT: '0', ARGUS_TRANSFER_EXCLUSIVE: '1',
+    ARGUS_DETACHED_OWNER: '1', ARGUS_MODEL_REFRESH: '0', ARGUS_USAGE_POLL: '0' });
+  let restartPreload;
   const launch = () => spawn(process.execPath, ['--require', path.join(__dirname, 'private-runtime-home.cjs'), ...(preload ? ['--require', preload] : []), '--require', options.providerPreload || path.join(__dirname, 'question-spawn.cjs'),
-    path.join(__dirname, 'identity-server.cjs'), discovery], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    ...(restartPreload ? ['--require', restartPreload] : []),
+    ...(options.daemon ? [path.join(root, 'out/backend/daemon.js')] : [path.join(__dirname, 'identity-server.cjs'), discovery])], { cwd: root, env, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
   let server = launch();
   const spawns = [], sockets = []; server.on('message', message => spawns.push(message));
   const alive = () => { try { process.kill(server.pid, 0); return true; } catch (error) { if (error.code === 'ESRCH') return false; throw error; } };
@@ -75,6 +79,8 @@ async function privateQuestionServer(options = {}) {
     const info = await ready();
     async function restart(changes = {}) {
       await stop();
+      restartPreload = changes.preload ?? restartPreload;
+      Object.assign(env, changes.env);
       if (changes.detachedOwner !== undefined) env.ARGUS_TEST_DETACHED_OWNER = changes.detachedOwner ? '1' : '0';
       if (changes.exclusive !== undefined) env.ARGUS_TEST_EXCLUSIVE = changes.exclusive ? '1' : '0';
       if (fs.existsSync(discovery)) fs.unlinkSync(discovery);
