@@ -49,10 +49,11 @@ const deferred = () => { let resolve; const promise = new Promise(done => { reso
 
 /**
  * A frozen company with one projected binding for `id`. `claudeSuper` projects `id` as the company's Claude
- * super; otherwise `id` is a team binding under a managed Codex super.
+ * super; otherwise `id` is a team binding under a managed Codex super. `lost` reopens the store after its identity
+ * marker was lost and records the owner's exit to frozen.
  */
-function setup(t, { id = WORK, node = WORK_NODE, claudeSuper = false, seed } = {}) {
-  const store = new HubInterlockStore(path.join(dir, `store-${++files}.sqlite`));
+function setup(t, { id = WORK, node = WORK_NODE, claudeSuper = false, seed, lost = false } = {}) {
+  let store = new HubInterlockStore(path.join(dir, `store-${++files}.sqlite`));
   store.setCompanyMode(COMPANY, 'hub', 1);
   if (!claudeSuper) {
     store.recordFirst(SUPER, 'plain');
@@ -61,6 +62,7 @@ function setup(t, { id = WORK, node = WORK_NODE, claudeSuper = false, seed } = {
   }
   store.setCompanyMode(COMPANY, 'frozen', 2);
   seed?.(store);
+  if (lost) store = lostReopen(store, true);
   const selection = claudeSuper ? CLAUDE_SELECTION : SELECTION;
   const bound = claudeSuper ? SUPER_NODE : node;
   const decisions = [];
@@ -95,6 +97,20 @@ function setup(t, { id = WORK, node = WORK_NODE, claudeSuper = false, seed } = {
   const run = (extra = {}, operate = operator) =>
     operate(JSON.stringify({ type: 's3aPilot', action: 'import', sessionId: id, bindingGeneration: 1, ownerKey, ...extra }));
   return { store, decisions, states, run, evidence, operator };
+}
+
+/** The same store file reopened after its identity marker was lost; `exit` records the owner's exit to frozen. */
+function lostReopen(store, exit = false) {
+  fs.writeFileSync(`${store.file}.store-id`, 'gone\n');
+  const reopened = new HubInterlockStore(store.file);
+  assert.equal(reopened.lostState, true);
+  if (exit) reopened.ownerExitLostState(COMPANY, 'The store was lost; imports go on frozen', '2026-12-27', 'frozen');
+  return reopened;
+}
+function frozenStore() {
+  const store = new HubInterlockStore(path.join(dir, `store-${++files}.sqlite`));
+  store.setCompanyMode(COMPANY, 'frozen', 2);
+  return store;
 }
 
 function proofRows(store) {
@@ -216,6 +232,52 @@ test('import is refused when the identity record changes while the read is in fl
   assert.equal(decisions.length, 0);
   assert.equal(store.identity(WORK).state, 'unknown');
   assert.deepEqual(proofRows(store), []);
+});
+
+// After a loss an unrecorded session may have been managed, so its import starts from unknown (SP-F4). The operator
+// records nothing before the proof (A8-a), so the store applies that rule in the proof's transaction.
+test('O2: on a lost store an import with no record starts from unknown for the company, and an abort returns there', () => {
+  const store = lostReopen(frozenStore());
+  const pending = store.beginImport(WORK, 'import-lost', COMPANY, 0, 'codex-thread-idle');
+  assert.deepEqual([pending.state, pending.priorState, pending.company], ['pending', 'unknown', COMPANY]);
+  assert.deepEqual(proofRows(store), [[WORK, 'import-lost', 'codex-thread-idle']]);
+  const aborted = store.resolveTransition(WORK, 'import-lost', 'abort');
+  assert.deepEqual([aborted.state, aborted.company], ['unknown', COMPANY]);
+});
+
+test('O2: on a store that was never lost an import with no record starts from plain, and an abort returns there', () => {
+  const store = frozenStore();
+  assert.equal(store.lostState, false);
+  const pending = store.beginImport(WORK, 'import-plain', COMPANY, 0, 'codex-thread-idle');
+  assert.deepEqual([pending.state, pending.priorState], ['pending', 'plain']);
+  assert.equal(store.resolveTransition(WORK, 'import-plain', 'abort').state, 'plain');
+});
+
+test('O2: on a lost store a proof taken against an absent record is refused once a record appeared', () => {
+  const store = lostReopen(frozenStore());
+  store.recordFirst(WORK, 'unknown', COMPANY);
+  assert.throws(() => store.beginImport(WORK, 'import-stale', COMPANY, 0, 'codex-thread-idle'), /hub_identity_changed/);
+  assert.deepEqual([store.identity(WORK).state, store.identity(WORK).version], ['unknown', 1]);
+  assert.deepEqual(proofRows(store), []);
+});
+
+test('O2: an owner import on an exited lost store records nothing when its proof is refused and starts from unknown once accepted', async t => {
+  const { store, decisions, states, run } = setup(t, { lost: true });
+  assert.equal(store.lostStateExited(COMPANY), true);
+  const cold = await run();
+  assert.equal(cold.code, 'hub_import_target_cold');
+  assert.equal(store.identity(WORK), undefined, 'a refused proof leaves no identity record behind, even after a loss');
+  assert.deepEqual(proofRows(store), []);
+  assert.equal(decisions.length, 0);
+  states.push(runtime(idle()).state);
+  let atDecide;
+  const decide = interlockModule.hubInterlock().hub.decide;
+  interlockModule.hubInterlock().hub.decide = async (...args) => { atDecide = store.identity(WORK); return decide(...args); };
+  const result = await run();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual([atDecide.state, atDecide.priorState, atDecide.company], ['pending', 'unknown', COMPANY]);
+  assert.deepEqual(proofRows(store), [[WORK, decisions[0].transitionId, 'codex-thread-idle']]);
+  assert.equal(store.identity(WORK).state, 'managed');
 });
 
 test('a proof record that cannot be written leaves no pending identity and asks no Hub', async t => {
