@@ -357,7 +357,8 @@ export class HubInterlock {
     const plainEvidence = evidence.kind === 'none' && !this.store.lostState;
     if (!record) return this.store.recordFirst(sessionId, plainEvidence ? 'plain' : 'unknown', company);
     if (record.state === 'plain' && evidence.kind !== 'none') return this.store.reclassify(sessionId, record.version, 'unknown', company);
-    if (record.state === 'unknown' && plainEvidence && !record.hidden && !record.launchId) {
+    // A settled import whose prior scope was not recorded keeps its fence (`priorState`): no evidence makes it plain.
+    if (record.state === 'unknown' && plainEvidence && !record.hidden && !record.launchId && !record.priorState) {
       return this.store.reclassify(sessionId, record.version, 'plain');
     }
     return record;
@@ -395,7 +396,7 @@ export class HubInterlock {
       }
       const record = snapshot.record;
       return !record || (record.state === 'plain' || record.state === 'unknown') && !record.hidden && !record.launchId
-        && !record.transitionId && record.bindingGeneration === undefined && record.priorState !== 'managed';
+        && !record.transitionId && record.bindingGeneration === undefined && record.priorState === undefined;
     } catch { return false; }
   }
   /** The caller's own managed node, or undefined: what a delegated action needs to prove, read from the identity record. */

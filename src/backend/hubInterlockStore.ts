@@ -125,6 +125,26 @@ function selectIdentity(db: Database, identityKey: string): IdentityRecord | und
   const row = db.prepare('SELECT * FROM hub_identity WHERE key=?').get(key(identityKey, 'identity')) as IdentityRow | undefined;
   return row && identityFromRow(row);
 }
+/**
+ * The identity scope an owner import started from, recorded with its pending row (A8-a merge fix 5): the prior state, its
+ * company or an explicit absence (NULL), and whether the prior record carried the retained fence. The pending row's own
+ * company is the importing company, so a rollback restores the scope from here. Created on first use.
+ */
+type ImportPrior = { state: 'plain' | 'unknown'; company?: string; fenced: boolean };
+function insertImportPrior(db: Database, record: IdentityRecord, transitionId: string): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS hub_import_prior (
+    identity_key TEXT NOT NULL, transition_id TEXT NOT NULL, prior_state TEXT NOT NULL CHECK(prior_state IN ('plain','unknown')),
+    prior_company TEXT, fenced INTEGER NOT NULL CHECK(fenced IN (0,1)), PRIMARY KEY (identity_key, transition_id)
+  )`);
+  db.prepare('INSERT INTO hub_import_prior VALUES (?,?,?,?,?)')
+    .run(record.key, transitionId, record.state, record.company ?? null, record.priorState !== undefined ? 1 : 0);
+}
+function selectImportPrior(db: Database, identityKey: string, transitionId: string): ImportPrior | undefined {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_import_prior'").get()) return undefined;
+  const row = db.prepare('SELECT prior_state, prior_company, fenced FROM hub_import_prior WHERE identity_key=? AND transition_id=?')
+    .get(identityKey, transitionId) as { prior_state: 'plain' | 'unknown'; prior_company: string | null; fenced: number } | undefined;
+  return row && { state: row.prior_state, ...(row.prior_company !== null && { company: row.prior_company }), fenced: row.fenced === 1 };
+}
 // Created on first use, like hub_owner_settlement: an import proof never changes the schema version.
 const PROOF_AUTHORITY_COLUMNS = [['store_id', 'TEXT'], ['lost', 'INTEGER'], ['exit_id', 'INTEGER']] as const;
 function proofAuthorityColumns(db: Database): Set<string> {
@@ -351,6 +371,13 @@ export class HubInterlockStore {
     try { return write(); } finally { this.retryingWrite = previous; }
   }
   private transaction<T>(action: (db: Database) => T): T { return this.database(db => inImmediateTransaction(db, action)); }
+  /** A read that never creates a missing ledger: a missing file at the path is not this store. */
+  private read<T>(action: (db: Database) => T): T {
+    try { return withDurableLedger(this.file, action, { failFast: this.retryingWrite, readOnly: true }); } catch (error) {
+      if (!fs.existsSync(this.file)) throw refusal('hub_store_authority_changed', NOT_THIS_STORE);
+      throw error;
+    }
+  }
 
   // --- identity records ---------------------------------------------------------------
   identity(identityKey: string): IdentityRecord | undefined { return this.database(db => selectIdentity(db, identityKey)); }
@@ -359,7 +386,7 @@ export class HubInterlockStore {
    * Throws the refusal when the ledger at this path is not this store or is lost with no owner exit for the company.
    */
   importSnapshot(identityKey: string, company: string): { record?: IdentityRecord; authority: ImportAuthority } {
-    return this.database(db => ({ authority: this.importAuthorityNow(db, company), record: selectIdentity(db, identityKey) }));
+    return this.read(db => ({ authority: this.importAuthorityNow(db, company), record: selectIdentity(db, identityKey) }));
   }
   /**
    * The import authority the ledger `db` has open states now. Its durable store ID and the marker must be this store's.
@@ -390,7 +417,7 @@ export class HubInterlockStore {
    * Returns the checked pending record: the Hub request is built from it, not from a later read.
    */
   checkImportBeforeHub(identityKey: string, transitionId: string, company: string, authority: ImportAuthority): IdentityRecord {
-    return this.database(db => {
+    return this.read(db => {
       this.requireImportAuthority(db, company, authority);
       const current = selectIdentity(db, identityKey);
       if (current?.state !== 'pending' || current.transitionKind !== 'import' || current.transitionId !== transitionId) throw Error('hub_identity_changed');
@@ -403,7 +430,7 @@ export class HubInterlockStore {
     if (this.readMarker() !== this.storeId) return undefined;
     return this.database(db => db.prepare(`SELECT m.store_id AS storeId, i.version, a.mode, a.generation
       FROM hub_identity i JOIN hub_company_authority a ON a.company=i.company JOIN hub_meta m ON m.id=1
-      WHERE i.key=? AND i.company=? AND i.state='unknown' AND i.hidden=0 AND i.launch_id IS NULL
+      WHERE i.key=? AND i.company=? AND i.state='unknown' AND i.hidden=0 AND i.launch_id IS NULL AND i.prior_state IS NULL
         AND m.store_id=? AND m.lost_state=0`).get(identityKey, company, this.storeId)) as
       { storeId: string; version: number; mode: CompanyMode; generation: number } | undefined;
   }
@@ -468,7 +495,7 @@ export class HubInterlockStore {
       const current = selectIdentity(db, identityKey);
       if (!current || current.version !== expectedVersion) throw Error('hub_identity_changed');
       if (current.state !== 'plain' && current.state !== 'unknown') throw Error('hub_identity_not_reclassifiable');
-      if (state === 'plain' && (current.hidden || current.launchId)) throw Error('hub_identity_owner_resolution_required');
+      if (state === 'plain' && (current.hidden || current.launchId || current.priorState)) throw Error('hub_identity_owner_resolution_required');
       return this.writeIdentity(db, { key: identityKey, state, hidden: current.hidden,
         ...(current.launchId && { launchId: current.launchId }), ...(state === 'unknown' && company && { company }) }, current);
     });
@@ -523,7 +550,7 @@ export class HubInterlockStore {
       .get(identityKey);
   }
   outstandingOperations(company: string, identityKey?: string): OutstandingOperation[] {
-    return this.database(db => this.outstandingRows(db, key(company, 'company'), identityKey));
+    return this.read(db => this.outstandingRows(db, key(company, 'company'), identityKey));
   }
   private outstandingRows(db: Database, company: string, identityKey?: string): OutstandingOperation[] {
     const rows = db.prepare(`SELECT j.op_key, j.identity_key, j.state, json_extract(r.context,'$.operationId') AS operation_id
@@ -600,6 +627,7 @@ export class HubInterlockStore {
       return this.writeIdentity(db, { key: current.key, state: 'unknown', hidden: true, company: current.company,
         ...(current.key.startsWith('launch:') ? {} : { launchId: current.launchId }) }, current);
     }
+    if (decision === 'abort' && current.transitionKind === 'import') return this.restoreImportPrior(db, current);
     const toManaged = decision === 'commit' ? current.transitionKind !== 'release' : current.priorState === 'managed';
     if (decision === 'commit' && toManaged && (!managed || !Number.isSafeInteger(managed.bindingGeneration))) {
       throw Error('hub_transition_binding_missing');
@@ -616,6 +644,21 @@ export class HubInterlockStore {
     if (decision === 'commit' && toManaged && managed?.node && !current.key.startsWith('launch:')) this.writeBinding(db, current.key, current.company!, checkedNode(managed.node));
     if (decision === 'commit' && !toManaged) db.prepare('DELETE FROM hub_binding WHERE identity_key=?').run(current.key);
     return written;
+  }
+  /**
+   * An aborted or settled import returns to the identity it started from: the prior state and its scope, including the
+   * absence of a company, never the importing company the pending row carries. A row from a build that recorded no prior
+   * scope and started from `unknown` cannot say which company it had: it becomes an unscoped `unknown` that keeps the
+   * retained fence (`priorState` on a settled record), so neither the unbound owner route nor a reclassification to plain
+   * applies to it. A prior `plain` record never carries a company, so it is restored exactly.
+   */
+  private restoreImportPrior(db: Database, current: IdentityRecord): IdentityRecord {
+    const recorded = selectImportPrior(db, current.key, current.transitionId!);
+    const prior: ImportPrior = recorded ?? (current.priorState === 'unknown' ? { state: 'unknown', fenced: true } : { state: 'plain', fenced: false });
+    const launchId = current.launchId && { launchId: current.launchId };
+    return this.writeIdentity(db, { key: current.key, state: prior.state, hidden: current.hidden, ...launchId,
+      ...(prior.state === 'unknown' && prior.company && { company: prior.company }),
+      ...(prior.state === 'unknown' && prior.fenced && { priorState: 'unknown' as const }) }, current);
   }
   private writeBinding(db: Database, identityKey: string, company: string, node: NodeBinding): void {
     db.prepare(`INSERT INTO hub_binding VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(identity_key) DO UPDATE SET company=excluded.company,
@@ -673,14 +716,14 @@ export class HubInterlockStore {
       .all(key(company, 'company')) as { identityKey: string; team: string; role: string }[]);
   }
   companyTransitions(company: string): IdentityRecord[] {
-    return this.database(db => (db.prepare("SELECT * FROM hub_identity WHERE company=? AND state IN ('pending','managed') ORDER BY key")
+    return this.read(db => (db.prepare("SELECT * FROM hub_identity WHERE company=? AND state IN ('pending','managed') ORDER BY key")
       .all(key(company, 'company')) as IdentityRow[]).map(identityFromRow));
   }
 
   // --- company authority --------------------------------------------------------------
   /** No row means legacy, except after lost state, where it fails closed as frozen. */
   companyMode(company: string): { mode: CompanyMode; generation: number; transitionId?: string } {
-    const row = this.database(db => db.prepare('SELECT mode,generation,transition_id FROM hub_company_authority WHERE company=?')
+    const row = this.read(db => db.prepare('SELECT mode,generation,transition_id FROM hub_company_authority WHERE company=?')
       .get(key(company, 'company'))) as { mode: CompanyMode; generation: number; transition_id: string | null } | undefined;
     if (!row) return { mode: this.lostState ? 'frozen' : 'legacy', generation: 0 };
     return { mode: row.mode, generation: row.generation, ...(row.transition_id && { transitionId: row.transition_id }) };
@@ -1036,9 +1079,10 @@ export class HubInterlockStore {
       this.requireImportAuthority(db, company, authority);
       const current = selectIdentity(db, identityKey);
       if ((current?.version ?? 0) !== expectedVersion) throw Error('hub_identity_changed');
-      if (!current) this.writeIdentity(db, authority.lost ? { key: identityKey, state: 'unknown', hidden: false, company } : { key: identityKey, state: 'plain', hidden: false });
+      const prior = current ?? this.writeIdentity(db, authority.lost ? { key: identityKey, state: 'unknown', hidden: false, company } : { key: identityKey, state: 'plain', hidden: false });
       const pending = this.begin(db, identityKey, 'import', transitionId, company);
       insertImportProof(db, identityKey, transitionId, proof, authority);
+      insertImportPrior(db, prior, pending.transitionId!);
       return pending;
     });
   }
@@ -1085,7 +1129,9 @@ export class HubInterlockStore {
         identity_key TEXT NOT NULL, transition_id TEXT NOT NULL, previous_state TEXT NOT NULL, resulting_state TEXT NOT NULL,
         quote TEXT NOT NULL, quote_date TEXT NOT NULL, settled_at INTEGER NOT NULL, PRIMARY KEY (identity_key, transition_id)
       )`);
+      const recordedPrior = selectImportPrior(db, current.key, current.transitionId!);
       const previous = JSON.stringify({ state: current.state, priorState: current.priorState, transitionId, version: current.version,
+        priorScope: recordedPrior ? { company: recordedPrior.company ?? null, fenced: recordedPrior.fenced } : 'unrecorded',
         storeId: authority.storeId, lost: authority.lost, ...(authority.exitId !== undefined && { exitId: authority.exitId }) });
       const identity = this.resolveOne(db, current, 'abort');
       db.prepare('INSERT INTO hub_import_settlement VALUES (?,?,?,?,?,?,?)')
@@ -1117,7 +1163,7 @@ export class HubInterlockStore {
 
   /** The owner has recorded an exit for this company from the current lost state. */
   lostStateExited(company: string): boolean {
-    return this.database(db => {
+    return this.read(db => {
       // Only this store's own audit counts: a file replaced beneath an open handle carries another store's rows.
       const meta = db.prepare('SELECT store_id FROM hub_meta WHERE id=1').get() as { store_id: string } | undefined;
       return meta?.store_id === this.storeId && readStoreMarker(this.file) === this.storeId && liveLostStateExit(db, company) !== undefined;

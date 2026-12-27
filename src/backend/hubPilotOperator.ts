@@ -340,7 +340,10 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           const naming = async <T>(step: () => Promise<T>): Promise<T> => {
             try { return await step(); } catch (error) {
               const details = (error as { details?: object }).details;
-              throw Object.assign(error as object, { details: { ...details, status: status(store) } });
+              // A status that cannot be read (the ledger gone from its path) leaves the refusal as it is.
+              let named: ReturnType<typeof status> | undefined;
+              try { named = status(store); } catch { /* the refusal names the cause */ }
+              throw Object.assign(error as object, { details: { ...details, ...(named && { status: named }) } });
             }
           };
           let result;

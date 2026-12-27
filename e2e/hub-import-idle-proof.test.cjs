@@ -1079,6 +1079,122 @@ test('O2 way out: settle-import refuses what is not a pending import of the comp
   assert.deepEqual(settlements(store), []);
 });
 
+// --- Settlement restores the prior scope (A8-a merge fix 5, supervisor decisions of 2026-12-28) ---------------------
+/** An owner send from the UI as the providers route it, through an interlock whose graph evidence the row controls. */
+function evidenceLock(store, evidence) {
+  const lock = new interlockModule.HubInterlock({ store, pilotCompany: COMPANY, evidenceOf: () => evidence.current });
+  const state = runtime(idle()).state;
+  const route = () => {
+    const input = { text: 'Review the document', mode: 'edit' };
+    lock.tagPrincipal(input, 'owner-ui');
+    return lock.route(state, input, {});
+  };
+  return { lock, state, route };
+}
+test('O2 settlement scope: an unscoped unknown imported and settled stays unscoped, so the next hub mode gives it no local owner route', async t => {
+  const ctx = setup(t);
+  const evidence = { current: { kind: 'ambiguous' } };
+  const { lock, state, route } = evidenceLock(ctx.store, evidence);
+  const original = lock.classify(WORK);
+  assert.deepEqual([original.state, original.company], ['unknown', undefined]);
+  evidence.current = { kind: 'company', company: COMPANY };
+  ctx.store.setCompanyMode(COMPANY, 'hub', 3);
+  assert.equal(route().local, false, 'the original unknown is fenced even with current company evidence');
+  ctx.store.setCompanyMode(COMPANY, 'frozen', 4);
+  ctx.states.push(state);
+  const restore = loseReply();
+  try { assert.equal((await ctx.run()).code, 'hub_import_pending'); } finally { restore(); }
+  ctx.mode.shadow = true;
+  assert.equal((await settle(ctx)).ok, true);
+  const settled = ctx.store.identity(WORK);
+  assert.deepEqual([settled.state, settled.company, settled.priorState], ['unknown', undefined, undefined]);
+  // The next window, another team: its managed bindings seeded, then the real owner `hub` command.
+  const next = ['work', 'review'].map(role => {
+    const sessionId = `codex:next-${role}`, transitionId = `next-${role}`;
+    const node = { ...WORK_NODE, team: 'next-team', nodeKey: role, role };
+    ctx.store.recordFirst(sessionId, 'plain');
+    ctx.store.beginTransition(sessionId, 'import', transitionId, COMPANY);
+    ctx.store.resolveTransition(sessionId, transitionId, 'commit', { bindingGeneration: 1, selection: SELECTION, mode: 'edit', node });
+    return { sessionId, node, bindingGeneration: 1, selection: SELECTION };
+  });
+  ctx.mode.shadow = false;
+  interlockModule.hubPilotService = () => ({ pilotProjection: async () => ({ company: COMPANY,
+    super: { sessionId: SUPER, node: SUPER_NODE, bindingGeneration: 1, selection: SELECTION }, teams: [{ state: 'open', bindings: next }] }) });
+  const promoted = await ctx.ask('hub');
+  assert.equal(promoted.status?.mode, 'hub', JSON.stringify(promoted));
+  assert.equal(route().local, false, 'settlement restores the original scope and its owner-send fence');
+});
+test('O2 settlement scope: a Hub abort of an import from an unscoped unknown restores it unscoped too', async t => {
+  const ctx = setup(t, { seed: store => store.recordFirst(WORK, 'unknown') });
+  ctx.states.push(runtime(idle()).state);
+  const hub = interlockModule.hubInterlock().hub;
+  hub.decide = async transitionId => ({ transitionId, decision: 'abort' });
+  assert.equal((await ctx.run()).code, 'hub_import_unknown');
+  const aborted = ctx.store.identity(WORK);
+  assert.deepEqual([aborted.state, aborted.company, aborted.priorState], ['unknown', undefined, undefined]);
+});
+for (const [label, prior, company] of [['unscoped unknown', 'unknown', undefined], ['company-scoped unknown', 'unknown', COMPANY], ['plain', 'plain', undefined]]) {
+  test(`O2 settlement scope: a pending import from a build that recorded no prior scope, started from a ${label}, settles ${prior === 'plain' ? 'back to plain' : 'fenced'}`, async t => {
+    const old = crypto.randomUUID();
+    const ctx = setup(t, { seed: store => {
+      store.recordFirst(WORK, prior, company);
+      store.beginTransition(WORK, 'import', old, COMPANY);
+    } });
+    ctx.mode.shadow = true;
+    const settled = await settle(ctx);
+    assert.equal(settled.ok, true, JSON.stringify(settled));
+    const { store } = ctx;
+    const after = store.identity(WORK);
+    if (prior === 'plain') {
+      assert.deepEqual([after.state, after.company, after.priorState], ['plain', undefined, undefined], 'a plain record never carries a company');
+      return;
+    }
+    assert.deepEqual([after.state, after.company, after.priorState], ['unknown', undefined, 'unknown'], 'scope unknown: unscoped and fenced');
+    assert.equal(JSON.parse(new DatabaseSync(store.file, { readOnly: true }).prepare('SELECT previous_state FROM hub_import_settlement').get().previous_state).priorScope, 'unrecorded');
+    // No local route under any later evidence or mode: not reclassified to plain on positive plain evidence ...
+    const none = evidenceLock(store, { current: { kind: 'none' } });
+    assert.equal(none.lock.classify(WORK).state, 'unknown');
+    assert.throws(() => store.reclassify(WORK, after.version, 'plain'), /hub_identity_owner_resolution_required/);
+    // ... no unbound owner route in hub mode, even if the record were scoped ...
+    store.setCompanyMode(COMPANY, 'hub', 9);
+    assert.equal(evidenceLock(store, { current: { kind: 'company', company: COMPANY } }).route().local, false);
+    assert.equal(store.unboundAuthority(WORK, COMPANY), undefined);
+    // ... and in legacy the frame refuses it.
+    store.setCompanyMode(COMPANY, 'legacy', 10);
+    const legacy = evidenceLock(store, { current: { kind: 'company', company: COMPANY } }).route();
+    assert.equal(legacy.local, true);
+    assert.throws(() => legacy.veto(), error => error.code === 'hub_identity_changed');
+  });
+}
+// Fable M1 of round 4: the settlement transaction requires the authority the command read.
+for (const [label, during, code] of laterWrites) {
+  test(`O2 settlement scope: on an exited lost store, ${label} while settle-import asks the Hub settles nothing`, async t => {
+    const old = crypto.randomUUID();
+    const ctx = setup(t, { lost: true, seed: store => {
+      store.recordFirst(WORK, 'plain');
+      store.beginTransition(WORK, 'import', old, COMPANY);
+    } });
+    const { store, mode } = ctx;
+    const before = pendingOf(store);
+    mode.projection = async () => { during(store); throw new HubRefusal('pilot_mode_off', 'pilot_mode_off'); };
+    assert.equal((await settle(ctx)).code, code);
+    assert.deepEqual(pendingOf(store), before, 'the pending row at the path is unchanged');
+    assert.deepEqual(settlements(store), [], 'no audit row in the ledger at the path');
+  });
+}
+// Codex minor of round 5: the pre-Hub check and the refusal's status read never create a missing ledger.
+test('O2 settlement scope: a ledger moved away after the compare-and-set refuses before the Hub and is not recreated', async t => {
+  const { store, decisions, states, run } = setup(t);
+  states.push(runtime(idle()).state);
+  const moved = store.file + '.parked';
+  atDecide(() => fs.renameSync(store.file, moved));
+  const reply = await run();
+  assert.equal(reply.code, 'hub_store_authority_changed', JSON.stringify(reply));
+  assert.match(reply.cause, /not the store this daemon opened/);
+  assert.equal(decisions.length, 0);
+  assert.equal(fs.existsSync(store.file), false, 'the refusal and its status read left the path absent');
+});
+
 // Declared residual (supervisor decision 3): restoring any copy of this ledger with the same store ID, lost flag and
 // exit, including an older copy, while imports can be in flight is an operator recovery boundary. These rows show
 // its width, so that a change of it is seen.
