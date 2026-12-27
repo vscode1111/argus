@@ -101,8 +101,11 @@ function setup(t, { id = WORK, node = WORK_NODE, claudeSuper = false, seed, lost
 
 /** The same store file reopened after its identity marker was lost; `exit` records the owner's exit to frozen. */
 function lostReopen(store, exit = false) {
+  const preLoss = path.join(dir, `pre-loss-${++files}.sqlite`);
+  fs.copyFileSync(store.file, preLoss);
   fs.writeFileSync(`${store.file}.store-id`, 'gone\n');
   const reopened = new HubInterlockStore(store.file);
+  reopened.preLoss = preLoss;
   assert.equal(reopened.lostState, true);
   if (exit) reopened.ownerExitLostState(COMPANY, 'The store was lost; imports go on frozen', '2026-12-27', 'frozen');
   return reopened;
@@ -351,7 +354,7 @@ function newLoss(store) {
   assert.equal(handle.storeId, store.storeId);
   assert.equal(handle.lostStateExited(COMPANY), false);
 }
-function storeAuthority(label, { lost = false, during }) {
+function storeAuthority(label, { lost = false, during, code = 'hub_store_authority_changed' }) {
   test(`O2 store authority: ${label}`, async t => {
     const { store, decisions, states, run } = setup(t, { lost });
     const held = heldRead(states);
@@ -360,7 +363,7 @@ function storeAuthority(label, { lost = false, during }) {
     during(store);
     held.release();
     const answer = await result;
-    assert.equal(answer.code, 'hub_store_authority_changed', JSON.stringify(answer));
+    assert.equal(answer.code, code, JSON.stringify(answer));
     assert.equal(decisions.length, 0, 'the Hub is never asked');
     assert.equal(store.identity(WORK), undefined, 'nothing is recorded in the ledger now at the path');
     assert.deepEqual(proofRows(store), []);
@@ -375,9 +378,119 @@ storeAuthority('a ledger file replaced beneath its own marker during the read re
 storeAuthority('a marker rewritten to another store during the read refuses',
   { during: store => { replaceLedger(store, { file: false }); } });
 storeAuthority('on an exited lost store, a new loss recorded during the read supersedes the exit and refuses',
-  { lost: true, during: newLoss });
+  { lost: true, during: newLoss, code: 'hub_identity_unavailable' });
 storeAuthority('a store that becomes lost during the read refuses instead of seeding plain',
-  { during: newLoss });
+  { during: newLoss, code: 'hub_identity_unavailable' });
+storeAuthority('on an exited lost store, an exit recorded again through another handle during the read refuses',
+  { lost: true, during: store => { newLoss(store); new HubInterlockStore(store.file).ownerExitLostState(COMPANY, 'Again', '2026-12-27', 'frozen'); } });
+storeAuthority('on a handle opened lost, the same store\'s file from before the loss put back during the read refuses',
+  { lost: true, during: store => fs.copyFileSync(store.preLoss, store.file), code: 'hub_identity_unavailable' });
+
+test('O2 store authority: a marker naming another store before the command refuses before any read', async t => {
+  const { store, decisions, states, run } = setup(t);
+  const target = runtime(idle()); states.push(target.state);
+  fs.writeFileSync(`${store.file}.store-id`, 'another-store\n');
+  assert.equal((await run()).code, 'hub_store_authority_changed');
+  assert.equal(target.reads.length, 0, 'no provider read is made for a ledger that is not this store');
+  assert.equal(decisions.length, 0);
+});
+
+test('O2 store authority: a loss recorded through another handle tells the owner to record an exit, after which the import starts from unknown', async t => {
+  const { store, decisions, states, run, operator } = setup(t);
+  const target = runtime(idle()); states.push(target.state);
+  newLoss(store);
+  const refused = await run();
+  assert.equal(refused.code, 'hub_identity_unavailable');
+  assert.match(refused.cause, /records a store loss/);
+  assert.match(refused.cause, /exit-lost-state/);
+  assert.equal(target.reads.length, 0);
+  assert.equal(store.identity(WORK), undefined);
+  const exit = await operator(JSON.stringify({ type: 's3aPilot', action: 'exit-lost-state', to: 'frozen', quote: 'Lost elsewhere', quoteDate: '2026-12-27', ownerKey }));
+  assert.equal(exit.ok, true, JSON.stringify(exit));
+  const seen = atFirstDecision(store);
+  assert.equal((await run()).ok, true);
+  assert.deepEqual([seen.identity.priorState, seen.identity.company], ['unknown', COMPANY]);
+  assert.equal(decisions.length, 1);
+});
+
+// Every later identity write of the import carries the authority taken at the handler's read: the proof backfill of
+// a pending import written by a build without proofs, and the apply of the Hub's reply. Each fixture keeps the pending
+// row: a copy of the ledger under another store ID, and a new loss recorded in the same ledger.
+function copyWithNewStoreId(store) {
+  const copy = path.join(dir, `copy-${++files}.sqlite`);
+  fs.copyFileSync(store.file, copy);
+  const id = crypto.randomUUID();
+  const db = new DatabaseSync(copy);
+  try { db.prepare('UPDATE hub_meta SET store_id=? WHERE id=1').run(id); } finally { db.close(); }
+  fs.copyFileSync(copy, store.file);
+  fs.writeFileSync(`${store.file}.store-id`, id + '\n');
+}
+const pendingOf = store => { const row = store.identity(WORK); return row && [row.state, row.transitionId, row.version, row.priorState]; };
+/** The Hub's reply held after the Hub recorded it: `asked` resolves then, `release` delivers it. */
+function heldDecision() {
+  const gate = deferred(), asked = deferred();
+  const hub = interlockModule.hubInterlock().hub, decide = hub.decide;
+  hub.decide = async (...args) => { const reply = await decide(...args); asked.resolve(); await gate.promise; return reply; };
+  return { asked: asked.promise, release: gate.resolve };
+}
+const laterWrites = [
+  ['a copy of the ledger under another store ID', copyWithNewStoreId, 'hub_store_authority_changed'],
+  ['a new loss recorded through another handle', newLoss, 'hub_identity_unavailable'],
+];
+for (const [label, during, code] of laterWrites) {
+  test(`O2 store authority: on an exited lost store, ${label} during the read of a proofless pending import refuses the backfill`, async t => {
+    const transitionId = crypto.randomUUID();
+    const { store, decisions, states, run } = setup(t, { lost: true, seed: store => {
+      store.recordFirst(WORK, 'plain');
+      store.beginTransition(WORK, 'import', transitionId, COMPANY);
+    } });
+    const before = pendingOf(store);
+    assert.equal(before[1], transitionId);
+    const held = heldRead(states);
+    const result = run();
+    await held.reading;
+    during(store);
+    held.release();
+    assert.equal((await result).code, code);
+    assert.deepEqual(pendingOf(store), before, 'the pending row is unchanged');
+    assert.deepEqual(proofRows(store), [], 'no proof row');
+    assert.equal(decisions.length, 0, 'the Hub is never asked');
+  });
+
+  test(`O2 store authority: on an exited lost store, ${label} while the Hub's commit is in flight is not applied`, async t => {
+    const { store, decisions, states, run } = setup(t, { lost: true });
+    states.push(runtime(idle()).state);
+    const held = heldDecision();
+    const result = run();
+    await held.asked;
+    const before = pendingOf(store);
+    assert.deepEqual([before[0], before[3]], ['pending', 'unknown']);
+    during(store);
+    held.release();
+    assert.equal((await result).code, code);
+    assert.deepEqual(pendingOf(store), before, 'the reply is not applied');
+    assert.equal(decisions.length, 1);
+  });
+
+  test(`O2 store authority: on an exited lost store, ${label} while the replayed abort of a lost reply is in flight is not applied`, async t => {
+    const { store, decisions, states, run } = setup(t, { lost: true });
+    const target = runtime(idle()); states.push(target.state);
+    const hub = interlockModule.hubInterlock().hub, decide = hub.decide;
+    hub.decide = async () => { throw Error('lost reply'); };
+    assert.equal((await run()).code, 'hub_import_pending');
+    hub.decide = decide;
+    const before = pendingOf(store);
+    const held = heldDecision();
+    const result = run();
+    await held.asked;
+    during(store);
+    held.release();
+    assert.equal((await result).code, code);
+    assert.deepEqual(pendingOf(store), before, 'the reply is not applied');
+    assert.equal(target.reads.length, 1, 'the recorded proof is reused');
+    assert.deepEqual(decisions.map(each => each.decision), ['abort']);
+  });
+}
 
 test('a proof record that cannot be written leaves no pending identity and asks no Hub', async t => {
   const { store, decisions, states, run } = setup(t);
@@ -1193,7 +1306,7 @@ test('the acknowledgement flag is refused when malformed, on a Codex import and 
   assert.equal((await run({ acknowledgeLocalIdle: 'yes' })).code, 'hub_pilot_invalid_request');
   assert.equal((await run({ acknowledgeLocalIdle: true })).code, 'hub_pilot_invalid_request', 'the flag never stands in for the Codex read');
   for (const action of ['vault-proof', 'graph-window-status', 'abort-graph', 'drain', 'resume-graph', 'status', 'freeze', 'hub', 'legacy',
-    'release', 'settle-detached', 'settle-journal']) {
+    'release', 'settle-detached', 'settle-journal', 'exit-lost-state']) {
     const reply = await operator(JSON.stringify({ type: 's3aPilot', action, sessionId: WORK, ownerKey, acknowledgeLocalIdle: true }));
     assert.equal(reply.code, 'hub_pilot_invalid_request', action);
   }

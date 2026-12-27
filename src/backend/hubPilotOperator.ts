@@ -141,14 +141,6 @@ async function requireHubShadow(projection: () => Promise<unknown>): Promise<{ c
   }
   return { code: 'hub_shadow_required', hubReply: 'pilot' };
 }
-/**
- * The record an import starts from. After a loss an unrecorded session may have been managed, so it starts unknown.
- * The operator's import records nothing before its proof; `beginImport` applies the same rule inside the proof's transaction.
- */
-export function importStart(store: HubInterlockStore, id: string) {
-  return store.identity(id) ?? (store.lostState ? store.recordFirst(id, 'unknown', company) : store.recordFirst(id, 'plain'));
-}
-
 export function createHubPilotOperator(deps: { states?: () => SessionState[]; projection?: () => Promise<unknown> } = {}) {
   let mutating = false;
   return async (raw: string) => {
@@ -243,7 +235,10 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
         if (typeof quote !== 'string' || !quote.trim()) return fail('detached_settle_quote_required');
         if (/["\p{Cc}]/u.test(quote)) return fail('detached_settle_quote_invalid');
         if (!calendarDate(quoteDate)) return fail('detached_settle_bad_date');
-        // A recorded exit is answered first: the ordinary commands are the way on (the store checks it again).
+        // A recorded exit is answered first (the store checks it again). After it the ordinary commands apply, with one
+        // gap: `import` needs an idle proof made in this daemon, and a session sent anything while the store was lost
+        // holds an `unknown` record that refuses its turns while frozen and, in legacy, at the frame (SP-A6d). Its import
+        // cannot succeed until that is resolved; the runbook gives the recovery order (Hub to shadow first).
         if (store.lostStateExited(company)) return fail('hub_lost_state_already_exited');
         const states = deps.states ?? listAgentStates;
         let live = localWork(states());
@@ -289,10 +284,9 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           if (!binding || binding.bindingGeneration !== bindingGeneration || evidence.kind !== 'company' || evidence.company !== company) {
             return fail('hub_binding_changed');
           }
-          // Nothing is recorded before the proof: a refused import leaves an absent identity absent. The proof commits
-          // only to the ledger this read came from.
-          const snapshot = store.importSnapshot(id);
-          if (!snapshot) return fail('hub_store_authority_changed');
+          // Nothing is recorded before the proof: a refused import leaves an absent identity absent. Every identity write
+          // of the import (proof, backfill, the Hub's reply) requires the authority this read was made under.
+          const snapshot = store.importSnapshot(id, company);
           const identity = snapshot.record;
           if (identity && (identity.company && identity.company !== company || identity.hidden || identity.launchId)) return fail('hub_binding_changed');
           if (identity?.state === 'managed' && identity.bindingGeneration === bindingGeneration && store.managedNode(id)) {
@@ -326,11 +320,11 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           if (identity?.state === 'pending' && identity.transitionKind === 'import') {
             // A pending import from a build without proofs is proven before reconciliation can receive a prior commit.
             const pendingId = identity.transitionId!;
-            if (!store.importProof(id, pendingId)) await prove(proof => store.recordImportProof(id, pendingId, identity.version, proof));
-            result = await hubInterlock().reconcile(id);
+            if (!store.importProof(id, pendingId)) await prove(proof => store.recordImportProof(id, pendingId, identity.version, proof, company, snapshot.authority));
+            result = await hubInterlock().reconcile(id, { transitionId: pendingId, company, authority: snapshot.authority });
           } else {
-            const started = await prove(proof => hubInterlock().startImport(id, company, identity?.version ?? 0, proof, snapshot.storeId));
-            result = await hubInterlock().decideTransition(started, binding.bindingGeneration);
+            const started = await prove(proof => hubInterlock().startImport(id, company, identity?.version ?? 0, proof, snapshot.authority));
+            result = await hubInterlock().decideTransition(started, binding.bindingGeneration, snapshot.authority);
           }
           return { ok: result.state === 'managed', ...(result.state !== 'managed' && { code: `hub_import_${result.state}` }),
             identity: result, status: status(store) };
@@ -380,7 +374,9 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
       return { ok: true, status: status(store) };
     } catch (error) {
       const code = (error as { code?: string })?.code ?? (error as Error)?.message;
-      return fail(typeof code === 'string' && /^[a-z][a-z_]{1,64}$/.test(code) ? code : 'hub_pilot_unavailable');
+      // A refusal may carry what the owner does next (a loss recorded through another handle names the exit).
+      const details = (error as { details?: object })?.details;
+      return typeof code === 'string' && /^[a-z][a-z_]{1,64}$/.test(code) ? fail(code, details) : fail('hub_pilot_unavailable');
     } finally { if (action !== 'status') mutating = false; }
   };
 }

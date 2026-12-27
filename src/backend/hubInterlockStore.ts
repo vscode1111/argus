@@ -15,6 +15,12 @@ export type IdentityState = 'plain' | 'pending' | 'managed' | 'unknown';
 export type TransitionKind = 'adopt' | 'import' | 'release' | 'launch';
 /** The evidence behind an owner import: an exact-thread Codex idle read, or the Claude provider facts plus acknowledgement. */
 export type ImportProof = 'codex-thread-idle' | 'local-idle';
+/**
+ * The authority an owner import was read under: this store's ID (durable and in the marker), whether it is lost, and
+ * the owner's exit row that applies when it is. Every identity write of that import requires the same authority.
+ */
+export type ImportAuthority = { storeId: string; lost: boolean; exitId?: number };
+const LOST_WITHOUT_EXIT = 'The ledger records a store loss with no owner exit for this company: run exit-lost-state, then import';
 export type CompanyMode = 'legacy' | 'frozen' | 'hub';
 export interface ApprovedSelection { providerId: string; model: string; effort: string; thinking: boolean }
 export type NodeRole = 'super' | 'orchestrator' | 'work' | 'review';
@@ -208,10 +214,11 @@ function readStoreMarker(file: string): string | undefined {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 }
-/** The owner's exit of `company` from the current lost state, read in the ledger `db` has open. */
-function lostStateExitRecorded(db: Database, company: string): boolean {
-  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_lost_state_exit'").get()
-    && !!db.prepare('SELECT 1 FROM hub_lost_state_exit WHERE company=? AND superseded=0').get(company);
+/** The owner's exit row of `company` from the current lost state, read in the ledger `db` has open. */
+function liveLostStateExit(db: Database, company: string): number | undefined {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_lost_state_exit'").get()) return undefined;
+  return (db.prepare('SELECT id FROM hub_lost_state_exit WHERE company=? AND superseded=0 ORDER BY id DESC LIMIT 1')
+    .get(company) as { id: number } | undefined)?.id;
 }
 function storeIdentityLost(marker: string | undefined, row: StoreMeta | undefined): boolean {
   return row?.lost_state === 1 || marker !== undefined && marker !== row?.store_id;
@@ -321,15 +328,33 @@ export class HubInterlockStore {
   // --- identity records ---------------------------------------------------------------
   identity(identityKey: string): IdentityRecord | undefined { return this.database(db => selectIdentity(db, identityKey)); }
   /**
-   * What an owner import reads before its proof: the identity record and the ID of the store it was read from, in one
-   * read whose durable store ID and marker are this store's. The commit compares that ID again (beginImport).
+   * What an owner import reads before its proof: the identity record and the authority it is read under, in one read.
+   * Throws the refusal when the ledger at this path is not this store or is lost with no owner exit for the company.
    */
-  importSnapshot(identityKey: string): { record?: IdentityRecord; storeId: string } | undefined {
-    if (this.readMarker() !== this.storeId) return undefined;
-    return this.database(db => {
-      const meta = db.prepare('SELECT store_id FROM hub_meta WHERE id=1').get() as { store_id: string } | undefined;
-      return meta?.store_id === this.storeId ? { record: selectIdentity(db, identityKey), storeId: meta.store_id } : undefined;
-    });
+  importSnapshot(identityKey: string, company: string): { record?: IdentityRecord; authority: ImportAuthority } {
+    return this.database(db => ({ authority: this.importAuthorityNow(db, company), record: selectIdentity(db, identityKey) }));
+  }
+  /**
+   * The import authority the ledger `db` has open states now. Its durable store ID and the marker must be this store's.
+   * A lost store needs the owner's live exit for the company; lost means this handle opened lost, or the ledger has
+   * recorded a loss since, through another handle that found a foreign marker (the checks of lostStateExited).
+   */
+  private importAuthorityNow(db: Database, company: string): ImportAuthority {
+    const meta = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
+    if (meta?.store_id !== this.storeId || readStoreMarker(this.file) !== this.storeId) throw Error('hub_store_authority_changed');
+    const lost = this.lostState || meta.lost_state === 1;
+    const exitId = lost ? liveLostStateExit(db, company) : undefined;
+    if (lost && exitId === undefined) throw Object.assign(Error('hub_identity_unavailable'), { details: { cause: LOST_WITHOUT_EXIT } });
+    return { storeId: meta.store_id, lost, ...(exitId !== undefined && { exitId }) };
+  }
+  /**
+   * Inside every transaction that writes identity state for an owner import: the authority it was read under still
+   * holds. The same store, the same lost state and the same exit row; a loss and a new exit in between is another
+   * authority. A byte-identical copy of this ledger restored in place cannot be told apart (an operator recovery step).
+   */
+  private requireImportAuthority(db: Database, company: string, authority: ImportAuthority): void {
+    const now = this.importAuthorityNow(db, company);
+    if (now.lost !== authority.lost || now.exitId !== authority.exitId) throw Error('hub_store_authority_changed');
   }
 
   /** The local exception requires a current store, an unbound identity and its recorded company authority. */
@@ -511,8 +536,11 @@ export class HubInterlockStore {
    * returns adoption and release to the prior state. An aborted launch is not plain: its
    * native session may have run, so it stays hidden and unknown until an owner resolves it.
    */
-  resolveTransition(identityKey: string, transitionId: string, decision: 'commit' | 'abort', managed?: ManagedBinding): IdentityRecord {
+  /** `importAuthority`: the apply of the Hub's reply to an owner import, under the authority the import was read under. */
+  resolveTransition(identityKey: string, transitionId: string, decision: 'commit' | 'abort', managed?: ManagedBinding,
+    importAuthority?: { company: string; authority: ImportAuthority }): IdentityRecord {
     return this.transaction(db => {
+      if (importAuthority) this.requireImportAuthority(db, importAuthority.company, importAuthority.authority);
       const current = selectIdentity(db, identityKey);
       if (current?.state !== 'pending' || current.transitionId !== transitionId) throw Error('hub_transition_mismatch');
       const resolved = this.resolveOne(db, current, decision, managed);
@@ -956,31 +984,30 @@ export class HubInterlockStore {
   hasProviderEnd(opKey: string): boolean { return this.providerEnds.has(opKey); }
 
   /**
-   * Owner import (A8-a): the first record when none exists (plain, or unknown for the company after a loss, as
-   * `importStart`), the pending identity and the idle proof behind it, in one transaction, and only while the record
-   * still has the version the proof was taken against (0: absent). A version belongs to one ledger: the proof awaited a
-   * provider read, so the store it was read from (`storeId`, from importSnapshot) must still be the one at this path,
-   * by its durable ID and its marker, and a lost store must still carry the owner's exit for the company (the checks
-   * of lostStateExited). Otherwise nothing is written.
+   * Owner import (A8-a): the first record when none exists (plain, or unknown for the company after a loss, since an
+   * unrecorded session may have been managed), the pending identity and the idle proof behind it, in one transaction,
+   * and only while the record still has the version the proof was taken against (0: absent). A version belongs to one
+   * ledger: the proof awaited a provider read, so the authority it was read under (importSnapshot) must still hold.
+   * Otherwise nothing is written.
    */
-  beginImport(identityKey: string, transitionId: string, company: string, expectedVersion: number, proof: ImportProof, storeId: string): IdentityRecord {
+  beginImport(identityKey: string, transitionId: string, company: string, expectedVersion: number, proof: ImportProof, authority: ImportAuthority): IdentityRecord {
     return this.transaction(db => {
-      const meta = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
-      if (storeId !== this.storeId || meta?.store_id !== storeId || readStoreMarker(this.file) !== storeId) throw Error('hub_store_authority_changed');
-      // A loss recorded since this handle opened counts too: another handle may have found a foreign marker.
-      const lost = this.lostState || meta.lost_state === 1;
-      if (lost && !lostStateExitRecorded(db, company)) throw Error('hub_store_authority_changed');
+      this.requireImportAuthority(db, company, authority);
       const current = selectIdentity(db, identityKey);
       if ((current?.version ?? 0) !== expectedVersion) throw Error('hub_identity_changed');
-      if (!current) this.writeIdentity(db, lost ? { key: identityKey, state: 'unknown', hidden: false, company } : { key: identityKey, state: 'plain', hidden: false });
+      if (!current) this.writeIdentity(db, authority.lost ? { key: identityKey, state: 'unknown', hidden: false, company } : { key: identityKey, state: 'plain', hidden: false });
       const pending = this.begin(db, identityKey, 'import', transitionId, company);
       insertImportProof(db, identityKey, transitionId, proof);
       return pending;
     });
   }
-  /** The proof for an import left pending before proofs were recorded, while that exact pending record is unchanged. */
-  recordImportProof(identityKey: string, transitionId: string, expectedVersion: number, proof: ImportProof): void {
+  /**
+   * The proof for an import left pending before proofs were recorded, while that exact pending record is unchanged and
+   * under the authority the import was read under: a transition ID names the operation, not the authority to finish it.
+   */
+  recordImportProof(identityKey: string, transitionId: string, expectedVersion: number, proof: ImportProof, company: string, authority: ImportAuthority): void {
     this.transaction(db => {
+      this.requireImportAuthority(db, company, authority);
       const current = selectIdentity(db, identityKey);
       if (current?.state !== 'pending' || current.transitionKind !== 'import' || current.transitionId !== transitionId
         || current.version !== expectedVersion) throw Error('hub_identity_changed');
@@ -1021,7 +1048,7 @@ export class HubInterlockStore {
     return this.database(db => {
       // Only this store's own audit counts: a file replaced beneath an open handle carries another store's rows.
       const meta = db.prepare('SELECT store_id FROM hub_meta WHERE id=1').get() as { store_id: string } | undefined;
-      return meta?.store_id === this.storeId && readStoreMarker(this.file) === this.storeId && lostStateExitRecorded(db, company);
+      return meta?.store_id === this.storeId && readStoreMarker(this.file) === this.storeId && liveLostStateExit(db, company) !== undefined;
     });
   }
   /**

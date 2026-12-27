@@ -418,18 +418,6 @@ test('SP-F4 the production default of the Hub proof refuses when the configured 
   assert.equal(store.companyMode(COMPANY).mode, 'frozen');
 });
 
-test('SP-F4 an import on an exited lost store starts from unknown, so an aborted import leaves no plain record', async t => {
-  t.after(() => installHubInterlockForTest(undefined));
-  const store = bareLost();
-  assert.equal((await operatorFor(store)()).ok, true);
-  const start = operatorModule.importStart(store, 'codex:import-member');
-  assert.deepEqual([start.state, start.company], ['unknown', COMPANY]);
-  store.beginTransition('codex:import-member', 'import', 'import-aborted', COMPANY);
-  assert.equal(store.resolveTransition('codex:import-member', 'import-aborted', 'abort').state, 'unknown');
-  // A store that was never lost keeps the plain start.
-  assert.equal(operatorModule.importStart(new HubInterlockStore(next()), 'codex:import-member').state, 'plain');
-});
-
 test('SP-F4 on the real Hub build: legacy is refused while the Hub is in pilot and accepted once it is in shadow', {
   skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build',
 }, async t => {
