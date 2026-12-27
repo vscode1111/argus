@@ -845,10 +845,10 @@ export class HubInterlock {
     return { identityKey, kind, company, transitionId, pending: this.store.beginTransition(identityKey, kind, transitionId, company) };
   }
   /** The owner import's compare-and-set: pending and its proof in one transaction, against the version the proof saw. */
-  startImport(identityKey: string, company: string, expectedVersion: number, proof: ImportProof) {
+  startImport(identityKey: string, company: string, expectedVersion: number, proof: ImportProof, storeId: string) {
     const transitionId = randomUUID();
     return { identityKey, kind: 'import' as const, company, transitionId,
-      pending: this.store.beginImport(identityKey, transitionId, company, expectedVersion, proof) };
+      pending: this.store.beginImport(identityKey, transitionId, company, expectedVersion, proof, storeId) };
   }
   async decideTransition(started: ReturnType<HubInterlock['startTransition']>, expectedGeneration?: number) {
     const { identityKey, kind, company, transitionId, pending } = started;

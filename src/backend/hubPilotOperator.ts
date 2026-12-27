@@ -289,8 +289,11 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           if (!binding || binding.bindingGeneration !== bindingGeneration || evidence.kind !== 'company' || evidence.company !== company) {
             return fail('hub_binding_changed');
           }
-          // Nothing is recorded before the proof: a refused import leaves an absent identity absent.
-          const identity = store.identity(id);
+          // Nothing is recorded before the proof: a refused import leaves an absent identity absent. The proof commits
+          // only to the ledger this read came from.
+          const snapshot = store.importSnapshot(id);
+          if (!snapshot) return fail('hub_store_authority_changed');
+          const identity = snapshot.record;
           if (identity && (identity.company && identity.company !== company || identity.hidden || identity.launchId)) return fail('hub_binding_changed');
           if (identity?.state === 'managed' && identity.bindingGeneration === bindingGeneration && store.managedNode(id)) {
             return { ok: true, identity, status: status(store) };
@@ -326,7 +329,7 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
             if (!store.importProof(id, pendingId)) await prove(proof => store.recordImportProof(id, pendingId, identity.version, proof));
             result = await hubInterlock().reconcile(id);
           } else {
-            const started = await prove(proof => hubInterlock().startImport(id, company, identity?.version ?? 0, proof));
+            const started = await prove(proof => hubInterlock().startImport(id, company, identity?.version ?? 0, proof, snapshot.storeId));
             result = await hubInterlock().decideTransition(started, binding.bindingGeneration);
           }
           return { ok: result.state === 'managed', ...(result.state !== 'managed' && { code: `hub_import_${result.state}` }),

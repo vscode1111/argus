@@ -208,6 +208,11 @@ function readStoreMarker(file: string): string | undefined {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 }
+/** The owner's exit of `company` from the current lost state, read in the ledger `db` has open. */
+function lostStateExitRecorded(db: Database, company: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_lost_state_exit'").get()
+    && !!db.prepare('SELECT 1 FROM hub_lost_state_exit WHERE company=? AND superseded=0').get(company);
+}
 function storeIdentityLost(marker: string | undefined, row: StoreMeta | undefined): boolean {
   return row?.lost_state === 1 || marker !== undefined && marker !== row?.store_id;
 }
@@ -315,6 +320,17 @@ export class HubInterlockStore {
 
   // --- identity records ---------------------------------------------------------------
   identity(identityKey: string): IdentityRecord | undefined { return this.database(db => selectIdentity(db, identityKey)); }
+  /**
+   * What an owner import reads before its proof: the identity record and the ID of the store it was read from, in one
+   * read whose durable store ID and marker are this store's. The commit compares that ID again (beginImport).
+   */
+  importSnapshot(identityKey: string): { record?: IdentityRecord; storeId: string } | undefined {
+    if (this.readMarker() !== this.storeId) return undefined;
+    return this.database(db => {
+      const meta = db.prepare('SELECT store_id FROM hub_meta WHERE id=1').get() as { store_id: string } | undefined;
+      return meta?.store_id === this.storeId ? { record: selectIdentity(db, identityKey), storeId: meta.store_id } : undefined;
+    });
+  }
 
   /** The local exception requires a current store, an unbound identity and its recorded company authority. */
   unboundAuthority(identityKey: string, company: string): { storeId: string; version: number; mode: CompanyMode; generation: number } | undefined {
@@ -942,13 +958,21 @@ export class HubInterlockStore {
   /**
    * Owner import (A8-a): the first record when none exists (plain, or unknown for the company after a loss, as
    * `importStart`), the pending identity and the idle proof behind it, in one transaction, and only while the record
-   * still has the version the proof was taken against (0: absent).
+   * still has the version the proof was taken against (0: absent). A version belongs to one ledger: the proof awaited a
+   * provider read, so the store it was read from (`storeId`, from importSnapshot) must still be the one at this path,
+   * by its durable ID and its marker, and a lost store must still carry the owner's exit for the company (the checks
+   * of lostStateExited). Otherwise nothing is written.
    */
-  beginImport(identityKey: string, transitionId: string, company: string, expectedVersion: number, proof: ImportProof): IdentityRecord {
+  beginImport(identityKey: string, transitionId: string, company: string, expectedVersion: number, proof: ImportProof, storeId: string): IdentityRecord {
     return this.transaction(db => {
+      const meta = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
+      if (storeId !== this.storeId || meta?.store_id !== storeId || readStoreMarker(this.file) !== storeId) throw Error('hub_store_authority_changed');
+      // A loss recorded since this handle opened counts too: another handle may have found a foreign marker.
+      const lost = this.lostState || meta.lost_state === 1;
+      if (lost && !lostStateExitRecorded(db, company)) throw Error('hub_store_authority_changed');
       const current = selectIdentity(db, identityKey);
       if ((current?.version ?? 0) !== expectedVersion) throw Error('hub_identity_changed');
-      if (!current) this.writeIdentity(db, this.lostState ? { key: identityKey, state: 'unknown', hidden: false, company } : { key: identityKey, state: 'plain', hidden: false });
+      if (!current) this.writeIdentity(db, lost ? { key: identityKey, state: 'unknown', hidden: false, company } : { key: identityKey, state: 'plain', hidden: false });
       const pending = this.begin(db, identityKey, 'import', transitionId, company);
       insertImportProof(db, identityKey, transitionId, proof);
       return pending;
@@ -997,9 +1021,7 @@ export class HubInterlockStore {
     return this.database(db => {
       // Only this store's own audit counts: a file replaced beneath an open handle carries another store's rows.
       const meta = db.prepare('SELECT store_id FROM hub_meta WHERE id=1').get() as { store_id: string } | undefined;
-      return meta?.store_id === this.storeId && readStoreMarker(this.file) === this.storeId
-        && !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_lost_state_exit'").get()
-        && !!db.prepare('SELECT 1 FROM hub_lost_state_exit WHERE company=? AND superseded=0').get(company);
+      return meta?.store_id === this.storeId && readStoreMarker(this.file) === this.storeId && lostStateExitRecorded(db, company);
     });
   }
   /**
