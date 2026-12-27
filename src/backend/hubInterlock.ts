@@ -8,7 +8,7 @@ import { canonicalSessionId } from '../shared/sessionId';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
 import {
-  hasDurableHubAuthority, HubInterlockStore, type ApprovedSelection, type CompanyMode, type IdentityRecord, type JournalOwner, type JournalRecord, type ManagedNode, type NodeBinding, type TransitionKind,
+  hasDurableHubAuthority, HubInterlockStore, type ApprovedSelection, type CompanyMode, type IdentityRecord, type ImportProof, type JournalOwner, type JournalRecord, type ManagedNode, type NodeBinding, type TransitionKind,
 } from './hubInterlockStore';
 
 // Argus-local half of the Hub-centric design (Revision 4, rows 2-13 and 24, decision 2).
@@ -727,8 +727,21 @@ export class HubInterlock {
    * lost reply leaves the record pending; reconcile() later asks `decide(T, abort)`.
    */
   async requestTransition(identityKey: string, kind: Exclude<TransitionKind, 'launch'>, company: string, expectedGeneration?: number) {
+    return this.decideTransition(this.startTransition(identityKey, kind, company), expectedGeneration);
+  }
+  /** The synchronous compare-and-set: from here the pending identity refuses Argus input. */
+  startTransition(identityKey: string, kind: Exclude<TransitionKind, 'launch'>, company: string) {
     const transitionId = randomUUID();
-    const pending = this.store.beginTransition(identityKey, kind, transitionId, company);
+    return { identityKey, kind, company, transitionId, pending: this.store.beginTransition(identityKey, kind, transitionId, company) };
+  }
+  /** The owner import's compare-and-set: pending and its proof in one transaction, against the version the proof saw. */
+  startImport(identityKey: string, company: string, expectedVersion: number, proof: ImportProof) {
+    const transitionId = randomUUID();
+    return { identityKey, kind: 'import' as const, company, transitionId,
+      pending: this.store.beginImport(identityKey, transitionId, company, expectedVersion, proof) };
+  }
+  async decideTransition(started: ReturnType<HubInterlock['startTransition']>, expectedGeneration?: number) {
+    const { identityKey, kind, company, transitionId, pending } = started;
     let decision: HubDecision;
     try { decision = await this.hub.decide(transitionId, 'commit', expectedGeneration, { company, identityKey, kind }); } catch { return pending; }
     return this.applyDecision(identityKey, transitionId, decision);

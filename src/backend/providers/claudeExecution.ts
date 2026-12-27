@@ -18,6 +18,7 @@ import type { CodexOwnershipBinding } from './rpc';
 import { DurableSupervisorEvidence } from '../durableSupervisorEvidence';
 import { providerEndProven, recordTrustedProviderLaunch, SupervisorEvidence } from '../supervisorEvidence';
 import { awaitClaudeTurnEnd, commitHubWrite, HubWriteRefused, type HubWriteGate } from '../hubInterlock';
+import { noteClaudeTurnStart, noteClaudeUserFrame } from '../claudeIdleEvidence';
 export { getCliLaunchCount, resetCliLaunchCount } from '../cliLaunchCount';
 const ALLOWED_TOOLS = ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'AskUserQuestion'];
 const PLAN_BLOCKED_TOOLS = ['Write', 'Edit', 'AskUserQuestion'];
@@ -127,6 +128,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
       }
       (localInput ?? s.currentProc.stdin).write(stdinMsg + '\n');
     }
+    noteClaudeUserFrame(s);
     // The turn stops being the CLI's own the moment the user speaks into it: they are now
     // waiting on this answer, so it must ring on completion. This branch returns before the
     // reset block below that normally clears the flag.
@@ -179,7 +181,10 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
   // A managed start decides reuse once: a process it does not reuse is always replaced with
   // --resume on the admitted conversation, never started blank.
   const hubReuse = !!hub && !s.stopping && s.currentProc?.stdin?.writable === true && s.currentProcKey === procKey;
+  // The conversation a new process is started on; a process started without --resume serves one not known yet.
+  let startedOn: string | undefined;
   if (s.sessionId && (hub ? !hubReuse : !s.currentProc || s.currentProcKey !== procKey || s.stopping)) {
+    startedOn = s.sessionId;
     args.push('--resume', nativeClaudeSessionId(s.sessionId));
   }
 
@@ -203,6 +208,8 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
   s.liveInputTokens = 0;
   s.suppressCliOutput = false;
   s.cliDone = false;
+  noteClaudeTurnStart(s);
+  noteClaudeUserFrame(s);
   s.autonomousTurn = false;
   s.toolMap.clear();
   s.answeredTools.clear();
@@ -264,7 +271,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
     noteCliLaunch('claude');
     s.currentProc = proc;
     s.currentProcKey = procKey;
-    attachProcHandlers(s, proc, () => checkOwnership(s, ownership, proc));
+    attachProcHandlers(s, proc, () => checkOwnership(s, ownership, proc), startedOn);
   }
   s.askViaStdio = askViaStdio;
   // Reaped when a *new* process is spawned, not on every send. An orphan is created by a

@@ -1,0 +1,1041 @@
+// Owner import (A8-a): a session becomes pending only after an exact-thread idle read of an attached Codex
+// runtime, verified again at the compare-and-set, or for the Claude super after provider facts recorded by the
+// real handlers. Fake runtimes, a fake Claude CLI and a fake Hub only; nothing native starts.
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { DatabaseSync } = require('node:sqlite');
+
+const out = path.resolve(process.env.ARGUS_TEST_OUT || path.join(__dirname, '../out'));
+const base = path.resolve(__dirname, '../tmp'); fs.mkdirSync(base, { recursive: true });
+const dir = fs.mkdtempSync(path.join(base, 'hub-import-idle-'));
+const ownerKey = crypto.randomBytes(32).toString('hex');
+process.env.ARGUS_S3A_OWNER_KEY = ownerKey;
+process.env.ARGUS_CONFIG = path.join(dir, 'settings.json');
+process.env.ARGUS_GRAPH_DB = path.join(dir, 'graph.sqlite');
+process.env.ARGUS_USAGE_POLL = '0';
+fs.writeFileSync(process.env.ARGUS_CONFIG, JSON.stringify({ claudeVpnMode: 'normal' }));
+// The shared detached wire fixture, loaded the way the integration server preloads it; its markers live in `dir`.
+require('./fixtures/detached-rpc.cjs');
+const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
+const interlockModule = require(path.join(out, 'backend/hubInterlock'));
+const channel = require(path.join(out, 'backend/channel'));
+const detachedOwner = require(path.join(out, 'backend/detachedOwner'));
+const { CodexSession } = require(path.join(out, 'backend/providers/codex'));
+const { AppServerRpc } = require(path.join(out, 'backend/providers/rpc'));
+const { createClaudeSession } = require(path.join(out, 'backend/providers/claude'));
+const { beginPendingInput } = require(path.join(out, 'backend/agentPendingInputs'));
+const { resumeGraph } = require(path.join(out, 'backend/graphDrain'));
+const { resumeGraphDelivery } = require(path.join(out, 'backend/agentDelivery'));
+const { vpnMode } = require(path.join(out, 'backend/providerVpn'));
+const { createSessionState } = require(path.join(out, 'backend/sessionState'));
+const { createHubPilotOperator } = require(path.join(out, 'backend/hubPilotOperator'));
+
+after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+const COMPANY = 'scub111g';
+const SELECTION = { providerId: 'codex', model: 'm-1', effort: 'medium', thinking: true };
+const CLAUDE_SELECTION = { providerId: 'claude', model: 'claude-test', effort: 'high', thinking: true };
+const SUPER = 'codex:super1';
+const WORK = 'codex:thread1';
+const CLAUDE = 'claude:11111111-1111-4111-8111-000000000001';
+const SUPER_NODE = { nodeKey: 'super', role: 'super', workspace: dir };
+const WORK_NODE = { team: 'task-1', nodeKey: 'work', role: 'work', workspace: dir, focus: 'implementation', parent: 'super' };
+let files = 0;
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+
+/**
+ * A frozen company with one projected binding for `id`. `claudeSuper` projects `id` as the company's Claude
+ * super; otherwise `id` is a team binding under a managed Codex super.
+ */
+function setup(t, { id = WORK, node = WORK_NODE, claudeSuper = false, seed } = {}) {
+  const store = new HubInterlockStore(path.join(dir, `store-${++files}.sqlite`));
+  store.setCompanyMode(COMPANY, 'hub', 1);
+  if (!claudeSuper) {
+    store.recordFirst(SUPER, 'plain');
+    store.beginTransition(SUPER, 'adopt', 'adopt-super', COMPANY);
+    store.resolveTransition(SUPER, 'adopt-super', 'commit', { bindingGeneration: 1, selection: SELECTION, mode: 'full-access', node: SUPER_NODE });
+  }
+  store.setCompanyMode(COMPANY, 'frozen', 2);
+  seed?.(store);
+  const selection = claudeSuper ? CLAUDE_SELECTION : SELECTION;
+  const bound = claudeSuper ? SUPER_NODE : node;
+  const decisions = [];
+  const hub = {
+    decide: async (transitionId, decision, _generation, context) => {
+      decisions.push({ transitionId, decision, context });
+      return { transitionId, decision: 'commit', bindingGeneration: 1, selection, mode: 'edit', node: bound };
+    },
+    admit: async () => assert.fail('import must not admit'),
+    report: async () => {},
+  };
+  interlockModule.installHubInterlockForTest(new interlockModule.HubInterlock({ store, hub, evidenceOf: () => ({ kind: 'company', company: COMPANY }) }));
+  const binding = { sessionId: id, bindingGeneration: 1, selection, node: bound };
+  const view = claudeSuper ? { company: COMPANY, super: binding, teams: [] }
+    : { company: COMPANY, super: { sessionId: SUPER, bindingGeneration: 1, selection: SELECTION, node: SUPER_NODE },
+      teams: [{ state: 'open', bindings: [binding] }] };
+  const evidence = { current: { kind: 'company', company: COMPANY } };
+  const patches = [
+    [interlockModule, 'hubPilotService', () => ({ projection: async () => view })],
+    [interlockModule, 'graphEvidence', () => evidence.current],
+    [detachedOwner, 'detachedReceipts', () => ({})],
+  ];
+  const saved = patches.map(([target, name, value]) => { const old = target[name]; target[name] = value; return [target, name, old]; });
+  const states = [];
+  const listed = channel.listAgentStates; channel.listAgentStates = () => states;
+  t.after(() => {
+    for (const [target, name, old] of saved) target[name] = old;
+    channel.listAgentStates = listed;
+    interlockModule.installHubInterlockForTest(undefined);
+  });
+  const operator = createHubPilotOperator();
+  const run = (extra = {}, operate = operator) =>
+    operate(JSON.stringify({ type: 's3aPilot', action: 'import', sessionId: id, bindingGeneration: 1, ownerKey, ...extra }));
+  return { store, decisions, states, run, evidence, operator };
+}
+
+function proofRows(store) {
+  const db = new DatabaseSync(store.file, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_import_proof'").get()) return [];
+    return db.prepare('SELECT identity_key, transition_id, proof FROM hub_import_proof').all()
+      .map(row => [row.identity_key, row.transition_id, row.proof]);
+  } finally { db.close(); }
+}
+
+/** An attached Codex runtime whose app-server answers thread/read with `reply`. */
+function runtime(reply, { threadId = 'thread1', cwd = dir, sessionId = WORK } = {}) {
+  const state = createSessionState(cwd);
+  state.sessionId = sessionId;
+  const reads = [];
+  const rpc = { pid: 4242, launchMode: vpnMode('codex'), request: async (method, params) => {
+    reads.push({ method, params });
+    return reply(params);
+  } };
+  const session = Object.create(CodexSession.prototype);
+  Object.assign(session, { rpc, state, threadId, closed: false, busy: false, threadActivityRevision: 0, observedThreadBusy: false });
+  state.runtime = session;
+  return { state, session, reads };
+}
+const idle = threadId => params => ({ thread: { id: params.threadId, cwd: dir, status: { type: 'idle' }, ...(threadId && { id: threadId }) } });
+
+test('an attached idle Codex runtime is read once and the identity turns pending with its proof in the same step', async t => {
+  const { store, decisions, states, run } = setup(t);
+  const target = runtime(idle());
+  states.push(target.state);
+  let pendingWhenDecided, rowsWhenDecided;
+  const decide = interlockModule.hubInterlock().hub.decide;
+  interlockModule.hubInterlock().hub.decide = async (...args) => {
+    pendingWhenDecided = store.identity(WORK)?.state; rowsWhenDecided = proofRows(store);
+    return decide(...args);
+  };
+  const result = await run();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(target.reads.length, 1);
+  assert.deepEqual(target.reads[0], { method: 'thread/read', params: { threadId: 'thread1', includeTurns: false } });
+  assert.equal(pendingWhenDecided, 'pending', 'the identity is pending before the Hub decides, so Argus input is already refused');
+  assert.deepEqual(rowsWhenDecided, [[WORK, decisions[0].transitionId, 'codex-thread-idle']]);
+  assert.equal(decisions.length, 1);
+  assert.equal(store.identity(WORK).state, 'managed');
+});
+
+function refused(label, code, prepare) {
+  test(`import is refused: ${label}`, async t => {
+    const { store, decisions, states, run, evidence } = setup(t, prepare.setup);
+    const cleanup = prepare(states, evidence);
+    let result;
+    try { result = await run(); } finally { cleanup?.(); }
+    assert.equal(result.ok, false);
+    assert.equal(result.code, code);
+    assert.equal(decisions.length, 0, 'the Hub is never asked');
+    assert.equal(store.identity(WORK), undefined, 'a refused proof leaves no identity record behind');
+    assert.deepEqual(proofRows(store), []);
+  });
+}
+
+refused('a cold target with no attached runtime', 'hub_import_target_cold', () => {});
+refused('an attached entry whose runtime never started its thread', 'hub_import_target_cold', states => {
+  const target = runtime(idle(), { threadId: null }); states.push(target.state);
+});
+refused('a running turn the daemon can see', 'hub_import_target_busy', states => {
+  const target = runtime(idle()); target.session.busy = true; states.push(target.state);
+});
+refused('a pending input on the target', 'hub_import_target_busy', states => {
+  const target = runtime(idle()); target.state.pendingInputs = 1; states.push(target.state);
+});
+refused('a send queued on another entry of the same workspace (a pending switch can still reach the target)', 'hub_import_target_busy', states => {
+  const target = runtime(idle()); states.push(target.state);
+  return beginPendingInput(createSessionState(dir));
+});
+refused('a send queued behind a switch while the read is in flight', 'hub_import_target_busy', states => {
+  let finish;
+  const target = runtime(params => { finish = beginPendingInput(createSessionState(dir)); return idle()(params); });
+  states.push(target.state);
+  return () => finish?.();
+});
+refused('a pending input that begins on the target while the read is in flight', 'hub_import_target_busy', states => {
+  const target = runtime(params => { target.state.pendingInputs = 1; return idle()(params); }); states.push(target.state);
+});
+refused('a Stop that lands while the read is in flight', 'hub_import_target_busy', states => {
+  const target = runtime(params => { target.session.stopping = true; return idle()(params); }); states.push(target.state);
+});
+refused('a graph scope change while the read is in flight', 'hub_binding_changed', (states, evidence) => {
+  const target = runtime(params => { evidence.current = { kind: 'ambiguous' }; return idle()(params); }); states.push(target.state);
+});
+refused('a turn the provider reports as active while local state looks idle', 'hub_import_target_busy', states => {
+  const target = runtime(params => ({ thread: { id: params.threadId, cwd: dir, status: { type: 'active' } } })); states.push(target.state);
+});
+refused('a reply for another thread', 'hub_import_idle_unproven', states => {
+  const target = runtime(() => ({ thread: { id: 'other-thread', cwd: dir, status: { type: 'idle' } } })); states.push(target.state);
+});
+refused('a reply for another workspace', 'hub_import_idle_unproven', states => {
+  const target = runtime(params => ({ thread: { id: params.threadId, cwd: path.join(dir, 'elsewhere'), status: { type: 'idle' } } })); states.push(target.state);
+});
+refused('an unreadable reply', 'hub_import_idle_unproven', states => {
+  const target = runtime(() => { throw Error('app-server down'); }); states.push(target.state);
+});
+refused('a status that is not idle', 'hub_import_idle_unproven', states => {
+  const target = runtime(params => ({ thread: { id: params.threadId, cwd: dir, status: { type: 'notLoaded' } } })); states.push(target.state);
+});
+refused('a turn that starts while the read is in flight', 'hub_import_target_busy', states => {
+  const target = runtime(params => { target.session.busy = true; return idle()(params); }); states.push(target.state);
+});
+refused('an activity revision that changes during the read', 'hub_import_idle_unproven', states => {
+  const target = runtime(params => { target.session.threadActivityRevision++; return idle()(params); }); states.push(target.state);
+});
+
+test('import is refused when the identity record changes while the read is in flight', async t => {
+  const { store, decisions, states, run } = setup(t, { seed: store => store.recordFirst(WORK, 'plain') });
+  const target = runtime(params => { store.reclassify(WORK, 1, 'unknown', COMPANY); return idle()(params); });
+  states.push(target.state);
+  const result = await run();
+  assert.equal(result.code, 'hub_identity_changed');
+  assert.equal(decisions.length, 0);
+  assert.equal(store.identity(WORK).state, 'unknown');
+  assert.deepEqual(proofRows(store), []);
+});
+
+test('a proof record that cannot be written leaves no pending identity and asks no Hub', async t => {
+  const { store, decisions, states, run } = setup(t);
+  const db = new DatabaseSync(store.file);
+  try {
+    db.exec(`CREATE TABLE hub_import_proof (identity_key TEXT NOT NULL, transition_id TEXT NOT NULL, proof TEXT NOT NULL,
+      recorded_at INTEGER NOT NULL, CHECK (proof = 'never'))`);
+  } finally { db.close(); }
+  states.push(runtime(idle()).state);
+  const result = await run();
+  assert.equal(result.ok, false);
+  assert.equal(decisions.length, 0);
+  assert.equal(store.identity(WORK), undefined);
+});
+
+test('an unanswered read is refused at the proof deadline and releases the target and the operator', { timeout: 15000 }, async t => {
+  const { store, decisions, states, run } = setup(t);
+  let answer = () => new Promise(() => {});
+  const target = runtime(params => answer(params));
+  states.push(target.state);
+  const started = performance.now();
+  const result = await run();
+  const elapsed = performance.now() - started;
+  assert.equal(result.code, 'hub_import_idle_unproven');
+  assert.ok(elapsed >= 4500 && elapsed < 7000, `refused after ${Math.round(elapsed)} ms`);
+  assert.equal(decisions.length, 0);
+  assert.equal(store.identity(WORK), undefined);
+  answer = idle();
+  const retry = await run();
+  assert.equal(retry.ok, true, JSON.stringify(retry));
+});
+
+test('a send that meets the import read is refused with the import code and writes nothing', async t => {
+  const { store, states, run } = setup(t);
+  let sendError;
+  const target = runtime(async params => {
+    sendError = await target.session.send({ text: 'Check the inventory', mode: 'edit' }).then(() => 'sent', error => error.message);
+    return idle()(params);
+  });
+  states.push(target.state);
+  const result = await run();
+  assert.equal(sendError, 'hub_import_target_busy');
+  assert.deepEqual(target.reads.map(read => read.method), ['thread/read']);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(store.identity(WORK).state, 'managed');
+});
+
+test('a second import while one is reading is refused as busy and leaves the first intact', { timeout: 15000 }, async t => {
+  const { store, decisions, states, run } = setup(t);
+  const gate = deferred(), reading = deferred();
+  const target = runtime(async params => { reading.resolve(); await gate.promise; return idle()(params); });
+  states.push(target.state);
+  const first = run();
+  await reading.promise;
+  assert.equal((await run()).code, 'hub_pilot_operator_busy');
+  gate.resolve();
+  assert.equal((await first).ok, true);
+  assert.equal(decisions.length, 1);
+  assert.equal(store.identity(WORK).state, 'managed');
+});
+
+test('the shared detached wire fixture certifies only threads its own app-server runs', async t => {
+  const { store, decisions, states, run } = setup(t);
+  const target = runtime(idle());
+  const rpc = Object.create(AppServerRpc.prototype);
+  Object.assign(rpc, { proc: { pid: 4343 }, launchMode: vpnMode('codex') });
+  target.session.rpc = rpc;
+  states.push(target.state);
+  fs.writeFileSync(path.join(dir, 'detached-import-idle'), '');
+  t.after(() => fs.rmSync(path.join(dir, 'detached-import-idle'), { force: true }));
+  const result = await run();
+  assert.equal(result.code, 'hub_import_idle_unproven');
+  assert.equal(decisions.length, 0);
+  assert.equal(store.identity(WORK), undefined);
+});
+
+test('a pending import from before the proof existed is proven before its retry reconciles', async t => {
+  const transitionId = crypto.randomUUID();
+  const { store, decisions, states, run } = setup(t, { seed: store => {
+    store.recordFirst(WORK, 'plain');
+    store.beginTransition(WORK, 'import', transitionId, COMPANY);
+  } });
+  const cold = await run();
+  assert.equal(cold.code, 'hub_import_target_cold', 'a cold target cannot prove the old pending import: it stays pending');
+  assert.equal(store.identity(WORK).state, 'pending');
+  const target = runtime(idle()); target.session.busy = true;
+  states.push(target.state);
+  const busy = await run();
+  assert.equal(busy.code, 'hub_import_target_busy', 'the stored Hub commit is not replayed onto a busy target');
+  assert.equal(decisions.length, 0);
+  assert.equal(store.identity(WORK).state, 'pending');
+  target.session.busy = false;
+  const proven = await run();
+  assert.equal(proven.ok, true, JSON.stringify(proven));
+  assert.deepEqual(decisions.map(each => [each.transitionId, each.decision]), [[transitionId, 'abort']]);
+  assert.deepEqual(proofRows(store), [[WORK, transitionId, 'codex-thread-idle']]);
+  assert.equal(store.identity(WORK).state, 'managed');
+});
+
+test('a proven pending import whose Hub reply was lost reconciles without another read', async t => {
+  const { store, decisions, states, run } = setup(t);
+  const target = runtime(idle());
+  states.push(target.state);
+  const decide = interlockModule.hubInterlock().hub.decide;
+  interlockModule.hubInterlock().hub.decide = async () => { throw Error('lost reply'); };
+  assert.equal((await run()).code, 'hub_import_pending');
+  interlockModule.hubInterlock().hub.decide = decide;
+  states.length = 0;
+  const retry = await run();
+  assert.equal(retry.ok, true, JSON.stringify(retry));
+  assert.equal(target.reads.length, 1);
+  assert.deepEqual(decisions.map(each => each.decision), ['abort']);
+});
+
+// Claude: a fake CLI process in place of spawn, driven through the real send, result, Stop and close handlers.
+const realSpawn = cp.spawn, realExec = cp.execFileSync;
+let nextPid = 999101;
+function fakeClaude() {
+  const writes = [];
+  const proc = new EventEmitter();
+  proc.pid = nextPid++; proc.killed = false;
+  proc.stdout = new EventEmitter(); proc.stderr = new EventEmitter();
+  proc.stdin = Object.assign(new EventEmitter(), { writable: true, write: data => { writes.push(String(data)); return true; }, end() {} });
+  return { proc, writes, closed: false, emit: event => proc.stdout.emit('data', Buffer.from(JSON.stringify(event) + '\n')) };
+}
+const closeFake = fake => { if (!fake.closed) { fake.closed = true; fake.proc.emit('close', null, 'SIGTERM'); } };
+/**
+ * Spawns hand out `fakes` in order (the last one repeats); taskkill on a fake PID is recorded and fails for
+ * `failing`. Every fake is closed after the test, so no open process carries over to the next one.
+ */
+function useFakeSpawn(t, fakes, { failing = [] } = {}) {
+  const kills = [], queue = [...fakes];
+  cp.spawn = () => (queue.length > 1 ? queue.shift() : queue[0]).proc;
+  cp.execFileSync = (binary, args) => {
+    if (binary === 'where') return process.execPath + '\r\n';
+    const pid = Number(args?.[args.indexOf('/PID') + 1]);
+    if (binary === 'taskkill' && fakes.some(fake => fake.proc.pid === pid)) {
+      kills.push(pid);
+      if (failing.includes(pid)) throw Error('Access is denied');
+      return '';
+    }
+    throw Error(`test double refuses ${binary}`);
+  };
+  t.after(() => { cp.spawn = realSpawn; cp.execFileSync = realExec; fakes.forEach(closeFake); });
+  return kills;
+}
+/** `named` false: a new conversation, whose session ID arrives later with the CLI's init event; a string names another session. */
+function claudeState(named = true) {
+  const state = createSessionState(dir);
+  state.selection = { ...CLAUDE_SELECTION };
+  state.sessionId = named === true ? CLAUDE : named || undefined; state.sendLog = () => {}; state.resetStaleTimer = () => {}; state.watchdog = { state: {} };
+  state.broadcast = () => {};
+  const session = createClaudeSession(state);
+  state.runtime = session;
+  return { state, session };
+}
+/** A fresh Claude entry for the super, as after a daemon restart: no process, no result recorded. */
+function claudeEntry(t, { killFails = false } = {}) {
+  interlockModule.installHubInterlockForTest(undefined);
+  const fake = fakeClaude();
+  const kills = useFakeSpawn(t, [fake], { failing: killFails ? [fake.proc.pid] : [] });
+  return { ...claudeState(), fake, kills };
+}
+const claudeResult = { type: 'result', subtype: 'success', is_error: false, result: 'Plan ready', num_turns: 1 };
+
+async function claudeImport(t, entry, extra = { acknowledgeLocalIdle: true }, others = []) {
+  const context = setup(t, { id: CLAUDE, claudeSuper: true });
+  context.states.push(entry.state, ...others);
+  return { ...context, result: await context.run(extra) };
+}
+function assertClaudeRefused({ result, decisions, store }) {
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'hub_import_provider_unproven');
+  assert.equal(decisions.length, 0);
+  assert.equal(store.identity(CLAUDE), undefined);
+  assert.deepEqual(proofRows(store), []);
+}
+
+test('a Claude super whose turn ended with a result and whose process closed after Stop imports with its proof row', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  assert.equal(entry.fake.writes.length, 1);
+  entry.fake.emit(claudeResult);
+  await entry.session.stop();
+  assert.deepEqual(entry.kills, [entry.fake.proc.pid]);
+  const beforeClose = await claudeImport(t, entry);
+  assertClaudeRefused(beforeClose);
+  closeFake(entry.fake);
+  const result = await beforeClose.run({ acknowledgeLocalIdle: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(beforeClose.decisions.length, 1);
+  assert.equal(beforeClose.store.identity(CLAUDE).state, 'managed');
+  assert.deepEqual(proofRows(beforeClose.store), [[CLAUDE, beforeClose.decisions[0].transitionId, 'local-idle']]);
+});
+
+test('a Claude super is refused without the acknowledgement even when its provider facts are complete', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  entry.fake.emit(claudeResult);
+  await entry.session.stop();
+  closeFake(entry.fake);
+  assertClaudeRefused(await claudeImport(t, entry, {}));
+});
+
+test('a Claude super is refused after Stop on a fresh entry: Stop is not a terminal result', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.stop();
+  assert.equal(entry.state.cliDone, true, 'the display flag says idle');
+  assertClaudeRefused(await claudeImport(t, entry));
+});
+
+for (const close of [false, true]) {
+  test(`a Claude super is refused after an unacknowledged interrupt and the kill fallback (${close ? 'process closed' : 'kill failed, process alive'})`, async t => {
+    const entry = claudeEntry(t, { killFails: !close });
+    await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await entry.session.stop();
+    assert.equal(entry.state.stopping, true);
+    t.mock.timers.tick(5000);
+    t.mock.timers.reset();
+    assert.equal(entry.state.stopping, false);
+    assert.equal(entry.state.currentProc, undefined);
+    assert.equal(entry.state.cliDone, true);
+    assert.deepEqual(entry.kills, [entry.fake.proc.pid]);
+    if (close) closeFake(entry.fake);
+    assertClaudeRefused(await claudeImport(t, entry));
+  });
+}
+
+async function interruptUnacknowledged(t, entry) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await entry.session.stop();
+  assert.equal(entry.state.stopping, true);
+  t.mock.timers.tick(5000);
+  t.mock.timers.reset();
+  assert.equal(entry.state.currentProc, undefined);
+}
+
+test('a Claude super is refused when a result is followed by a user turn on the reused process that ends without one', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  entry.fake.emit(claudeResult);
+  await entry.session.send({ text: 'Now a long second task', mode: 'edit' });
+  assert.equal(entry.fake.writes.length, 2, 'the second turn was written to the reused process');
+  await interruptUnacknowledged(t, entry);
+  closeFake(entry.fake);
+  assertClaudeRefused(await claudeImport(t, entry));
+});
+
+test('a Claude super is refused when a result is followed by an autonomous turn that ends without one', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  entry.fake.emit(claudeResult);
+  entry.fake.emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'A background task finished; continuing.' }] } });
+  assert.equal(entry.state.autonomousTurn, true);
+  await interruptUnacknowledged(t, entry);
+  closeFake(entry.fake);
+  assertClaudeRefused(await claudeImport(t, entry));
+});
+
+test('an interrupt acknowledged by its own result counts once the CLI is stopped and closed', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await entry.session.stop();
+  assert.equal(entry.state.stopping, true);
+  entry.fake.emit({ type: 'result', subtype: 'error_during_execution', is_error: true, result: '', num_turns: 1 });
+  assert.equal(entry.state.stopping, false);
+  assertClaudeRefused(await claudeImport(t, entry));
+  interlockModule.installHubInterlockForTest(undefined);
+  await entry.session.stop();
+  t.mock.timers.reset();
+  closeFake(entry.fake);
+  const { result } = await claudeImport(t, entry);
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
+test('a task-notification result during the Stop of an unjournaled turn is not that turn\'s terminal result', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await entry.session.stop();
+  assert.equal(entry.state.stopping, true);
+  // A replayed notification mini-turn answers first; the user's own turn produces no result.
+  entry.fake.emit({ type: 'result', subtype: 'success', is_error: false, result: '', num_turns: 0, origin: { kind: 'task-notification' } });
+  await entry.session.stop();
+  t.mock.timers.reset();
+  closeFake(entry.fake);
+  assertClaudeRefused(await claudeImport(t, entry));
+});
+
+test('a process left open by an evicted entry still refuses the session after it reopens on a new entry', async t => {
+  interlockModule.installHubInterlockForTest(undefined);
+  const old = fakeClaude(), fresh = fakeClaude();
+  const kills = useFakeSpawn(t, [old, fresh], { failing: [old.proc.pid] });
+  const first = claudeState();
+  await first.session.send({ text: 'A long task', mode: 'edit' });
+  // Eviction as channel.ts performs it: the runtime is disposed and the kill is attempted; here it fails.
+  first.session.dispose();
+  first.state.runtime = undefined;
+  assert.deepEqual(kills, [old.proc.pid]);
+  const second = claudeState();
+  await second.session.send({ text: 'Short question', mode: 'edit' });
+  fresh.emit(claudeResult);
+  await second.session.stop();
+  closeFake(fresh);
+  const open = await claudeImport(t, { state: second.state });
+  assertClaudeRefused(open);
+  closeFake(old);
+  const result = await open.run({ acknowledgeLocalIdle: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(proofRows(open.store), [[CLAUDE, open.decisions[0].transitionId, 'local-idle']]);
+});
+
+// Entry replacement with an open process left behind (a failed kill). The witness must keep every session that
+// process served: the ID known at spawn (K), the ID its init named (G), and the entry's current ID (L).
+const claudeInit = { type: 'system', subtype: 'init', session_id: CLAUDE.slice('claude:'.length) };
+/** The steps of `/clear` that touch the entry: the runtime is disposed (the kill fails here), the session ID dropped. */
+function clearEntry(entry) {
+  entry.state.runtime.dispose(); entry.state.runtime = undefined;
+  entry.state.sessionId = undefined;
+  assert.equal(entry.state.currentProc, undefined);
+}
+/** The eviction steps: the runtime is disposed (the kill fails here); the entry keeps its session ID. */
+function evictEntry(entry) {
+  entry.state.runtime.dispose(); entry.state.runtime = undefined;
+  assert.equal(entry.state.currentProc, undefined);
+}
+/** The reopened conversation: a new entry for the same session whose one turn ends with a result, Stop and close. */
+async function reopenedAndIdle(fresh) {
+  const second = claudeState();
+  await second.session.send({ text: 'Short question', mode: 'edit' });
+  fresh.emit(claudeResult);
+  await second.session.stop();
+  closeFake(fresh);
+  return second;
+}
+async function refusedUntilOldCloses(t, old, states) {
+  const open = await claudeImport(t, { state: states[0] }, { acknowledgeLocalIdle: true }, states.slice(1));
+  assertClaudeRefused(open);
+  closeFake(old);
+  const result = await open.run({ acknowledgeLocalIdle: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+}
+function replacementSpawns(t) {
+  interlockModule.installHubInterlockForTest(undefined);
+  const old = fakeClaude(), fresh = fakeClaude();
+  const kills = useFakeSpawn(t, [old, fresh], { failing: [old.proc.pid] });
+  return { old, fresh, kills };
+}
+
+test('K: a resumed conversation cleared after a failed kill still refuses the session reopened on a new entry', async t => {
+  const { old, fresh, kills } = replacementSpawns(t);
+  const first = claudeState();
+  await first.session.send({ text: 'A long task', mode: 'edit' });
+  clearEntry(first);
+  assert.deepEqual(kills, [old.proc.pid]);
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+test('H: a process spawned before its conversation had an ID still refuses after its named entry is evicted', async t => {
+  const { old, fresh } = replacementSpawns(t);
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  assert.equal(first.state.sessionId, undefined, 'spawned before the conversation had an ID');
+  old.emit(claudeInit);
+  assert.equal(first.state.sessionId, CLAUDE, 'the init event named the conversation');
+  evictEntry(first);
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state]);
+});
+
+test('G: a process spawned before its conversation had an ID still refuses after /clear dropped the ID from its entry', async t => {
+  const { old, fresh, kills } = replacementSpawns(t);
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  assert.equal(first.state.sessionId, undefined, 'spawned before the conversation had an ID');
+  old.emit(claudeInit);
+  clearEntry(first);
+  assert.deepEqual(kills, [old.proc.pid], 'the kill was attempted and failed');
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+test('L: an open process of an entry that learned its session ID without an init from that process still refuses', async t => {
+  const { old, fresh } = replacementSpawns(t);
+  // Spawned for another session, so its record is not empty and only the entry's current ID names the super's session.
+  const first = claudeState(OTHER_CLAUDE);
+  await first.session.send({ text: 'Work on the other conversation', mode: 'edit' });
+  // The entry is pointed at the session by another path (no init from this process), then evicted keeping the ID.
+  first.state.sessionId = CLAUDE;
+  evictEntry(first);
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state]);
+});
+
+// An init the daemon never handles for the entry: during a Stop (the stop guard drops it) or after a detach (the
+// stdout filter drops it). The witness learns the session from the first case and refuses on "not learned yet" in both.
+const OTHER_CLAUDE = 'claude:22222222-2222-4222-8222-000000000002';
+const interruptedResult = { type: 'result', subtype: 'error_during_execution', is_error: true, result: '', num_turns: 1 };
+const initFor = session => ({ type: 'system', subtype: 'init', session_id: session.slice('claude:'.length) });
+/** A new conversation whose first turn is stopped; its init arrives before or after the Stop click. */
+async function stoppedFirstTurn(t, old, { initBeforeStop, session = CLAUDE }) {
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  assert.equal(old.writes.length, 1, 'the first message went to the new process');
+  assert.equal(first.state.sessionId, undefined, 'spawned before the conversation had an ID');
+  if (initBeforeStop) old.emit(initFor(session));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await first.session.stop();
+  assert.equal(first.state.stopping, true, 'the turn was live, so Stop interrupts and keeps the process');
+  if (!initBeforeStop) old.emit(initFor(session));
+  old.emit(interruptedResult);
+  assert.equal(first.state.stopping, false, 'the interrupt was acknowledged by the turn\'s own result');
+  t.mock.timers.reset();
+  assert.equal(first.state.currentProc, old.proc, 'the process is kept for reuse');
+  assert.equal(old.closed, false);
+  return first;
+}
+function twoSpawns(t, failing = []) {
+  interlockModule.installHubInterlockForTest(undefined);
+  const old = fakeClaude(), fresh = fakeClaude();
+  const kills = useFakeSpawn(t, [old, fresh], { failing: failing.map(fake => fake === 'old' ? old.proc.pid : fresh.proc.pid) });
+  return { old, fresh, kills };
+}
+
+test('N0: a first turn stopped after its init leaves the entry named, and the session reopened on a second entry is refused', async t => {
+  const { old, fresh } = twoSpawns(t);
+  const first = await stoppedFirstTurn(t, old, { initBeforeStop: true });
+  assert.equal(first.state.sessionId, CLAUDE, 'the init named the conversation');
+  const second = await reopenedAndIdle(fresh);
+  // Refusal only: the first entry still carries the session, which keeps it refused after the close as well.
+  assertClaudeRefused(await claudeImport(t, { state: second.state }, undefined, [first.state]));
+});
+
+test('N1: an init dropped by the Stop guard still reaches the witness, so the kept process refuses the reopened session', async t => {
+  const { old, fresh, kills } = twoSpawns(t);
+  const first = await stoppedFirstTurn(t, old, { initBeforeStop: false });
+  assert.equal(first.state.sessionId, undefined, 'the Stop guard dropped the init for the entry (base behavior)');
+  const second = await reopenedAndIdle(fresh);
+  assert.deepEqual(kills, [fresh.proc.pid], 'no kill was attempted on the first process, and none failed');
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+test('N1m: the same, with a new turn running on the kept process when the import arrives', async t => {
+  const { old, fresh } = twoSpawns(t);
+  const first = await stoppedFirstTurn(t, old, { initBeforeStop: false });
+  const second = await reopenedAndIdle(fresh);
+  await first.session.send({ text: 'Continue in the first panel', mode: 'edit' });
+  // Three writes: the first message, the interrupt request of the Stop, and this message.
+  assert.equal(old.writes.length, 3, 'the message was written to the kept process');
+  assert.equal(JSON.parse(old.writes[2]).type, 'user');
+  assert.equal(first.state.cliDone, false, 'a turn is running on it');
+  assert.equal(first.state.sessionId, undefined, 'its init has not been handled yet');
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+test('N2: a first process detached by /clear before its init (kill failed) refuses the reopened session until it closes', async t => {
+  const { old, fresh, kills } = twoSpawns(t, ['old']);
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  clearEntry(first);
+  assert.deepEqual(kills, [old.proc.pid], 'the kill was attempted and failed');
+  // The late init is fenced from the entry and the caller; the witness only knows a live process with no session.
+  old.emit(claudeInit);
+  assert.equal(first.state.sessionId, undefined, 'the detached process is not heard');
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+test('N2e: a first process detached by eviction before its init (kill failed) refuses the reopened session until it closes', async t => {
+  const { old, fresh, kills } = twoSpawns(t, ['old']);
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  evictEntry(first);
+  assert.deepEqual(kills, [old.proc.pid], 'the kill was attempted and failed');
+  old.emit(claudeInit);
+  assert.equal(first.state.sessionId, undefined, 'the detached process is not heard');
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state]);
+});
+
+test('N3: a later init handled on the kept process names the session, and the record then outlives a /clear with a failed kill', async t => {
+  const { old, fresh, kills } = twoSpawns(t, ['old']);
+  const first = await stoppedFirstTurn(t, old, { initBeforeStop: false });
+  await first.session.send({ text: 'Continue in the first panel', mode: 'edit' });
+  assert.equal(JSON.parse(old.writes.at(-1)).type, 'user', 'the kept process was reused');
+  old.emit(claudeInit);
+  assert.equal(first.state.sessionId, CLAUDE, 'the next turn\'s init named the conversation');
+  old.emit(claudeResult);
+  clearEntry(first);
+  assert.deepEqual(kills, [old.proc.pid], 'the kill was attempted and failed');
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+// Controls: a learned session narrows the refusal to that session, so another session's process does not block.
+test('P1: an init dropped by the Stop guard for another conversation names it, and the super still imports', async t => {
+  const { old, fresh } = twoSpawns(t);
+  const first = await stoppedFirstTurn(t, old, { initBeforeStop: false, session: OTHER_CLAUDE });
+  assert.equal(first.state.sessionId, undefined, 'the entry did not learn its session (base behavior)');
+  const second = await reopenedAndIdle(fresh);
+  const { result } = await claudeImport(t, { state: second.state }, undefined, [first.state]);
+  assert.equal(old.closed, false, 'the other conversation\'s process is open');
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
+test('P2: a process resumed for another conversation is named from spawn, and the super imports before its init', async t => {
+  const { old, fresh } = twoSpawns(t);
+  const first = claudeState(OTHER_CLAUDE);
+  await first.session.send({ text: 'Work on the other conversation', mode: 'edit' });
+  const second = await reopenedAndIdle(fresh);
+  const { result } = await claudeImport(t, { state: second.state }, undefined, [first.state]);
+  assert.equal(old.closed, false, 'the other conversation\'s process is open, with its turn running');
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
+// Only a valid Claude ID counts as learned (Codex round 5): a malformed init leaves the record "not learned yet".
+test('N2m: a malformed init during the Stop leaves the session unlearned, so the process detached before its valid init still refuses', async t => {
+  const { old, fresh, kills } = twoSpawns(t, ['old']);
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await first.session.stop();
+  assert.equal(first.state.stopping, true);
+  old.emit({ type: 'system', subtype: 'init', session_id: 42 });
+  old.emit({ type: 'system', subtype: 'init', session_id: 'not-a-session' });
+  old.emit(interruptedResult);
+  assert.equal(first.state.stopping, false, 'the interrupt was acknowledged');
+  t.mock.timers.reset();
+  assert.equal(first.state.currentProc, old.proc, 'the process is kept for reuse');
+  clearEntry(first);
+  assert.deepEqual(kills, [old.proc.pid], 'the kill was attempted and failed');
+  // The valid init arrives only after the detach and is not heard.
+  old.emit(claudeInit);
+  assert.equal(first.state.sessionId, undefined);
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+test('R1: an init value with the prefix in another case is not a Claude ID, so the record stays unlearned and refuses', async t => {
+  const { old, fresh, kills } = twoSpawns(t, ['old']);
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await first.session.stop();
+  old.emit({ type: 'system', subtype: 'init', session_id: 'CLAUDE:22222222-2222-4222-8222-000000000002' });
+  old.emit(interruptedResult);
+  assert.equal(first.state.stopping, false, 'the interrupt was acknowledged');
+  t.mock.timers.reset();
+  clearEntry(first);
+  assert.deepEqual(kills, [old.proc.pid], 'the kill was attempted and failed');
+  old.emit(claudeInit);
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+test('R2u: a UUID in upper case, from an init or as the resumed session, leaves the record unlearned, so it blocks the lowercase session', () => {
+  const evidence = require(path.join(out, 'backend/claudeIdleEvidence'));
+  const lower = 'claude:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', upper = 'claude:AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+  const fromInit = new EventEmitter(), fromSeed = new EventEmitter();
+  fromInit.pid = 999650; fromSeed.pid = 999651;
+  evidence.noteClaudeProcess({ sessionId: undefined, workspaceDir: dir }, fromInit, undefined);
+  evidence.noteClaudeProcessSession(fromInit, upper);
+  evidence.noteClaudeProcess({ sessionId: undefined, workspaceDir: dir }, fromSeed, upper);
+  try {
+    const blocking = evidence.claudeBlockingProcesses(lower).filter(each => each.pid >= 999650).map(each => [each.pid, each.sessions]);
+    assert.deepEqual(blocking, [[999650, []], [999651, []]]);
+  } finally { fromInit.emit('close'); fromSeed.emit('close'); }
+});
+
+// The init on the normal path (Fable round 5, I1). A record that already holds another session is never empty, so
+// there the init is the only part that can refuse the session the process reports.
+test('Q0: a new conversation blocks an unrelated import only until its init is handled on the normal path', async t => {
+  const { old, fresh, kills } = twoSpawns(t);
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  const second = await reopenedAndIdle(fresh);
+  const open = await claudeImport(t, { state: second.state }, undefined, [first.state]);
+  assertClaudeRefused(open);
+  assert.equal(first.state.stopping, false, 'no Stop is involved anywhere in this row');
+  old.emit(initFor(OTHER_CLAUDE));
+  assert.equal(first.state.sessionId, OTHER_CLAUDE, 'the init named the new conversation');
+  assert.equal(first.state.cliDone, false, 'its turn is still running');
+  const result = await open.run({ acknowledgeLocalIdle: true });
+  assert.deepEqual(kills, [fresh.proc.pid]);
+  assert.equal(old.closed, false, 'the other conversation\'s process is open');
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
+test('Q1: a process resumed for one conversation whose normal init names the super\'s session refuses it after /clear (kill failed)', async t => {
+  const { old, fresh, kills } = twoSpawns(t, ['old']);
+  const first = claudeState(OTHER_CLAUDE);
+  await first.session.send({ text: 'Continue the other conversation', mode: 'edit' });
+  old.emit(claudeInit);
+  assert.equal(first.state.sessionId, CLAUDE, 'the entry follows the session the CLI reported');
+  old.emit(claudeResult);
+  clearEntry(first);
+  assert.deepEqual(kills, [old.proc.pid], 'the kill was attempted and failed');
+  const second = await reopenedAndIdle(fresh);
+  // The record holds the session it was resumed on and its entry no longer names one: only the init can refuse.
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+test('Q1s: the same on the Stop path: a resumed process whose init arrives during a Stop and names the super\'s session refuses it', async t => {
+  const { old, fresh, kills } = twoSpawns(t);
+  const first = claudeState(OTHER_CLAUDE);
+  await first.session.send({ text: 'Continue the other conversation', mode: 'edit' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await first.session.stop();
+  assert.equal(first.state.stopping, true);
+  old.emit(claudeInit);
+  old.emit(interruptedResult);
+  assert.equal(first.state.stopping, false, 'the interrupt was acknowledged');
+  t.mock.timers.reset();
+  assert.equal(first.state.sessionId, OTHER_CLAUDE, 'the Stop guard dropped the init for the entry');
+  assert.equal(first.state.currentProc, old.proc, 'the process is kept for reuse');
+  const second = await reopenedAndIdle(fresh);
+  assert.deepEqual(kills, [fresh.proc.pid], 'nothing failed');
+  // The record holds the other session and its entry names the other session: only the init can refuse.
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+// The refusal names the open processes behind it (Fable round 5, I2); the reply itself is unchanged.
+test('Q2: a first turn stopped with no init leaves an idle process with no session; the refusal logs its PID until it closes', async t => {
+  const { old, fresh, kills } = twoSpawns(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  // An open panel in another workspace: the deployed daemon has no console, so the line must reach its Debug Log.
+  const panelDir = fs.mkdtempSync(path.join(dir, 'panel-')), frames = [];
+  const socket = Object.assign(new EventEmitter(), { readyState: 1, send: value => frames.push(JSON.parse(value)) });
+  channel.getOrCreateChannel(panelDir).addClient(socket, true);
+  t.after(() => channel.destroyChannel(panelDir));
+  const first = claudeState(false);
+  await first.session.send({ text: 'Start a new conversation', mode: 'edit' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await first.session.stop();
+  old.emit(interruptedResult);
+  assert.equal(first.state.stopping, false, 'the interrupt was acknowledged');
+  t.mock.timers.reset();
+  assert.equal(first.state.currentProc, old.proc, 'the process is kept for reuse');
+  assert.equal(first.state.cliDone, true, 'and it is idle');
+  assert.equal(first.state.sessionId, undefined);
+  const second = await reopenedAndIdle(fresh);
+  assert.deepEqual(kills, [fresh.proc.pid], 'nothing was killed and nothing failed');
+  const open = await claudeImport(t, { state: second.state }, undefined, [first.state]);
+  assertClaudeRefused(open);
+  assert.deepEqual(open.result, { ok: false, code: 'hub_import_provider_unproven' }, 'the reply format is unchanged');
+  const lines = warn.mock.calls.map(call => String(call.arguments[0])).filter(line => line.startsWith('[hub-pilot]'));
+  assert.equal(lines.length, 1, lines.join('\n'));
+  assert.match(lines[0], new RegExp(`process ${old.proc.pid} `));
+  assert.match(lines[0], /attached/);
+  assert.match(lines[0], /no session learned/);
+  assert.ok(lines[0].includes(dir), 'the line names the workspace');
+  const logged = frames.filter(frame => frame.type === 'log' && String(frame.text).startsWith('[hub-pilot]'));
+  assert.equal(logged.length, 1, JSON.stringify(logged));
+  assert.equal(logged[0].text, lines[0], 'the panel receives the same line');
+  assert.equal(logged[0].level, 'warn');
+  assert.ok(!Number.isNaN(Date.parse(logged[0].timestamp)));
+  closeFake(old);
+  const result = await open.run({ acknowledgeLocalIdle: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
+test('R3: the line for a detached process that holds the session says detached and lists its sessions', async t => {
+  const { old, fresh, kills } = twoSpawns(t, ['old']);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const first = claudeState();
+  await first.session.send({ text: 'A long task', mode: 'edit' });
+  clearEntry(first);
+  assert.deepEqual(kills, [old.proc.pid]);
+  const second = await reopenedAndIdle(fresh);
+  const open = await claudeImport(t, { state: second.state }, undefined, [first.state]);
+  assertClaudeRefused(open);
+  const lines = warn.mock.calls.map(call => String(call.arguments[0])).filter(line => line.startsWith('[hub-pilot]'));
+  assert.equal(lines.length, 1, lines.join('\n'));
+  assert.equal(lines[0], `[hub-pilot] Claude import of ${CLAUDE} refused while process ${old.proc.pid} is open (detached, workspace ${dir}): sessions ${CLAUDE}`);
+  closeFake(old);
+  assert.equal((await open.run({ acknowledgeLocalIdle: true })).ok, true);
+});
+
+test('R7: a process resumed on an ID that is not a Claude UUID stays unlearned and refuses an unrelated import', async t => {
+  const { old, fresh } = twoSpawns(t);
+  const first = claudeState('claude:legacy-session');
+  await first.session.send({ text: 'Work on the other conversation', mode: 'edit' });
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, old, [second.state, first.state]);
+});
+
+// The record is seeded with what the process was started on (Fable round 5, M13), not with the entry's ID.
+test('M13: a blank replacement after a closed stdin has no session learned, so detached before its init it refuses an unrelated import', async t => {
+  interlockModule.installHubInterlockForTest(undefined);
+  const resumed = fakeClaude(), blank = fakeClaude(), fresh = fakeClaude();
+  const kills = useFakeSpawn(t, [resumed, blank, fresh], { failing: [blank.proc.pid] });
+  const fakeSpawn = cp.spawn, spawnArgs = [];
+  cp.spawn = (binary, args, options) => { spawnArgs.push(JSON.stringify(args)); return fakeSpawn(binary, args, options); };
+  const first = claudeState(OTHER_CLAUDE);
+  await first.session.send({ text: 'Work on the other conversation', mode: 'edit' });
+  resumed.emit(claudeResult);
+  // Its stdin closes while it is still the entry's process: the next send assumes reuse and leaves out --resume.
+  resumed.proc.stdin.writable = false;
+  await first.session.send({ text: 'Next message', mode: 'edit' });
+  assert.equal(first.state.currentProc, blank.proc, 'the process was replaced');
+  assert.equal(spawnArgs.length, 2);
+  assert.ok(spawnArgs[0].includes('--resume'), 'the first process was resumed');
+  assert.ok(!spawnArgs[1].includes('--resume'), 'the replacement was started blank');
+  clearEntry(first);
+  assert.ok(kills.includes(blank.proc.pid), 'the kill of the blank process was attempted and failed');
+  const second = await reopenedAndIdle(fresh);
+  await refusedUntilOldCloses(t, blank, [second.state, first.state]);
+});
+
+test('F: after a Stop ended on a notification result, a later notification turn with output does not certify the user turn', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'The user turn that never gets a result', mode: 'edit' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await entry.session.stop();
+  const notification = { type: 'result', subtype: 'success', is_error: false, result: '', num_turns: 0, origin: { kind: 'task-notification' } };
+  entry.fake.emit(notification);
+  assert.equal(entry.state.stopping, false, 'the first notification result ended the stop');
+  entry.fake.emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'The background task finished.' }] } });
+  assert.equal(entry.state.autonomousTurn, true, 'the display hook took the output for an autonomous turn');
+  entry.fake.emit(notification);
+  await entry.session.stop();
+  t.mock.timers.reset();
+  closeFake(entry.fake);
+  assertClaudeRefused(await claudeImport(t, entry));
+});
+
+test('a notification turn while the session is idle after the user turn\'s own result still ends that turn normally', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  entry.fake.emit(claudeResult);
+  entry.fake.emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'A background task finished.' }] } });
+  entry.fake.emit({ type: 'result', subtype: 'success', is_error: false, result: 'Reported', num_turns: 1, origin: { kind: 'task-notification' } });
+  await entry.session.stop();
+  closeFake(entry.fake);
+  const { result } = await claudeImport(t, entry);
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
+test('I: a message injected into an autonomous turn is not answered by later notification results', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  entry.fake.emit(claudeResult);
+  const output = { type: 'assistant', message: { content: [{ type: 'text', text: 'A background task finished; continuing.' }] } };
+  entry.fake.emit(output);
+  assert.equal(entry.state.autonomousTurn, true);
+  await entry.session.send({ text: 'Also check the second report', mode: 'edit' });
+  assert.equal(entry.fake.writes.length, 2, 'the message was injected into the running turn');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await entry.session.stop();
+  const notification = { type: 'result', subtype: 'success', is_error: false, result: '', num_turns: 0, origin: { kind: 'task-notification' } };
+  entry.fake.emit(notification);
+  assert.equal(entry.state.stopping, false, 'the notification result ended the stop');
+  // A later notification turn sets the display flag again; the injected message still has no result of its own.
+  entry.fake.emit(output);
+  assert.equal(entry.state.autonomousTurn, true);
+  entry.fake.emit(notification);
+  await entry.session.stop();
+  t.mock.timers.reset();
+  closeFake(entry.fake);
+  assertClaudeRefused(await claudeImport(t, entry));
+});
+
+test('a result recorded for one session does not prove another session the same entry is re-pointed to', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  entry.fake.emit(claudeResult);
+  await entry.session.stop();
+  closeFake(entry.fake);
+  const other = 'claude:11111111-1111-4111-8111-000000000002';
+  entry.state.sessionId = other;
+  const context = setup(t, { id: other, claudeSuper: true });
+  context.states.push(entry.state);
+  const result = await context.run({ acknowledgeLocalIdle: true });
+  assert.equal(result.code, 'hub_import_provider_unproven');
+  assert.equal(context.decisions.length, 0);
+  assert.equal(context.store.identity(other), undefined);
+});
+
+test('a Claude super is refused while a send is queued in its workspace', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  entry.fake.emit(claudeResult);
+  await entry.session.stop();
+  closeFake(entry.fake);
+  const finish = beginPendingInput(createSessionState(dir));
+  try { assertClaudeRefused(await claudeImport(t, entry)); } finally { finish(); }
+});
+
+test('a Claude super is refused when it is not attached (cold)', async t => {
+  const context = setup(t, { id: CLAUDE, claudeSuper: true });
+  assertClaudeRefused({ ...context, result: await context.run({ acknowledgeLocalIdle: true }) });
+});
+
+test('the acknowledgement path is refused for a claude: ID bound as a team worker', async t => {
+  const entry = claudeEntry(t);
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  entry.fake.emit(claudeResult);
+  await entry.session.stop();
+  closeFake(entry.fake);
+  const context = setup(t, { id: CLAUDE });
+  context.states.push(entry.state);
+  assertClaudeRefused({ ...context, result: await context.run({ acknowledgeLocalIdle: true }) });
+});
+
+test('the acknowledgement flag is refused when malformed, on a Codex import and on every other action', async t => {
+  const { run, decisions, operator, states, store } = setup(t);
+  states.push(runtime(idle()).state);
+  const vault = process.env.ARGUS_VAULT_LIB; delete process.env.ARGUS_VAULT_LIB;
+  t.after(() => { if (vault !== undefined) process.env.ARGUS_VAULT_LIB = vault; resumeGraph(); resumeGraphDelivery(); });
+  assert.equal((await run({ acknowledgeLocalIdle: 'yes' })).code, 'hub_pilot_invalid_request');
+  assert.equal((await run({ acknowledgeLocalIdle: true })).code, 'hub_pilot_invalid_request', 'the flag never stands in for the Codex read');
+  for (const action of ['vault-proof', 'graph-window-status', 'abort-graph', 'drain', 'resume-graph', 'status', 'freeze', 'hub', 'legacy',
+    'release', 'settle-detached', 'settle-journal']) {
+    const reply = await operator(JSON.stringify({ type: 's3aPilot', action, sessionId: WORK, ownerKey, acknowledgeLocalIdle: true }));
+    assert.equal(reply.code, 'hub_pilot_invalid_request', action);
+  }
+  assert.equal(decisions.length, 0);
+  assert.equal(store.identity(WORK), undefined);
+});

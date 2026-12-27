@@ -1,10 +1,10 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { agentGraphPath, agentGraphService } from './agentGraphRequests';
-import { listAgentStates } from './channel';
+import { broadcastToAllChannels, listAgentStates } from './channel';
 import { detachedReceipts } from './detachedOwner';
 import { graphEvidence, hubInterlock, hubInterlockEnabled, hubPilotService } from './hubInterlock';
 import { hubShadowEnabled } from './hubShadowSwitch';
-import { OWNER_LOST, type HubInterlockStore } from './hubInterlockStore';
+import { OWNER_LOST, type HubInterlockStore, type ImportProof } from './hubInterlockStore';
 import type { ProjectedBinding } from './hubService';
 import { admissionsInFlight, fenceGraph, graphDraining, resumeGraph } from './graphDrain';
 import { graphFamilyOutstanding } from './graphFamily';
@@ -12,6 +12,8 @@ import { pendingGraphDelivery, resumeGraphDelivery, scheduledRetry } from './age
 import { dirname, join } from 'node:path';
 import { CONFIG_PATH, hubDiagnostics, refreshHubVaultProof } from './config';
 import { CodexSession } from './providers/codex';
+import { hasPendingWorkspaceInput } from './agentPendingInputs';
+import { claudeBlockingProcesses, claudeProviderIdle } from './claudeIdleEvidence';
 
 const company = 'scub111g';
 const keyPattern = /^[0-9a-f]{64}$/;
@@ -70,6 +72,44 @@ async function projectedBindings(requirePilot = false): Promise<ProjectedBinding
       && binding.node.parent === supervisor.node.nodeKey))];
 }
 
+/**
+ * The one attached Codex runtime of a session, running its thread and idle as far as this daemon can see. A send
+ * queued anywhere in the workspace counts: a pending session switch can still carry it to this target.
+ */
+function importTarget(session: string): CodexSession {
+  const targets = listAgentStates().filter(state => state.sessionId === session);
+  if (!targets.length) throw Error('hub_import_target_cold');
+  if (targets.some(state => targetBusy(state) || hasPendingWorkspaceInput(state.workspaceDir))) throw Error('hub_import_target_busy');
+  const runtime = targets[0].runtime;
+  if (targets.length !== 1 || !(runtime instanceof CodexSession) || runtime.liveRelayThread !== session) throw Error('hub_import_target_cold');
+  return runtime;
+}
+
+/**
+ * Provider facts on the one attached state: every process spawned for it has closed and its last turn ended with a
+ * recorded result. Stop, errors and detaches set `cliDone` too, so the display flags are not the proof.
+ */
+function claudeLocalProof(session: string): void {
+  const targets = listAgentStates().filter(state => state.sessionId === session);
+  const [state] = targets;
+  if (targets.length !== 1 || state.currentProc || !claudeProviderIdle(state, session) || targetBusy(state)
+    || hasPendingWorkspaceInput(state.workspaceDir)) {
+    // The cause can be a process on another panel: name each open process that keeps the session unproven. A deployed
+    // daemon runs with its output discarded, so the line also goes to the Debug Log of every open panel.
+    for (const each of claudeBlockingProcesses(session)) {
+      const line = `[hub-pilot] Claude import of ${session} refused while process ${each.pid ?? 'unknown'} is open (${each.attached ? 'attached' : 'detached'}, workspace ${each.workspace ?? 'unknown'}): ${each.sessions.length ? `sessions ${each.sessions.join(', ')}` : 'no session learned'}`;
+      console.warn(line);
+      broadcastToAllChannels(JSON.stringify({ type: 'log', level: 'warn', text: line, timestamp: new Date().toISOString() }));
+    }
+    throw Error('hub_import_provider_unproven');
+  }
+}
+
+function targetBusy(state: ReturnType<typeof listAgentStates>[number]): boolean {
+  return !!(state.pendingInputs || state.runtime?.active || state.currentProc && !state.cliDone || state.stopping || state.interaction
+    || scheduledRetry(state) || state.pendingBgTasks.size || state.pendingFollowUp || state.pendingFollowUpScheduled);
+}
+
 export function createHubPilotOperator() {
   let mutating = false;
   return async (raw: string) => {
@@ -83,6 +123,9 @@ export function createHubPilotOperator() {
       return fail('hub_pilot_owner_required');
     }
     const { action, sessionId, bindingGeneration } = request;
+    // The acknowledgement belongs to a Claude import only; checked before any action can run.
+    if (request.acknowledgeLocalIdle !== undefined && (action !== 'import' || request.acknowledgeLocalIdle !== true
+      || typeof sessionId !== 'string' || !sessionId.startsWith('claude:'))) return fail('hub_pilot_invalid_request');
     if (action === 'vault-proof') {
       return { ok: true, pid: process.pid, hubVaultLib: await refreshHubVaultProof() };
     }
@@ -133,11 +176,7 @@ export function createHubPilotOperator() {
           const evidence = graphEvidence(session);
           if (evidence.kind !== 'company' || evidence.company !== company) throw Error('detached_settle_target_unproven');
           const targets = listAgentStates().filter(state => state.sessionId === session);
-          if (targets.some(state => state.pendingInputs || state.runtime?.active
-            || state.currentProc && !state.cliDone || state.stopping || state.interaction || scheduledRetry(state)
-            || state.pendingBgTasks.size || state.pendingFollowUp || state.pendingFollowUpScheduled)) {
-            throw Error('detached_settle_target_busy');
-          }
+          if (targets.some(targetBusy)) throw Error('detached_settle_target_busy');
           const runtime = targets[0]?.runtime;
           if (targets.length !== 1 || !(runtime instanceof CodexSession)) throw Error('detached_settle_target_unproven');
           return runtime;
@@ -184,14 +223,46 @@ export function createHubPilotOperator() {
           if (!binding || binding.bindingGeneration !== bindingGeneration || evidence.kind !== 'company' || evidence.company !== company) {
             return fail('hub_binding_changed');
           }
-          const identity = store.identity(id) ?? store.recordFirst(id, 'plain');
-          if (identity.company && identity.company !== company || identity.hidden || identity.launchId) return fail('hub_binding_changed');
-          if (identity.state === 'managed' && identity.bindingGeneration === bindingGeneration && store.managedNode(id)) {
+          // Nothing is recorded before the proof: a refused import leaves an absent identity absent.
+          const identity = store.identity(id);
+          if (identity && (identity.company && identity.company !== company || identity.hidden || identity.launchId)) return fail('hub_binding_changed');
+          if (identity?.state === 'managed' && identity.bindingGeneration === bindingGeneration && store.managedNode(id)) {
             return { ok: true, identity, status: status(store) };
           }
-          const result = identity.state === 'pending' && identity.transitionKind === 'import'
-            ? await hubInterlock().reconcile(id)
-            : await hubInterlock().requestTransition(id, 'import', company, binding.bindingGeneration);
+          // Positive proof first. `commit` runs in the same synchronous step as the last checks, which repeat the
+          // graph evidence; the store compares the identity version the proof was taken against.
+          const prove = async <T>(commit: (proof: ImportProof) => T): Promise<T> => {
+            const recheck = () => {
+              const now = graphEvidence(id);
+              if (now.kind !== 'company' || now.company !== company) throw Error('hub_binding_changed');
+            };
+            if (!id.startsWith('codex:')) {
+              // Claude has no provider read: the Claude super only, the owner's acknowledgement and the provider facts.
+              if (request.acknowledgeLocalIdle !== true || binding.node.role !== 'super' || binding.selection.providerId !== 'claude') {
+                throw Error('hub_import_provider_unproven');
+              }
+              claudeLocalProof(id);
+              recheck();
+              return commit('local-idle');
+            }
+            const target = importTarget(id);
+            return target.withIdleProof(id, verify => {
+              if (importTarget(id) !== target) throw Error('hub_import_idle_unproven');
+              recheck();
+              verify();
+              return commit('codex-thread-idle');
+            }, { busy: 'hub_import_target_busy', unproven: 'hub_import_idle_unproven' });
+          };
+          let result;
+          if (identity?.state === 'pending' && identity.transitionKind === 'import') {
+            // A pending import from a build without proofs is proven before reconciliation can receive a prior commit.
+            const pendingId = identity.transitionId!;
+            if (!store.importProof(id, pendingId)) await prove(proof => store.recordImportProof(id, pendingId, identity.version, proof));
+            result = await hubInterlock().reconcile(id);
+          } else {
+            const started = await prove(proof => hubInterlock().startImport(id, company, identity?.version ?? 0, proof));
+            result = await hubInterlock().decideTransition(started, binding.bindingGeneration);
+          }
           return { ok: result.state === 'managed', ...(result.state !== 'managed' && { code: `hub_import_${result.state}` }),
             identity: result, status: status(store) };
         }

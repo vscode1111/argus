@@ -11,6 +11,7 @@ import type { SessionState } from './sessionState';
 import { noteClaudeUsage } from './sessionStats';
 import { showClaudeQuestion, resolveClaudeQuestion, clearClaudeQuestions } from './providers/claudeQuestions';
 import { claudeTurnEnded, claudeTurnTracked, hubInterlockEnabled } from './hubInterlock';
+import { noteClaudeProcess, noteClaudeProcessSession, noteClaudeTurnResult, noteClaudeTurnStart } from './claudeIdleEvidence';
 
 // The pending set is the only live inventory of background tasks anywhere in Argus, and
 // until now it was read once per turn, on `done`. A watch session runs for hours between
@@ -131,6 +132,10 @@ function handleControlRequest(s: SessionState, event: Record<string, unknown>, p
 export function handleCliEvent(s: SessionState, event: Record<string, unknown>, proc = s.currentProc, checkControlOwnership?: () => void): void {
   s.sendLog('debug', `event: ${event.type} ${JSON.stringify(event).slice(0, 120)}`);
 
+  // Before the stop guard: an init names the conversation of the process that sent it, which the import witness
+  // needs even when the guard below drops the event. Only the witness learns it here; the entry is unchanged.
+  if (event.type === 'system' && event.subtype === 'init') noteClaudeProcessSession(proc, canonicalSessionId(event.session_id as string));
+
   // Before the stop guard: a request the CLI is blocked on must be answered (denied while
   // stopping) or the interrupted turn never acknowledges.
   if (event.type === 'control_request') { handleControlRequest(s, event, proc, checkControlOwnership); return; }
@@ -152,6 +157,9 @@ export function handleCliEvent(s: SessionState, event: Record<string, unknown>, 
       return;
     }
     if (event.type === 'result') {
+      // Only the stopped turn's own result is its terminal result, journaled or not: the evidence module skips a
+      // notification mini-turn while the user's message is still unanswered.
+      noteClaudeTurnResult(s, event);
       s.stopping = false;
       if (s.stopKillTimer) { clearTimeout(s.stopKillTimer); s.stopKillTimer = null; }
       s.sendLog('info', 'Stop: interrupted turn ended, CLI kept alive for reuse');
@@ -165,6 +173,7 @@ export function handleCliEvent(s: SessionState, event: Record<string, unknown>, 
   }
 
   if (s.cliDone && s.pendingAskTools.size === 0 && (event.type === 'content_block_delta' || event.type === 'assistant' || event.type === 'message_start')) {
+    noteClaudeTurnStart(s);
     s.cliDone = false;
     s.textAccum = '';
     s.receivedDeltas = false;
@@ -462,6 +471,7 @@ function handleResult(s: SessionState, event: Record<string, unknown>): void {
   }
   // The result on the same process is the correlated end of the user's turn (Claude has no turn ID).
   if (hubInterlockEnabled() && !s.autonomousTurn) claudeTurnEnded(s, s.currentProc, event.is_error === true ? 'error' : 'success');
+  noteClaudeTurnResult(s, event);
   s.cliDone = true;
   s.resetStaleTimer();
   s.watchdog.state.active = false;
@@ -488,13 +498,16 @@ function handleResult(s: SessionState, event: Record<string, unknown>): void {
   }
 }
 
-export function attachProcHandlers(s: SessionState, proc: ReturnType<typeof spawn>, checkControlOwnership?: () => void): void {
+export function attachProcHandlers(s: SessionState, proc: ReturnType<typeof spawn>, checkControlOwnership?: () => void, startedOn?: string): void {
   // A detached proc (stop, /clear, respawn on changed args) is dead to this session:
   // what it still has buffered belongs to a turn the user already ended and must not
   // land in the state of the turn that replaced it. The spawn path assigns
   // s.currentProc before attaching these handlers, so this never drops legitimate
   // output, and a reused proc is unaffected (s.currentProc === proc).
   const detached = () => s.currentProc !== proc;
+  // Counted until its own close, even after a Stop or respawn detaches it: the import proof needs the exit. Seeded
+  // with the session it was started on (`--resume`), not the entry's ID: a blank replacement serves an unknown one.
+  noteClaudeProcess(s, proc, startedOn);
 
   proc.stdout!.on('data', (chunk: Buffer) => {
     if (detached()) return;

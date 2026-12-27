@@ -31,6 +31,8 @@ if (process.env.ARGUS_HUB_INTERLOCK_DB) {
 }
 const request = AppServerRpc.prototype.request;
 const settlementRpcs = new Map();
+// Threads each app-server connection has itself started or resumed turns on.
+const ownThreads = new WeakMap();
 const settlementProbe = setInterval(() => {
   if (!setting('settlement-active')) return;
   const threadId = fs.readFileSync(file('settlement-active'), 'utf8');
@@ -43,6 +45,8 @@ const settlementProbe = setInterval(() => {
 }, 20);
 settlementProbe.unref();
 AppServerRpc.prototype.request = async function(method, params, before, after, proof) {
+  if (!ownThreads.has(this)) ownThreads.set(this, new Set());
+  if ((method === 'turn/start' || method === 'thread/resume') && typeof params?.threadId === 'string') ownThreads.get(this).add(params.threadId);
   if (method === 'turn/start' && params.input?.some(part => part.text?.endsWith('Hold write reply'))) {
     const timer = global.setTimeout;
     global.setTimeout = (callback, ms, ...args) => timer(callback, ms === 30000 ? 60 : ms, ...args);
@@ -54,6 +58,12 @@ AppServerRpc.prototype.request = async function(method, params, before, after, p
     fs.writeFileSync(file('settlement-read'), '');
     while (setting('settlement-hold')) await new Promise(resolve => setTimeout(resolve, 5));
     return { thread: { id: params.threadId, cwd: root, status: { type: 'idle' } } };
+  }
+  // An attached idle runtime for an owner import: the app-server reports its own thread idle, and any other thread not loaded.
+  if (method === 'thread/read' && setting('import-idle')) {
+    return ownThreads.get(this).has(params.threadId)
+      ? { thread: { id: params.threadId, cwd: root, status: { type: 'idle' } } }
+      : { thread: { id: params.threadId, cwd: root, status: { type: 'notLoaded' } } };
   }
   if (method === 'thread/start' && setting('slot-start-hold')) {
     fs.writeFileSync(file('slot-start-ready'), '');

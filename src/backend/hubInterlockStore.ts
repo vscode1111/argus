@@ -13,6 +13,8 @@ const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: st
 
 export type IdentityState = 'plain' | 'pending' | 'managed' | 'unknown';
 export type TransitionKind = 'adopt' | 'import' | 'release' | 'launch';
+/** The evidence behind an owner import: an exact-thread Codex idle read, or the Claude provider facts plus acknowledgement. */
+export type ImportProof = 'codex-thread-idle' | 'local-idle';
 export type CompanyMode = 'legacy' | 'frozen' | 'hub';
 export interface ApprovedSelection { providerId: string; model: string; effort: string; thinking: boolean }
 export type NodeRole = 'super' | 'orchestrator' | 'work' | 'review';
@@ -100,6 +102,14 @@ function journalFromRow(row: JournalRow): JournalRecord {
 function selectIdentity(db: Database, identityKey: string): IdentityRecord | undefined {
   const row = db.prepare('SELECT * FROM hub_identity WHERE key=?').get(key(identityKey, 'identity')) as IdentityRow | undefined;
   return row && identityFromRow(row);
+}
+// Created on first use, like hub_owner_settlement: an import proof never changes the schema version.
+function insertImportProof(db: Database, identityKey: string, transitionId: string, proof: ImportProof): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS hub_import_proof (
+    identity_key TEXT NOT NULL, transition_id TEXT NOT NULL, proof TEXT NOT NULL CHECK (proof IN ('codex-thread-idle','local-idle')),
+    recorded_at INTEGER NOT NULL, PRIMARY KEY (identity_key, transition_id)
+  )`);
+  db.prepare('INSERT INTO hub_import_proof VALUES (?,?,?,?)').run(identityKey, transitionId, proof, Date.now());
 }
 function selectJournal(db: Database, opKey: string): JournalRecord | undefined {
   const row = db.prepare('SELECT * FROM hub_dispatch_journal WHERE op_key=?').get(key(opKey, 'operation')) as JournalRow | undefined;
@@ -833,6 +843,37 @@ export class HubInterlockStore {
   }
 
   hasProviderEnd(opKey: string): boolean { return this.providerEnds.has(opKey); }
+
+  /**
+   * Owner import (A8-a): the first plain record when none exists, the pending identity and the idle proof behind
+   * it, in one transaction, and only while the record still has the version the proof was taken against (0: absent).
+   */
+  beginImport(identityKey: string, transitionId: string, company: string, expectedVersion: number, proof: ImportProof): IdentityRecord {
+    return this.transaction(db => {
+      const current = selectIdentity(db, identityKey);
+      if ((current?.version ?? 0) !== expectedVersion) throw Error('hub_identity_changed');
+      if (!current) this.writeIdentity(db, { key: identityKey, state: 'plain', hidden: false });
+      const pending = this.begin(db, identityKey, 'import', transitionId, company);
+      insertImportProof(db, identityKey, transitionId, proof);
+      return pending;
+    });
+  }
+  /** The proof for an import left pending before proofs were recorded, while that exact pending record is unchanged. */
+  recordImportProof(identityKey: string, transitionId: string, expectedVersion: number, proof: ImportProof): void {
+    this.transaction(db => {
+      const current = selectIdentity(db, identityKey);
+      if (current?.state !== 'pending' || current.transitionKind !== 'import' || current.transitionId !== transitionId
+        || current.version !== expectedVersion) throw Error('hub_identity_changed');
+      insertImportProof(db, identityKey, transitionId, proof);
+    });
+  }
+  importProof(identityKey: string, transitionId: string): ImportProof | undefined {
+    return this.database(db => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_import_proof'").get()) return undefined;
+      return (db.prepare('SELECT proof FROM hub_import_proof WHERE identity_key=? AND transition_id=?')
+        .get(identityKey, transitionId) as { proof: ImportProof } | undefined)?.proof;
+    });
+  }
 
   settleJournal(company: string, opKey: string, quote: string, date: string): JournalRecord {
     return this.transaction(db => {
