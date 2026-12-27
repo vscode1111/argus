@@ -690,6 +690,17 @@ export class HubInterlock {
     return this.grants.holderGrant(target.token, approved.key, 'inject') ? undefined : 'hub_grant_required';
   }
   /**
+   * SP-A7: an inject into a running pilot turn needs `hub` mode with the generation seen at admission,
+   * as a start does. Returns that generation, or the refusal; other companies have no pilot authority.
+   */
+  pilotInjectAuthority(approved: IdentityRecord, generation?: number): { generation?: number; code?: string } {
+    if (!this.pilotCompany || approved.company !== this.pilotCompany) return {};
+    let authority: { mode: CompanyMode; generation: number };
+    try { authority = this.store.companyMode(this.pilotCompany); } catch { return { code: 'hub_identity_unavailable' }; }
+    if (authority.mode !== 'hub' || (generation !== undefined && authority.generation !== generation)) return { code: 'hub_company_frozen' };
+    return { generation: authority.generation };
+  }
+  /**
    * Runs inside the intent transaction (see HubInterlockStore.claimIntent). The selection and
    * mode frozen at admission must equal the current authority, the live session and what the
    * provider actually put in the native request; an A/B/A change in between fails one of them.
@@ -834,13 +845,19 @@ function refuseRepeated(record: JournalRecord): never {
 /** Injection into a running managed turn: local, by the owner or a holder with a still-valid grant. */
 class ManagedInjectGate implements HubWriteGate {
   readonly kind: HubWriteKind = 'inject';
+  private readonly pilotGeneration?: number;
   constructor(private readonly interlock: HubInterlock, private readonly target: AdmittedTarget, private readonly approved: IdentityRecord) {
     if (target.principal !== 'owner-ui' && interlock.stillManaged(target, approved)) {
       refuse('hub_grant_required', 'A valid delegated grant is required to write into this running turn');
     }
+    const { generation, code } = interlock.pilotInjectAuthority(approved);
+    if (code === 'hub_identity_unavailable') refuse(code, 'Managed identity uncertain: the identity store or graph is unavailable');
+    if (code) refuse('hub_company_frozen', 'Pilot authority is not active');
+    this.pilotGeneration = generation;
   }
   check(kind: HubWriteKind): void {
-    const code = this.interlock.checkTarget(this.target, kind) ?? this.interlock.stillManaged(this.target, this.approved);
+    const code = this.interlock.checkTarget(this.target, kind) ?? this.interlock.stillManaged(this.target, this.approved)
+      ?? (this.pilotGeneration === undefined ? undefined : this.interlock.pilotInjectAuthority(this.approved, this.pilotGeneration).code);
     if (code) throw new HubWriteRefused(code, code === 'hub_cancelled');
   }
   commit(kind: HubWriteKind, consume?: () => void): void { this.check(kind); consume?.(); }
