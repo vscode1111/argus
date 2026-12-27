@@ -195,7 +195,8 @@ export function createHubPilotOperator() {
           return { ok: result.state === 'managed', ...(result.state !== 'managed' && { code: `hub_import_${result.state}` }),
             identity: result, status: status(store) };
         }
-        if (store.unsettled(company).some(row => store.hasProviderEnd(row.opKey) || row.state === 'terminal' && row.outcome === OWNER_LOST)) {
+        if (store.unsettled(company).some(row => store.hasTransition(row.opKey) || store.hasProviderEnd(row.opKey)
+          || row.state === 'unknown' || row.state === 'abandoned' || row.state === 'terminal' && (row.outcome === OWNER_LOST || !!store.existingDisposition(row.opKey)))) {
           // A frozen company cannot use a fresh send to reconcile locally finished rows.
           await hubInterlock().recoverPilotAtStartup().catch(() => { /* Keep the outstanding-operation fence. */ });
         }
