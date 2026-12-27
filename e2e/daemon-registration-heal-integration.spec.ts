@@ -28,7 +28,7 @@ test.describe('daemon registration heal (integration)', () => {
   let d: DaemonHandle | undefined;
 
   test.beforeAll(() => ensureCompiled());
-  test.afterEach(() => { stopDaemon(d); d = undefined; });
+  test.afterEach(async () => { await stopDaemon(d); d = undefined; });
 
   test('rewrites its discovery file after it is deleted', { tag: ["@shared"] }, async () => {
     const PORT = 3921;

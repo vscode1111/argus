@@ -1,10 +1,9 @@
 import { test, expect } from './provider-fixtures';
-import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import WebSocket from 'ws';
-import { ensureCompiled, uniqueConfigFile, uniqueDaemonFile, readInfo, isAlive, waitFor, daemonEnv } from './daemonHelpers';
+import { ensureCompiled, uniqueConfigFile, uniqueDaemonFile, readInfo, isAlive, waitFor, daemonEnv, launchFixtureDaemon, stopDaemon, type DaemonHandle } from './daemonHelpers';
 
 // The daemon serves every VS Code panel and browser tab on the machine at once, so an
 // uncaught throw in any handler used to end all of them: measured, one AskUserQuestion
@@ -22,13 +21,12 @@ const DAEMON_JS = path.join(ROOT, 'out', 'backend', 'daemon.js');
 const PORT = 3736;
 
 let tmp: string;
-let proc: ReturnType<typeof spawn> | undefined;
-let daemonFile: string;
+let daemon: DaemonHandle | undefined;
 
 test.beforeAll(() => ensureCompiled());
 
-test.afterAll(() => {
-  if (proc?.pid) { try { process.kill(proc.pid); } catch { /* already gone */ } }
+test.afterAll(async () => {
+  await stopDaemon(daemon);
   try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ }
 });
 
@@ -48,19 +46,16 @@ const timer = setInterval(() => {
 }, 50);
 `);
 
-  daemonFile = uniqueDaemonFile('crashnet');
-  proc = spawn(process.execPath, ['--require', preload, DAEMON_JS], {
-    cwd: ROOT,
-    stdio: 'ignore',
-    env: daemonEnv({
+  const daemonFile = uniqueDaemonFile('crashnet');
+  daemon = launchFixtureDaemon(daemonFile, ['--require', preload, DAEMON_JS],
+    daemonEnv({
       ARGUS_DAEMON_FILE: daemonFile,
       ARGUS_DAEMON_PORT: String(PORT),
       ARGUS_CONFIG: uniqueConfigFile('crashnet'),
       ARGUS_DAEMON_IDLE_MS: String(10 * 60 * 1000),
       ARGUS_MODEL_REFRESH: '0',
       ARGUS_USAGE_POLL: '0',
-    }),
-  });
+    }));
 
   expect(await waitFor(() => fs.existsSync(daemonFile), 15_000)).toBe(true);
   const info = readInfo(daemonFile);

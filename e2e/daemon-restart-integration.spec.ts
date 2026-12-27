@@ -26,8 +26,8 @@ test.describe('daemon restart (integration)', () => {
   let cfg: string | undefined;
 
   test.beforeAll(() => { ensureCompiled(); });
-  test.afterEach(() => {
-    stopDaemon(d); d = undefined;
+  test.afterEach(async () => {
+    await stopDaemon(d); d = undefined;
     if (cfg) { try { fs.unlinkSync(cfg); } catch { /* gone */ } cfg = undefined; }
   });
 
@@ -90,8 +90,8 @@ test.describe('daemon restart - browser UI (integration)', () => {
   let cfg: string | undefined;
 
   test.beforeAll(() => { ensureCompiled(); ensureBuilt(); });
-  test.afterEach(() => {
-    stopDaemon(d); d = undefined;
+  test.afterEach(async () => {
+    await stopDaemon(d); d = undefined;
     if (cfg) { try { fs.unlinkSync(cfg); } catch { /* gone */ } cfg = undefined; }
   });
 

@@ -41,9 +41,10 @@ HubShadowStore.prototype.recordSkip = function(reason, key) {
   process.send({ type: 'shadowSkipCommitted', reason, key });
   return result;
 };
-const call = HubServiceClient.prototype.call;
+const request = HubServiceClient.prototype.request;
 const lost = new Set();
-HubServiceClient.prototype.call = async function(method, args, timeout) {
+// Both ordinary calls and prepared admission share this authenticated request path.
+HubServiceClient.prototype.request = async function(connection, discovery, method, args, timeout) {
   process.send({ type: 'shadowCall', method, args });
   if (method === 'team.projection') {
     const deadline = Date.now() + 5000;
@@ -52,7 +53,7 @@ HubServiceClient.prototype.call = async function(method, args, timeout) {
       await sleep(5);
     }
   }
-  const reply = await call.call(this, method, args, timeout);
+  const reply = await request.call(this, connection, discovery, method, args, timeout);
   const dropTerminal = path.join(root, 'drop-terminal-ack');
   if (method === 'report' && args.state === 'terminal' && fs.existsSync(dropTerminal)) {
     fs.unlinkSync(dropTerminal);

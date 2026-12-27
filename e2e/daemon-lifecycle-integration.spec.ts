@@ -37,7 +37,7 @@ test.describe('daemon lifecycle (integration)', () => {
   let d: DaemonHandle | undefined;
 
   test.beforeAll(() => ensureCompiled());
-  test.afterEach(() => { stopDaemon(d); d = undefined; });
+  test.afterEach(async () => { await stopDaemon(d); d = undefined; });
 
   test('writes a discovery file and gates connections by nonce', { tag: ["@shared"] }, async () => {
     const PORT = 3911;

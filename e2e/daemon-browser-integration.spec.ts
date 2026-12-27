@@ -21,7 +21,7 @@ test.beforeAll(async () => {
   d = await startDaemon({ port: PORT });
 });
 
-test.afterAll(() => { stopDaemon(d); d = undefined; });
+test.afterAll(async () => { await stopDaemon(d); d = undefined; });
 
 // Navigate to the daemon URL and wait for React to mount, retrying the load a few
 // times (mount can be slow under load), mirroring the dev waitForApp helper.
