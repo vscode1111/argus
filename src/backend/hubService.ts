@@ -269,7 +269,11 @@ export class HubServiceClient {
 
 /** What the lookup of an operation returns: the Hub's disposition for a key (the Hub never answers `refused`). */
 export interface HubDisposition { operationKey: string; state: 'unknown-key' | 'authorized' | 'abandoned' | 'admitted' | 'terminal'; version?: number; nativeTurn?: string; outcome?: string }
-export interface HubLookup { lookup(operationKey: string): Promise<HubDisposition> }
+export interface HubLookup {
+  lookup(operationKey: string): Promise<HubDisposition>;
+  /** Connects first, so a caller can time the lookup alone; a failed connect throws `HubUnavailable`. */
+  prepareLookup?(operationKey: string): Promise<() => Promise<HubDisposition>>;
+}
 
 /** `team.projection`: the super and every team's bindings with approved selection (design M2b `getAgentGraph`). */
 export interface ProjectedBinding {
@@ -401,6 +405,10 @@ export function serviceHub(client: Pick<HubServiceClient, 'call'> & Partial<Pick
         || body.state !== fact.state || (body.version as number) < fact.version) throw new HubOutcomeUnknown();
     },
     lookup: async operationKey => dispositionReply(replyRecord(await call('lookup', lookupArgs(company, operationKey))), operationKey),
+    async prepareLookup(operationKey) {
+      const send = await client.ready?.();
+      return async () => dispositionReply(replyRecord(await call('lookup', lookupArgs(company, operationKey), send)), operationKey);
+    },
     projection: async () => await call('team.projection', projectionArgs(company)) as HubProjection,
     pilotProjection: async () => await call('team.pilot-projection', projectionArgs(company)) as HubProjection,
     observe: async args => await call('shadow.observe', args) as ShadowObserveReply,
