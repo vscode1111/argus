@@ -498,7 +498,8 @@ export class AgentGraph {
    * owner field, and workers), archived scopes the same way, super registrations, and
    * provider ownership rows. Ownership without a company is reported, never ignored.
    */
-  sessionMembership(session: string): { companies: string[]; archived: boolean; providerOwned: boolean; multipleScopes: boolean } {
+  sessionMembership(session: string): { companies: string[]; archived: boolean; providerOwned: boolean; multipleScopes: boolean;
+    goals: { company: string; goal: string; archived: boolean }[] } {
     const target = canonicalSessionId(session);
     const same = (value: unknown) => typeof value === 'string' && canonicalSessionId(value) === target;
     type Members = { orchestratorConfiguration?: { sessionId?: unknown }; coordinatorConfiguration?: { sessionId?: unknown };
@@ -516,11 +517,20 @@ export class AgentGraph {
         const scopes = graph.scopes.filter(scope => owns(scope.data));
         for (const scope of scopes) companies.add(scope.company);
         for (const row of this.superRegistrations(db)) if (same(row.sessionId)) companies.add(row.company);
-        const archived = decode<ArchivedScopePayload>(db.prepare('SELECT payload FROM graph_scope_archive').all())
-          .some(scope => owns(scope.data));
+        const archivedScopes = decode<ArchivedScopePayload>(db.prepare('SELECT payload FROM graph_scope_archive').all())
+          .filter(scope => owns(scope.data));
+        const archived = archivedScopes.length > 0;
+        // Goal-exact membership: every node goal, live scope and archived scope that names the session.
+        // An archived scope leaves its nodes behind, so a node goal is archived when an archive row holds that goal.
+        const archivedGoals = new Set((db.prepare('SELECT company, goal FROM graph_scope_archive').all() as { company: string; goal: string }[])
+          .map(row => JSON.stringify([row.company, row.goal])));
+        const goals = [...graph.nodes.filter(node => same(node.id)).map(node => ({ company: node.company, goal: node.goal,
+            archived: archivedGoals.has(JSON.stringify([node.company, node.goal])) })),
+          ...scopes.map(scope => ({ company: scope.company, goal: scope.goal, archived: false })),
+          ...archivedScopes.map(scope => ({ company: scope.company, goal: scope.goal, archived: true }))];
         const ownership = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='super_session_ownership'").get();
         const providerOwned = !!ownership && !!db.prepare('SELECT 1 FROM super_session_ownership WHERE sessionId=?').get(target);
-        return { companies: [...companies].sort(), archived, providerOwned, multipleScopes: scopes.length > 1 };
+        return { companies: [...companies].sort(), archived, providerOwned, multipleScopes: scopes.length > 1, goals };
       } finally { db.exec('ROLLBACK'); }
     }, true);
   }

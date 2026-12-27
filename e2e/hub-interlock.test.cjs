@@ -323,6 +323,38 @@ test('journal: an operation ID whose admission came back unknown is refused on r
   assert.equal(turnStarts(), 0);
 });
 
+for (const [failure, reply] of [['markRefused', () => ({ result: 'refused', code: 'capacity' })],
+  ['markAbandoned', request => ({ ...authorized(request), bindingGeneration: -1 })],
+  ['markUnknown', () => { throw new HubOutcomeUnknown(); }]]) test(`SP-F3 authorize: a failed ${failure} write is unknown to the caller and settles after recovery`, async t => {
+  const store = new HubInterlockStore(storeFile());
+  makeManaged(store, 'codex:managed-f3', SELECTION);
+  store.setCompanyMode('acme', 'hub', 1);
+  const { HubAdapter } = require(path.join(out, 'backend/hubAdapter'));
+  const admits = [];
+  let reconciliations = 0;
+  const client = { admit: async request => { admits.push(request); return admits.length === 1 ? reply(request) : authorized(request); },
+    decide: () => Promise.reject(new HubUnavailable()), report: async () => {},
+    lookup: async operationKey => ({ operationKey, state: 'unknown-key' }) };
+  interlock(store, client, { pilotCompany: 'acme', reconcilePilot: () => {
+    ++reconciliations;
+    return HubAdapter.reconcile(store, client, 'acme');
+  } });
+  const { runtime, turnStarts } = codexSession({ sessionId: 'codex:managed-f3' });
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_settle BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state<>'reserved' BEGIN SELECT RAISE(ABORT,'fixture disk error'); END");
+  const admission = { operationKey: 'scheduler-op-f3-' + failure, automatic: true, valid: () => true, admitted() {} };
+  await assert.rejects(runtime.send({ text: 'managed', mode: 'edit' }, admission), error => error.code === 'hub_admission_unknown');
+  assert.equal(journalOf(store, admits).state, 'reserved');
+  await until(() => store.pendingTransitions.get(admits[0].operationKey)?.retry, 4000);
+  db.exec('DROP TRIGGER reject_settle');
+  assert.equal(turnStarts(), 0);
+  await runtime.send({ text: 'next managed input', mode: 'edit' }, { ...admission, operationKey: admission.operationKey + '-next' });
+  assert.equal(turnStarts(), 1);
+  assert.equal(reconciliations, 2);
+  assert.equal(journalOf(store, admits).state, 'acknowledged');
+});
+
 test('journal: a request that never reached a Hub may ask for the same right again', async () => {
   const store = new HubInterlockStore(storeFile());
   makeManaged(store, 'codex:managed-down', SELECTION);
@@ -914,7 +946,8 @@ test('identity: real graph: an orchestrator before its first worker is company; 
     model: '', effort: '', sessionId: null };
   const scope = (owner, field) => ({ version: 1, goal, reviewCycles: [], [field]: { sessionId: owner }, workers: { work: worker } });
   graph.updateScope('acme', 'orchestrated', scope(orchestrator, 'orchestratorConfiguration'), 0);
-  assert.deepEqual(hub.graphEvidence(orchestrator), { kind: 'company', company: 'acme' });
+  assert.deepEqual(hub.graphEvidence(orchestrator), { kind: 'company', company: 'acme',
+    goals: [{ company: 'acme', goal: 'orchestrated', archived: false }] });
   graph.archiveScope('acme', 'orchestrated', () => null);
   // An archive row written before the field was renamed still names its owner the old way.
   const { DatabaseSync } = require('node:sqlite');
@@ -1619,7 +1652,7 @@ test('owner UI supervisor turn reaches an isolated S3a Hub and releases occupanc
   new Ledger(ledgerPath, false, { create: true }).close();
   const key = randomBytes(32);
   const daemon = await startDaemon({ data, ledgerPath, port: 0, registry: () => [company], keys: async () => key });
-  const client = new HubServiceClient({ data, keys: async () => key, callTimeoutMs: 1000 });
+  const client = new HubServiceClient({ data, keys: async () => Buffer.from(key), callTimeoutMs: 1000 });
   t.after(async () => { client.close(); await daemon.close(); });
   const graph = readArgusGraph(graphPath);
   const confirmation = { quote: 'Use the disposable inventory team.', quoteDate: '2026-12-18' };
@@ -1690,8 +1723,13 @@ test('owner UI supervisor turn reaches an isolated S3a Hub and releases occupanc
     { bindingGeneration: projection.super.bindingGeneration, selection: SELECTION, mode: projection.super.mode });
   productionStore.setCompanyMode(company, 'hub', 1);
   const script = `const path=require('node:path');
-    const out=process.argv[1], key=Buffer.from(process.argv[2],'hex'), sessionId=process.argv[3];
-    require(path.join(out,'backend/hubPeerKeys')).vaultServiceKey=async()=>key;
+    const out=process.argv[1], key=Buffer.from(process.argv[2],'hex'), sessionId=process.argv[3], mode=process.argv[4];
+    // SP-A2: a cold key read longer than the admission timeout (1500 ms) must stay outside the timed admission,
+    // which only the preparation hook of the production wiring guarantees. A read held past the 5 second connect
+    // limit refuses before any native start. Mode 'vault' keeps the real provider and its worker (SP-A3).
+    const threads=require('node:worker_threads');const Original=threads.Worker;const workers={created:0,exited:0};
+    threads.Worker=class extends Original{constructor(...a){super(...a);workers.created++;this.once('exit',()=>workers.exited++)}};
+    if(mode!=='vault')require(path.join(out,'backend/hubPeerKeys')).vaultServiceKey=async()=>{await new Promise(r=>setTimeout(r,Number(mode)));return Buffer.from(key)};
     const hub=require(path.join(out,'backend/hubInterlock'));
     const {CodexSession}=require(path.join(out,'backend/providers/codex'));
     const {createSessionState}=require(path.join(out,'backend/sessionState'));
@@ -1704,18 +1742,35 @@ test('owner UI supervisor turn reaches an isolated S3a Hub and releases occupanc
         onResult?.(result);return result}};
     const runtime=new CodexSession(state,rpc,async()=>{});state.runtime=runtime;runtime.threadId=sessionId.slice(6);
     const input={text:'Inspect stock',mode:'edit'};hub.tagHubPrincipal(input,'owner-ui');
-    runtime.send(input).then(()=>{process.stdout.write(JSON.stringify({starts}));process.exit(starts===1?0:2)},
-      error=>{console.error(error.code||error.message);process.exit(1)});`;
-  const child = spawn(process.execPath, ['-e', script, out, key.toString('hex'), superId], {
-    env: { ...process.env, ARGUS_CONFIG: config, ARGUS_HUB_INTERLOCK_DB: db, ARGUS_HUB_DATA: data, ARGUS_TEST_WORKSPACE: data },
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-  });
-  let stdout = '', stderr = '';
-  child.stdout.on('data', value => { stdout += value; });
-  child.stderr.on('data', value => { stderr += value; });
-  const result = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
-  assert.equal(result, 0, stderr);
-  assert.equal(JSON.parse(stdout).starts, 1);
+    const report=async body=>{if(mode==='vault'){const end=Date.now()+1500;
+      while(workers.exited<workers.created&&Date.now()<end)await new Promise(r=>setTimeout(r,20));Object.assign(body,workers)}
+      process.stdout.write(JSON.stringify(body));process.exit(0)};
+    runtime.send(input).then(()=>report({starts}),error=>report({starts,code:error.code||error.message}));`;
+  async function singleton(mode, extraEnv = {}) {
+    const child = spawn(process.execPath, ['-e', script, out, key.toString('hex'), superId, String(mode)], {
+      env: { ...process.env, ARGUS_CONFIG: config, ARGUS_HUB_INTERLOCK_DB: db, ARGUS_HUB_DATA: data, ARGUS_TEST_WORKSPACE: data, ...extraEnv },
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', value => { stdout += value; });
+    child.stderr.on('data', value => { stderr += value; });
+    const result = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
+    assert.equal(result, 0, stderr);
+    return JSON.parse(stdout);
+  }
+  assert.deepEqual(await singleton(6000), { starts: 0, code: 'hub_unavailable' });
+  // SP-A3: the production wiring with the real provider. A fixture library reads for 9 seconds; the 5 second connect
+  // limit must cancel the worker through the signal the client passes, well before the read could finish. It runs
+  // before the started turn below, whose pending operation would make the next start reconcile first.
+  const vaultHome = fs.mkdtempSync(path.join(data, 'slow-vault-'));
+  const vaultLib = path.join(vaultHome, 'slow-vault.cjs');
+  const peersFile = path.join(vaultHome, 'peers');
+  fs.writeFileSync(peersFile, `HUB_ARGUS_SERVICE_KEY=${key.toString('hex')}\n`);
+  fs.writeFileSync(vaultLib, `exports.getKey = () => Buffer.alloc(32, 7);
+    exports.showFile = f => { const end = Date.now() + 9000; while (Date.now() < end); return require('fs').readFileSync(f, 'utf8'); };`);
+  assert.deepEqual(await singleton('vault', { ARGUS_VAULT_LIB: vaultLib, ARGUS_HUB_PEERS_FILE: peersFile }),
+    { starts: 0, code: 'hub_unavailable', created: 1, exited: 1 });
+  assert.deepEqual(await singleton(2000), { starts: 1 });
 });
 
 test('Codex: re-adoption with the same generation and changed mode before reservation prevents a stale write', async () => {
@@ -1785,6 +1840,206 @@ test('a pilot frozen during admission cannot reach the native frame', async () =
   double.release();
   await assert.rejects(sending, error => error.code === 'hub_company_frozen');
   assert.equal(codex.turnStarts(), 0);
+});
+
+// SP-A7: an owner steer of a running managed pilot turn needs `hub` mode with the generation seen at admission,
+// checked at admission and again at the frame, like a start. Nothing is queued; the owner resends after thaw.
+// Each provider has its own test, so a red run shows the failing position of each half separately.
+function pilotCodexTurn(store, sessionId, options = {}) {
+  makeManaged(store, sessionId, SELECTION);
+  store.setCompanyMode('acme', 'hub', 1);
+  const double = hubDouble();
+  const value = interlock(store, double.client, { pilotCompany: 'acme', ...options });
+  return { ...codexSession({ sessionId }), double, value };
+}
+const steersOf = codex => codex.calls.filter(call => call.method === 'turn/steer').length;
+const injectsOf = events => events.filter(event => event.type === 'user_inject').length;
+const startRefused = code => error => error instanceof HubStartRefused && error.code === code;
+function pilotClaudeTurn(store, onLog) {
+  makeManaged(store, CLAUDE_C, CLAUDE_SELECTION);
+  const fake = fakeClaude();
+  const claude = claudeSession(CLAUDE_C);
+  const { state } = claude;
+  state.currentProc = fake.proc; state.currentProcKey = 'normal:fake'; state.cliDone = false;
+  state.askViaStdio = true; state.pendingAskTools.add('ask-1'); state.askRequests.set('ask-1', 'request-1');
+  state.toolMap.set('ask-1', { name: 'AskUserQuestion', input: {} });
+  state.lastMessage = 'before the steer';
+  if (onLog) state.sendLog = (level, text) => { if (String(text).startsWith('Mid-turn inject')) onLog(); };
+  return { ...claude, fake };
+}
+/** A frozen-company Claude steer left no trace: no stdin write, no published inject, the question and lastMessage kept. */
+function assertClaudeUntouched(claude) {
+  assert.deepEqual(claude.fake.writes, []);
+  assert.equal(injectsOf(claude.events), 0);
+  assert.ok(claude.state.pendingAskTools.has('ask-1'), 'the open question was declined');
+  assert.equal(claude.state.lastMessage, 'before the steer');
+}
+const wroteSteer = (claude, text) => claude.fake.writes.some(frame => frame.includes(text));
+function pilotClaude() {
+  const store = new HubInterlockStore(storeFile());
+  store.setCompanyMode('acme', 'hub', 1);
+  interlock(store, hubDouble().client, { pilotCompany: 'acme' });
+  return store;
+}
+// Fails only the mode reads made by the SP-A7 check, so earlier reads (identity, binding) cannot refuse in its place.
+function failPilotModeReads(store) {
+  const original = store.companyMode;
+  store.companyMode = function (company) {
+    if (new Error().stack.includes('pilotInjectAuthority')) throw Error('fixture mode read failure');
+    return original.call(this, company);
+  };
+  return () => { store.companyMode = original; };
+}
+function tagged(text, principal, token) {
+  const input = { text, mode: 'edit' };
+  hub.tagHubPrincipal(input, principal, token);
+  return input;
+}
+
+test('SP-A7 Codex: an owner steer of a running managed pilot turn is refused while the company is frozen', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const codex = pilotCodexTurn(store, 'codex:pilot-steer-frozen');
+  await codex.runtime.send(ownerSend('managed start'));
+  store.setCompanyMode('acme', 'frozen', 2);
+  await assert.rejects(codex.runtime.send(ownerSend('owner steer')), startRefused('hub_company_frozen'));
+  assert.deepEqual([steersOf(codex), injectsOf(codex.events)], [0, 0]);
+  store.setCompanyMode('acme', 'hub', 3);
+  await codex.runtime.send(ownerSend('owner steer'));
+  assert.equal(steersOf(codex), 1, 'control: after thaw the same Codex steer is written');
+});
+
+test('SP-A7 Claude: an owner steer of a running managed pilot turn is refused while the company is frozen', async () => {
+  const store = pilotClaude();
+  const claude = pilotClaudeTurn(store);
+  store.setCompanyMode('acme', 'frozen', 2);
+  await assert.rejects(claude.session.send(ownerSend('owner steer')), startRefused('hub_company_frozen'));
+  assertClaudeUntouched(claude);
+  store.setCompanyMode('acme', 'hub', 3);
+  await claude.session.send(ownerSend('owner steer'));
+  assert.ok(wroteSteer(claude, 'owner steer'), 'control: after thaw the same Claude steer is written');
+});
+
+test('SP-A7 Codex: a freeze landing between admission and the frame refuses the steer at the frame', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const codex = pilotCodexTurn(store, 'codex:pilot-steer-frame');
+  await codex.runtime.send(ownerSend('managed start'));
+  codex.atFrame['turn/steer'] = () => { delete codex.atFrame['turn/steer']; store.setCompanyMode('acme', 'frozen', 2); };
+  await assert.rejects(codex.runtime.send(ownerSend('owner steer')), refusedWith('hub_company_frozen'));
+  assert.deepEqual([steersOf(codex), injectsOf(codex.events)], [0, 0]);
+});
+
+test('SP-A7 Claude: a freeze landing between admission and the frame refuses the steer at the frame', async () => {
+  const store = pilotClaude();
+  const claude = pilotClaudeTurn(store, () => store.setCompanyMode('acme', 'frozen', 2));
+  await assert.rejects(claude.session.send(ownerSend('owner steer')), refusedWith('hub_company_frozen'));
+  assertClaudeUntouched(claude);
+});
+
+test('SP-A7 Codex: a freeze and thaw between admission and the frame still refuse the steer (generation 1, 2, 3)', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const codex = pilotCodexTurn(store, 'codex:pilot-steer-thaw');
+  await codex.runtime.send(ownerSend('managed start'));
+  codex.atFrame['turn/steer'] = () => {
+    delete codex.atFrame['turn/steer'];
+    store.setCompanyMode('acme', 'frozen', 2);
+    store.setCompanyMode('acme', 'hub', 3);
+  };
+  await assert.rejects(codex.runtime.send(ownerSend('owner steer')), refusedWith('hub_company_frozen'));
+  assert.equal(steersOf(codex), 0);
+  await codex.runtime.send(ownerSend('owner steer'));
+  assert.equal(steersOf(codex), 1, 'control: a steer admitted under generation 3 is written');
+});
+
+test('SP-A7 Claude: a freeze and thaw between admission and the frame still refuse the steer (generation 1, 2, 3)', async () => {
+  const store = pilotClaude();
+  let thawAtLog = true;
+  const claude = pilotClaudeTurn(store, () => {
+    if (!thawAtLog) return;
+    thawAtLog = false;
+    store.setCompanyMode('acme', 'frozen', 2);
+    store.setCompanyMode('acme', 'hub', 3);
+  });
+  await assert.rejects(claude.session.send(ownerSend('owner steer')), refusedWith('hub_company_frozen'));
+  assertClaudeUntouched(claude);
+  await claude.session.send(ownerSend('owner steer again'));
+  assert.ok(wroteSteer(claude, 'owner steer again'), 'control: a steer admitted under generation 3 is written');
+});
+
+test('SP-A7 Codex: a failed mode read refuses the steer at admission and at the frame', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const codex = pilotCodexTurn(store, 'codex:pilot-steer-read');
+  await codex.runtime.send(ownerSend('managed start'));
+  let restore = failPilotModeReads(store);
+  await assert.rejects(codex.runtime.send(ownerSend('owner steer')), startRefused('hub_identity_unavailable'));
+  restore();
+  codex.atFrame['turn/steer'] = () => { delete codex.atFrame['turn/steer']; restore = failPilotModeReads(store); };
+  await assert.rejects(codex.runtime.send(ownerSend('owner steer')), refusedWith('hub_identity_unavailable'));
+  restore();
+  assert.deepEqual([steersOf(codex), injectsOf(codex.events)], [0, 0]);
+  await codex.runtime.send(ownerSend('owner steer'));
+  assert.equal(steersOf(codex), 1, 'control: with the mode readable the same steer is written');
+});
+
+test('SP-A7 Claude: a failed mode read refuses the steer at admission and at the frame', async () => {
+  const store = pilotClaude();
+  let restore = () => {}, failAtLog = false;
+  const claude = pilotClaudeTurn(store, () => { if (failAtLog) restore = failPilotModeReads(store); });
+  restore = failPilotModeReads(store);
+  await assert.rejects(claude.session.send(ownerSend('owner steer')), startRefused('hub_identity_unavailable'));
+  restore();
+  assertClaudeUntouched(claude);
+  failAtLog = true;
+  await assert.rejects(claude.session.send(ownerSend('owner steer')), refusedWith('hub_identity_unavailable'));
+  restore();
+  assertClaudeUntouched(claude);
+});
+
+test('SP-A7 controls: hub mode steers, another company steers while the pilot is frozen, a non-owner keeps its grant code', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const codex = pilotCodexTurn(store, 'codex:pilot-steer-hub');
+  await codex.runtime.send(ownerSend('managed start'));
+  await codex.runtime.send(ownerSend('owner steer'));
+  assert.equal(steersOf(codex), 1, 'a steer in hub mode is written');
+
+  const otherId = 'codex:other-company-steer';
+  store.recordFirst(otherId, 'plain');
+  store.beginTransition(otherId, 'adopt', `adopt-${otherId}`, 'other');
+  store.resolveTransition(otherId, `adopt-${otherId}`, 'commit', { bindingGeneration: 7, selection: SELECTION, mode: 'edit' });
+  const other = codexSession({ sessionId: otherId });
+  await other.runtime.send(ownerSend('managed start'));
+  store.setCompanyMode('acme', 'frozen', 2);
+  await other.runtime.send(ownerSend('owner steer'));
+  assert.equal(steersOf(other), 1, 'a managed session of another company is not frozen with the pilot');
+
+  await assert.rejects(codex.runtime.send(tagged('agent steer', 'agent')), error => error.code === 'hub_grant_required');
+  assert.equal(steersOf(codex), 1);
+});
+
+test('SP-A7: a non-owner holding a valid inject grant passes the grant stage and is then refused while frozen', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const grants = { holderGrant: (token, _key, action) => token === 'token' && action === 'inject' ? { grantId: 'g' } : undefined };
+  const codex = pilotCodexTurn(store, 'codex:pilot-steer-grant', { grants });
+  await codex.runtime.send(ownerSend('managed start'));
+  await codex.runtime.send(tagged('granted steer', 'agent', 'token'));
+  assert.equal(steersOf(codex), 1, 'control: a grant holder steers in hub mode');
+  codex.atFrame['turn/steer'] = () => { delete codex.atFrame['turn/steer']; store.setCompanyMode('acme', 'frozen', 2); };
+  await assert.rejects(codex.runtime.send(tagged('granted steer at the frame', 'agent', 'token')), refusedWith('hub_company_frozen'));
+  await assert.rejects(codex.runtime.send(tagged('granted steer while frozen', 'agent', 'token')), startRefused('hub_company_frozen'));
+  assert.equal(steersOf(codex), 1);
+});
+
+test('SP-A7: owner Stop stays allowed while the company is frozen and the interrupted end is recorded', async () => {
+  const store = new HubInterlockStore(storeFile());
+  const codex = pilotCodexTurn(store, 'codex:pilot-stop-frozen');
+  await codex.runtime.send(ownerSend('managed start'));
+  const turnId = codex.runtime.activeTurnId;
+  store.setCompanyMode('acme', 'frozen', 2);
+  assert.deepEqual(hub.hubControlDecision(codex.state, { ui: true, agentToken: undefined }), { allowed: true });
+  cancelHubStart(codex.state);
+  codex.complete(turnId, 'interrupted');
+  await until(() => codex.double.facts.length === 2);
+  assert.deepEqual([journalOf(store, codex.double.admits).state, journalOf(store, codex.double.admits).outcome], ['terminal', 'interrupted']);
+  assert.deepEqual(codex.double.facts.map(fact => fact.state), ['admitted', 'terminal']);
 });
 
 test('Codex: a launch first send whose caller changes the input mode during admission writes the approved policy', async () => {

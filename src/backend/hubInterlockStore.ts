@@ -37,6 +37,8 @@ export interface IdentityRecord {
   launchId?: string;
   hidden: boolean;
 }
+class JournalRefusal extends Error {}
+
 export type JournalState = 'reserved' | 'unknown' | 'intent' | 'admitted' | 'terminal' | 'abandoned' | 'acknowledged';
 export interface JournalRecord {
   opKey: string; identityKey: string; digest: string; state: JournalState; units: number; version: number;
@@ -223,12 +225,17 @@ export function hasDurableHubAuthority(file: string): boolean {
   finally { db.close(); }
 }
 
+type PendingTransition = { admission: boolean; retry?: () => void };
+
 export class HubInterlockStore {
   private readonly supervised = new Map<string, () => boolean>();
   private readonly providerWatches = new Map<string, () => void>();
   private readonly providerEnds = new Map<string, { result: boolean; retry?: () => void }>();
+  private readonly pendingTransitions = new Map<string, PendingTransition>();
+  private retryingWrite = false;
+  private readonly pendingTurns = new Map<string, string>();
 
-  supervise(opKey: string, active: () => boolean): void { this.supervised.set(opKey, active); }
+  supervise(opKey: string, active: () => boolean): void { if (!this.providerEnds.has(opKey)) this.supervised.set(opKey, active); }
   endSupervision(opKey: string): void { this.supervised.delete(opKey); }
   isSupervised(opKey: string): boolean {
     if (this.supervised.get(opKey)?.()) return true;
@@ -274,6 +281,9 @@ export class HubInterlockStore {
     db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
     const row = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
     const lostState = storeIdentityLost(marker, row);
+    // A marker that names another store is a new loss: an earlier owner exit no longer applies, and stays readable.
+    if (row && marker !== undefined && marker !== row.store_id && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_lost_state_exit'").get())
+      db.exec('UPDATE hub_lost_state_exit SET superseded=1');
     if (!row) {
       const storeId = randomUUID();
       db.prepare('INSERT INTO hub_meta VALUES(1,?,?)').run(storeId, lostState ? 1 : 0);
@@ -285,7 +295,12 @@ export class HubInterlockStore {
     return { storeId: row.store_id, lostState };
   }
 
-  private database<T>(action: (db: Database) => T): T { return withDurableLedger(this.file, action); }
+  private database<T>(action: (db: Database) => T): T { return withDurableLedger(this.file, action, { failFast: this.retryingWrite }); }
+  private attemptWrite<T>(attempt: number, write: () => T): T {
+    const previous = this.retryingWrite;
+    this.retryingWrite = previous || attempt > 0;
+    try { return write(); } finally { this.retryingWrite = previous; }
+  }
   private transaction<T>(action: (db: Database) => T): T { return this.database(db => inImmediateTransaction(db, action)); }
 
   // --- identity records ---------------------------------------------------------------
@@ -299,6 +314,32 @@ export class HubInterlockStore {
       WHERE i.key=? AND i.company=? AND i.state='unknown' AND i.hidden=0 AND i.launch_id IS NULL
         AND m.store_id=? AND m.lost_state=0`).get(identityKey, company, this.storeId)) as
       { storeId: string; version: number; mode: CompanyMode; generation: number } | undefined;
+  }
+
+  /**
+   * One read of everything the ordinary proof needs from the authority, valid only for the current store: the marker
+   * and the durable store ID must still be this store's and the durable lost-state flag clear (as unboundAuthority checks).
+   */
+  ordinarySnapshot(identityKey: string, company: string): { record?: IdentityRecord; mode: CompanyMode; inFlight: string[];
+    bindings: { identityKey: string; company: string; team: string }[] } | undefined {
+    if (this.readMarker() !== this.storeId) return undefined;
+    // Metadata, identity and bindings come from one read transaction, so no peer commit can slip between them.
+    // Read-only: a missing file (marker retained) fails to open instead of being created empty.
+    return withDurableLedger(this.file, db => {
+      db.exec('BEGIN');
+      try {
+        const meta = db.prepare('SELECT store_id AS storeId, lost_state AS lost FROM hub_meta WHERE id=1').get() as { storeId: string; lost: number } | undefined;
+        if (!meta || meta.storeId !== this.storeId || meta.lost !== 0) return undefined;
+        const mode = (db.prepare('SELECT mode FROM hub_company_authority WHERE company=?').get(key(company, 'company')) as { mode: CompanyMode } | undefined)?.mode ?? 'legacy';
+        // Identities of the company whose binding is in flight (adopt or import pending) or missing (managed, no row).
+        const inFlight = (db.prepare(`SELECT key FROM hub_identity WHERE company=? AND key<>? AND key NOT LIKE 'launch:%' AND (state='pending' AND transition_kind IN ('adopt','import')
+          OR state='managed' AND key NOT IN (SELECT identity_key FROM hub_binding))`).all(key(company, 'company'), key(identityKey, 'identity')) as { key: string }[])
+          .map(row => row.key);
+        return { record: selectIdentity(db, identityKey), mode, inFlight, bindings: db.prepare(
+          'SELECT identity_key AS identityKey, company, team FROM hub_binding WHERE company=? OR identity_key=?')
+          .all(key(company, 'company'), key(identityKey, 'identity')) as { identityKey: string; company: string; team: string }[] };
+      } finally { db.exec('ROLLBACK'); }
+    }, { readOnly: true });
   }
 
   hiddenKeys(): Set<string> {
@@ -664,8 +705,8 @@ export class HubInterlockStore {
   private advance(db: Database, opKey: string, from: JournalState[], to: JournalState,
     extra: { nativeTurn?: string; outcome?: string; units?: number } = {}): JournalRecord {
     const row = selectJournal(db, opKey);
-    if (!row) throw Error('hub_journal_unknown_operation');
-    if (!from.includes(row.state)) throw Error(`hub_journal_state_${row.state}`);
+    if (!row) throw new JournalRefusal('hub_journal_unknown_operation');
+    if (!from.includes(row.state)) throw new JournalRefusal(`hub_journal_state_${row.state}`);
     db.prepare(`UPDATE hub_dispatch_journal SET state=?, native_turn=COALESCE(?,native_turn), outcome=COALESCE(?,outcome),
       units=COALESCE(?,units), version=version+1, updated_at=? WHERE op_key=?`)
       .run(to, extra.nativeTurn ?? null, extra.outcome ?? null, extra.units ?? null, Date.now(), opKey);
@@ -714,14 +755,14 @@ export class HubInterlockStore {
   revokeUnwrittenIntent(opKey: string, reason: string): JournalRecord {
     return this.transaction(db => {
       const removed = db.prepare('DELETE FROM hub_dispatch_intent WHERE op_key=?').run(key(opKey, 'operation')) as { changes: number };
-      if (!removed.changes) throw Error('hub_journal_no_intent');
+      if (!removed.changes) throw new JournalRefusal('hub_journal_no_intent');
       return this.advance(db, opKey, ['intent'], 'abandoned', { outcome: reason.slice(0, 200) });
     });
   }
   /** Proven non-dispatch. Accepted only while no intent exists for the key (row 18). */
   markAbandoned(opKey: string, reason: string): JournalRecord {
     return this.transaction(db => {
-      if (db.prepare('SELECT 1 FROM hub_dispatch_intent WHERE op_key=?').get(key(opKey, 'operation'))) throw Error('hub_journal_intent_exists');
+      if (db.prepare('SELECT 1 FROM hub_dispatch_intent WHERE op_key=?').get(key(opKey, 'operation'))) throw new JournalRefusal('hub_journal_intent_exists');
       return this.advance(db, opKey, ['reserved', 'unknown'], 'abandoned', { outcome: reason.slice(0, 200) });
     });
   }
@@ -732,9 +773,9 @@ export class HubInterlockStore {
         && current.nativeTurn === disposition.nativeTurn && current.outcome === disposition.outcome) return;
       if (current && (current.state === 'terminal' || current.state === 'abandoned'
         || (disposition.version ?? 0) < (current.version ?? 0)
-        || current.nativeTurn && disposition.nativeTurn !== current.nativeTurn)) throw Error('hub_journal_disposition_conflict');
+        || current.nativeTurn && disposition.nativeTurn !== current.nativeTurn)) throw new JournalRefusal('hub_journal_disposition_conflict');
       const row = selectJournal(db, opKey);
-      if (!row || !['reserved', 'unknown'].includes(row.state)) throw Error('hub_journal_not_reserved');
+      if (!row || !['reserved', 'unknown'].includes(row.state)) throw new JournalRefusal('hub_journal_not_reserved');
       db.prepare(`INSERT INTO hub_existing_disposition(op_key,disposition) VALUES(?,?)
         ON CONFLICT(op_key) DO UPDATE SET disposition=excluded.disposition`)
         .run(opKey, JSON.stringify(disposition));
@@ -757,17 +798,25 @@ export class HubInterlockStore {
     return this.database(db => this.readExisting(db, opKey));
   }
   /** Correlated provider evidence that the native turn exists. */
+  retainNativeTurn(opKey: string, nativeTurn?: string): void {
+    if (nativeTurn) this.pendingTurns.set(opKey, nativeTurn);
+  }
   markAdmitted(opKey: string, nativeTurn?: string): JournalRecord {
-    return this.transaction(db => this.advance(db, opKey, ['intent'], 'admitted', { nativeTurn }));
+    const row = this.transaction(db => this.advance(db, opKey, ['intent'], 'admitted', { nativeTurn }));
+    this.pendingTurns.delete(opKey);
+    return row;
   }
   /** Correlated provider evidence that the native turn ended; a recorded native turn must match. */
   markTerminal(opKey: string, outcome: string, nativeTurn?: string): JournalRecord {
+    const admission = this.pendingTransitions.get(opKey);
     const terminal = this.transaction(db => {
       const row = selectJournal(db, opKey);
       if (row?.nativeTurn && nativeTurn !== row.nativeTurn) throw Error('hub_journal_turn_mismatch');
       return this.advance(db, opKey, ['intent', 'admitted'], 'terminal', { outcome, nativeTurn });
     });
     this.providerWatches.get(opKey)?.();
+    this.endSupervision(opKey);
+    this.retireAdmission(opKey, admission);
     return terminal;
   }
 
@@ -779,13 +828,17 @@ export class HubInterlockStore {
     };
     const end = () => {
       const ended = proven();
-      this.persistProviderEnd(opKey, false, () => this.transaction(db => {
-        const row = selectJournal(db, opKey);
-        if (row?.state !== 'intent' && row?.state !== 'admitted') return;
-        if (ended) this.finishLostDispatch(db, opKey);
-        else db.prepare('UPDATE hub_dispatch_journal SET outcome=? WHERE op_key=?')
-          .run('provider_launcher_exit_unverified', opKey);
-      }));
+      this.persistProviderEnd(opKey, false, () => {
+        const admission = this.pendingTransitions.get(opKey);
+        this.transaction(db => {
+          const row = selectJournal(db, opKey);
+          if (row?.state !== 'intent' && row?.state !== 'admitted') return;
+          if (ended) this.finishLostDispatch(db, opKey);
+          else db.prepare('UPDATE hub_dispatch_journal SET outcome=? WHERE op_key=?')
+            .run('provider_launcher_exit_unverified', opKey);
+        });
+        if (ended) this.retireAdmission(opKey, admission);
+      });
     };
     // Close follows stdio delivery, so a correlated terminal frame can settle first.
     this.providerWatches.set(opKey, forget);
@@ -811,13 +864,12 @@ export class HubInterlockStore {
       if (this.providerEnds.get(opKey) !== evidence) return;
       evidence.retry = undefined;
       let report;
-      try { report = write(); }
+      try { report = this.attemptWrite(attempt, write); }
       catch {
-        if (attempt < 5) setTimeout(() => persist(attempt + 1), 50 * 2 ** attempt).unref();
-        else {
-          evidence.retry = () => persist(0);
+        this.backoff(attempt, persist, () => {
+          evidence.retry = () => persist(5);
           console.warn('[hub-interlock] Provider end persistence is still pending');
-        }
+        });
         return;
       }
       this.providerWatches.get(opKey)?.();
@@ -825,6 +877,49 @@ export class HubInterlockStore {
       try { report?.(); } catch { /* Durable fact remains available for reconciliation. */ }
     };
     persist(0);
+  }
+
+  /** Five quick retries, then one more each time the caller asks again (reconcile). */
+  private backoff(attempt: number, persist: (attempt: number) => void, exhausted: () => void): void {
+    if (attempt < 5) setTimeout(() => persist(attempt + 1), 50 * 2 ** attempt).unref();
+    else exhausted();
+  }
+
+  /** Keep one transition per key. A parked write gets one attempt per explicit retry. */
+  persistTransition<T>(opKey: string, write: () => T, written?: (value: T) => void, admission = false): T | undefined {
+    if (this.pendingTransitions.has(opKey)) return;
+    const pending: PendingTransition = { admission };
+    this.pendingTransitions.set(opKey, pending);
+    const persist = (count: number): T | undefined => {
+      if (this.pendingTransitions.get(opKey) !== pending) return;
+      pending.retry = undefined;
+      let value: T;
+      try { value = this.attemptWrite(count, write); }
+      catch (error) {
+        if (error instanceof JournalRefusal) {
+          this.pendingTransitions.delete(opKey);
+          if (!count) throw error;
+        } else this.backoff(count, persist, () => { pending.retry = () => persist(5); });
+        return;
+      }
+      this.pendingTransitions.delete(opKey);
+      try { written?.(value); } catch { /* The durable row remains available for reconciliation. */ }
+      return value;
+    };
+    return persist(0);
+  }
+
+  hasTransition(opKey: string): boolean { return this.pendingTransitions.has(opKey); }
+  retryTransitions(opKey?: string): void {
+    if (opKey !== undefined) this.pendingTransitions.get(opKey)?.retry?.();
+    else for (const [key, pending] of [...this.pendingTransitions]) {
+      if (!this.providerEnds.has(key)) pending.retry?.();
+    }
+  }
+
+  private retireAdmission(opKey: string, admission: PendingTransition | undefined): void {
+    this.pendingTurns.delete(opKey);
+    if (admission?.admission && this.pendingTransitions.get(opKey) === admission) this.pendingTransitions.delete(opKey);
   }
 
   providerEndPending(opKey: string): boolean {
@@ -835,7 +930,8 @@ export class HubInterlockStore {
   hasProviderEnd(opKey: string): boolean { return this.providerEnds.has(opKey); }
 
   settleJournal(company: string, opKey: string, quote: string, date: string): JournalRecord {
-    return this.transaction(db => {
+    const admission = this.pendingTransitions.get(opKey);
+    const settled = this.transaction(db => {
       const row = selectJournal(db, opKey);
       if ((row?.state !== 'intent' && row?.state !== 'admitted') ||
         !db.prepare('SELECT 1 FROM hub_journal_company WHERE op_key=? AND company=?').get(opKey, company))
@@ -847,13 +943,69 @@ export class HubInterlockStore {
         quote TEXT NOT NULL, quote_date TEXT NOT NULL, settled_at INTEGER NOT NULL
       )`);
       db.prepare('INSERT INTO hub_owner_settlement VALUES (?,?,?,?,?,?)')
-        .run(opKey, row.state, row.nativeTurn ?? null, quote, date, Date.now());
+        .run(opKey, row.state, row.nativeTurn ?? this.pendingTurns.get(opKey) ?? null, quote, date, Date.now());
       return this.finishLostDispatch(db, opKey);
+    });
+    this.retireAdmission(opKey, admission);
+    return settled;
+  }
+
+  /** The owner has recorded an exit for this company from the current lost state. */
+  lostStateExited(company: string): boolean {
+    return this.database(db => {
+      // Only this store's own audit counts: a file replaced beneath an open handle carries another store's rows.
+      const meta = db.prepare('SELECT store_id FROM hub_meta WHERE id=1').get() as { store_id: string } | undefined;
+      return meta?.store_id === this.storeId && readStoreMarker(this.file) === this.storeId
+        && !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_lost_state_exit'").get()
+        && !!db.prepare('SELECT 1 FROM hub_lost_state_exit WHERE company=? AND superseded=0').get(company);
+    });
+  }
+  /**
+   * The owner's recorded exit of one company from lost state: a recorded authority row for that company (frozen
+   * unless the owner asks for legacy) and an audit row, on a store that stays lost. The store-wide flag stays set:
+   * other companies keep reading frozen, no unknown session becomes plain and the graph commands stay refused; each
+   * of those needs its own owner decision. The marker, the store ID and the durable flag are checked in the
+   * transaction, so a second handle or a replaced file refuses. It refuses while a provider watch, a supervised
+   * operation or a pending provider end exists. Journal rows that are not acknowledged hold only the legacy target:
+   * frozen keeps every fence, and settle-journal is open after it.
+   */
+  ownerExitLostState(company: string, quote: string, date: string, to: 'frozen' | 'legacy' = 'frozen'): { previous: string; mode: CompanyMode; generation: number } {
+    if (to !== 'frozen' && to !== 'legacy') throw Error('hub_company_mode_invalid');
+    return this.transaction(db => {
+      const meta = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
+      if (meta?.store_id !== this.storeId || readStoreMarker(this.file) !== this.storeId) throw Error('hub_identity_unavailable');
+      db.exec(`CREATE TABLE IF NOT EXISTS hub_lost_state_exit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, company TEXT NOT NULL, previous_state TEXT NOT NULL, resulting_mode TEXT NOT NULL,
+        quote TEXT NOT NULL, quote_date TEXT NOT NULL, exited_at INTEGER NOT NULL, superseded INTEGER NOT NULL DEFAULT 0
+      )`);
+      if (meta.lost_state !== 1) throw Error('hub_lost_state_not_set');
+      if (db.prepare('SELECT 1 FROM hub_lost_state_exit WHERE company=? AND superseded=0').get(company)) throw Error('hub_lost_state_already_exited');
+      if (this.providerEnds.size) throw Error('hub_lost_state_end_pending');
+      if (this.providerWatches.size || [...this.supervised.keys()].some(opKey => this.isSupervised(opKey))) throw Error('hub_lost_state_provider_alive');
+      if (to === 'legacy' && (this.outstandingRows(db, key(company, 'company')).length || this.unacknowledged(db))) throw Error('hub_transition_outstanding');
+      const row = db.prepare('SELECT mode,generation FROM hub_company_authority WHERE company=?').get(key(company, 'company')) as
+        { mode: CompanyMode; generation: number } | undefined;
+      if (to === 'legacy' && db.prepare("SELECT 1 FROM hub_identity WHERE company=? AND state IN ('pending','managed')").get(key(company, 'company')))
+        throw Error('hub_pilot_bindings_remaining');
+      const previous = JSON.stringify({ lostState: true, mode: row?.mode ?? 'frozen', generation: row?.generation ?? 0, recorded: !!row });
+      const generation = (row?.generation ?? 0) + 1;
+      db.prepare('INSERT INTO hub_lost_state_exit(company,previous_state,resulting_mode,quote,quote_date,exited_at) VALUES (?,?,?,?,?,?)')
+        .run(company, previous, to, quote, date, Date.now());
+      db.prepare(`INSERT INTO hub_company_authority VALUES(?,?,?,?) ON CONFLICT(company) DO UPDATE SET
+        mode=excluded.mode, generation=excluded.generation, transition_id=excluded.transition_id`)
+        .run(key(company, 'company'), to, generation, randomUUID());
+      return { previous, mode: to, generation };
     });
   }
 
+  /** Journal rows of any company, or of none, that are not acknowledged. */
+  unacknowledgedRows(): number { return this.database(db => this.unacknowledged(db)); }
+  private unacknowledged(db: Database): number {
+    return (db.prepare("SELECT COUNT(*) AS n FROM hub_dispatch_journal WHERE state<>'acknowledged'").get() as { n: number }).n;
+  }
+
   private finishLostDispatch(db: Database, opKey: string): JournalRecord {
-    return this.advance(db, opKey, ['intent', 'admitted'], 'terminal', { outcome: OWNER_LOST });
+    return this.advance(db, opKey, ['intent', 'admitted'], 'terminal', { outcome: OWNER_LOST, nativeTurn: this.pendingTurns.get(opKey) });
   }
   /** The Hub acknowledged the final fact; the room reserved for the operation is returned. */
   acknowledge(opKey: string, recovered?: { nativeTurn?: string; outcome: string }): JournalRecord {
