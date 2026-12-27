@@ -685,7 +685,7 @@ export class CodexSession implements AgentSession {
 
   // Correlated evidence for a journaled start: the turn/start reply names the turn, and only
   // that turn's turn/completed ends it. An end seen before the reply is kept, bounded.
-  private hubTurn?: { gate: HubWriteGate; turnId?: string; early: Map<string, string> };
+  private hubTurn?: { gate: HubWriteGate; turnId?: string; endReceived?: boolean; early: Map<string, string> };
   private trackHubTurn(gate: HubWriteGate, next?: (result: JsonObject) => void): (result: JsonObject) => void {
     return result => {
       const tracked = this.hubTurn;
@@ -708,9 +708,11 @@ export class CodexSession implements AgentSession {
       if (tracked.early.size < 4) tracked.early.set(turnId, outcome);
       return;
     }
-    if (tracked.turnId !== turnId) return;
-    this.hubTurn = undefined;
-    tracked.gate.ended(outcome, turnId);
+    if (tracked.turnId !== turnId || tracked.endReceived) return;
+    tracked.endReceived = true;
+    tracked.gate.ended(outcome, turnId, () => {
+      if (this.hubTurn === tracked) this.hubTurn = undefined;
+    });
   }
 
   private checkTurnStart(): void {

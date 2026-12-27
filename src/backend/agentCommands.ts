@@ -19,7 +19,7 @@ import type { TargetObservation } from './agentTransferTargetProof';
 import { name, bounded, scopeDocument, worker, workerLaunch, integer, type WorkerBinding } from './agentGraphValidation';
 import { onAgentGraphChange } from './agentGraphLive';
 import { sameWorkspace, sessionRecord } from './providers/store';
-import { hubInterlock, hubInterlockActive } from './hubInterlock';
+import { hubInterlock, hubInterlockActive, pilotScope } from './hubInterlock';
 
 const pilotScopeWrites = new Set(['updateAgentScope', 'enableReviewSlots', 'recordCorrection', 'registerAgentSuper',
   'archiveAgentScope', 'unarchiveAgentScope', 'sendWhenIdle']);
@@ -31,19 +31,7 @@ function pilotAuthority() {
   const authority = hubInterlock().store;
   if (authority.lostState) throw Error('hub_identity_unavailable');
   if (authority.companyMode(PILOT_COMPANY).mode === 'legacy') return;
-  const bindings = authority.companyBindings(PILOT_COMPANY);
-  return {
-    goal: (company: unknown, goal: unknown) => company === PILOT_COMPANY && bindings.some(binding => binding.team && binding.team === goal),
-    session: (value: unknown) => {
-      const id = canonicalSessionId(value);
-      if (typeof id !== 'string' || !/^(codex|claude):[\w-]+$/.test(id)) return false;
-      if (bindings.some(binding => binding.identityKey === id)) return true;
-      try {
-        const identity = authority.identity(id);
-        return identity?.company === PILOT_COMPANY && identity.state === 'managed';
-      } catch { throw Error('hub_identity_unavailable'); }
-    },
-  };
+  return pilotScope(authority, PILOT_COMPANY);
 }
 
 interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; parentId?: string; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; slotClaimId?: string; checkSlot?: () => void; checkPilot(graph?: StoredGraph): void; slotBinding?: WorkerBinding; inputRequested?: boolean; revision?: number; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
