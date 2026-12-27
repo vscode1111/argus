@@ -241,16 +241,22 @@ function providerEndSupervisor() {
   return fixtureSupervisor = helper;
 }
 
-async function providerEndPilot(t, provider = 'codex', direct = true, forwarding, { pipe, barrier, trusted = !forwarding } = {}) {
+async function providerEndPilot(t, provider = 'codex', direct = true, forwarding, { pipe, barrier, trusted = !forwarding, discovered } = {}) {
   const ownerKey = randomBytes(32).toString('hex');
-  const names = ['ARGUS_TEST_DIRECT_CLAUDE', 'ARGUS_CODEX_BIN', 'ARGUS_TEST_FORWARDING_PROVIDER', 'ARGUS_TEST_FORWARD_PIPE', 'ARGUS_TEST_FORWARD_BARRIER', 'ARGUS_CODEX_SUPERVISOR', 'ARGUS_CLAUDE_SUPERVISOR'];
+  const names = ['PATH', 'ARGUS_TEST_FORWARD_DISCOVERED', 'ARGUS_TEST_DIRECT_CLAUDE', 'ARGUS_CODEX_BIN', 'ARGUS_TEST_FORWARDING_PROVIDER', 'ARGUS_TEST_FORWARD_PIPE', 'ARGUS_TEST_FORWARD_BARRIER', 'ARGUS_CODEX_SUPERVISOR', 'ARGUS_CLAUDE_SUPERVISOR'];
   const previous = names.map(name => [name, process.env[name]]);
   if (direct) process.env.ARGUS_TEST_DIRECT_CLAUDE = '1';
-  if (direct && (!forwarding || pipe) && process.platform === 'win32') {
+  if (direct && (!forwarding || pipe || discovered) && process.platform === 'win32') {
     process.env.ARGUS_CODEX_SUPERVISOR = process.env.ARGUS_CLAUDE_SUPERVISOR = providerEndSupervisor();
     process.env.ARGUS_CODEX_BIN = process.execPath;
   }
   if (forwarding) Object.assign(process.env, { ARGUS_CODEX_BIN: process.execPath, ARGUS_TEST_FORWARDING_PROVIDER: forwarding });
+  if (discovered) {
+    // Production default discovery: no override, the forwarding executable is first on PATH.
+    delete process.env.ARGUS_CODEX_BIN;
+    process.env.ARGUS_TEST_FORWARD_DISCOVERED = discovered;
+    process.env.PATH = path.dirname(discovered) + ';' + process.env.PATH;
+  }
   if (pipe) Object.assign(process.env, { ARGUS_TEST_FORWARD_PIPE: pipe, ARGUS_TEST_FORWARD_BARRIER: barrier });
   let pilot;
   try { pilot = await pilotFixture(t, { provider, pilotOwnerKey: ownerKey, daemon: true,
@@ -320,6 +326,76 @@ test('SP-F2 correction executable launcher cannot release a running descendant',
       await until(() => fs.existsSync(trace + '.finished') && providerExited(worker), 8000);
     }
   }
+});
+
+// The disposable home the guard redirected HOME, TEMP and the runtime home to; checked before the first write into it.
+function guardedHome({ home = require('node:os').userInfo().homedir, temp = require('node:os').tmpdir(),
+  runtime = process.env.ARGUS_TEST_RUNTIME_HOME } = {}) {
+  assert.equal(typeof runtime, 'string', 'the guarded runtime home is set');
+  const real = fs.realpathSync.native(home);
+  assert.equal(real, fs.realpathSync.native(temp), 'HOME and TEMP are the guarded disposable home');
+  assert.equal(real, fs.realpathSync.native(runtime), 'HOME is the guarded runtime home');
+  return real;
+}
+
+// A forwarding executable named codex.exe in a fresh folder of the guarded home. The guard runs before any write.
+function discoveredForwarding(t, guard) {
+  const home = guardedHome(guard);
+  const bin = path.join(home, 'forwarding-discovered-' + randomUUID());
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  fs.mkdirSync(bin);
+  const discovered = path.join(bin, 'codex.exe');
+  fs.copyFileSync(process.execPath, discovered);
+  return { discovered, trace: path.join(home, 'discovered-forwarding-' + randomUUID()) };
+}
+
+test('SP-F2a the discovered-forwarding setup writes nothing when the guarded home is missing or mismatched', async t => {
+  const { tmpdir } = require('node:os');
+  const scratch = fs.mkdtempSync(path.join(tmpdir(), 'unguarded-home-'));
+  const other = fs.mkdtempSync(path.join(tmpdir(), 'other-home-'));
+  t.after(() => { for (const dir of [scratch, other]) fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const guard of [{ home: scratch, temp: scratch, runtime: undefined }, { home: scratch, temp: scratch, runtime: other },
+    { home: scratch, temp: other, runtime: scratch }]) {
+    assert.throws(() => discoveredForwarding(t, guard), assert.AssertionError);
+    assert.deepEqual(fs.readdirSync(scratch), [], 'no write before the guard refused');
+  }
+});
+
+test('SP-F2a a forwarded turn found by default discovery stays fenced until the owner settles it', supervisedPilotBuild, async t => {
+  const { discovered, trace } = discoveredForwarding(t);
+  const pilot = await providerEndPilot(t, 'codex', true, trace, { discovered });
+  const { server, store, operation, control, command } = pilot;
+  const old = server.spawns.filter(event => event.type === 'nativeStart' && event.sessionId === operation.sessionId).at(-1);
+  assert.ok(old?.pid);
+  process.kill(old.pid);
+  await until(() => providerExited(old.pid));
+  fs.writeFileSync(trace + '.ready', '');
+  const offset = server.spawns.length;
+  assert.equal((await control('send', 'worker', 'discovered-inventory', 'Hold inventory')).receipt?.status, 'admitted');
+  const key = await providerAdmission(pilot, offset);
+  const launch = () => server.spawns.slice(offset).find(event => event.type === 'forwardingLauncher');
+  await until(() => launch());
+  // The shim reports the path the resolver selected and passed to trust registration; the process it runs is process.execPath.
+  assert.equal(path.resolve(launch().selected), path.resolve(discovered), 'the production resolver selected the discovered executable');
+  await until(() => providerExited(launch().pid) && store.journal(key)?.outcome);
+  // The close observer saw an unverified launcher exit for the same operation; no terminal result settled it.
+  assert.equal(store.journal(key).state, 'admitted');
+  assert.equal(store.journal(key).outcome, 'provider_launcher_exit_unverified');
+  assert.equal((await command('freeze')).ok, true);
+  const release = await command('release', { sessionId: operation.sessionId });
+  assert.equal(release.code, 'hub_transition_outstanding', JSON.stringify({ ok: release.ok, code: release.code }));
+  assert.equal(store.journal(key).state, 'admitted');
+  assert.equal(store.journal(key).outcome, 'provider_launcher_exit_unverified');
+  const quote = 'Close the forwarded inventory operation after verifying the old process.';
+  let settled;
+  await until(async () => (settled = await command('settle-journal', { operationId: key, quote, quoteDate: '2026-12-21' })).ok === true, 15000);
+  await until(() => ['terminal', 'acknowledged'].includes(store.journal(key)?.state));
+  assert.equal(store.journal(key).outcome, 'owner_lost');
+  const db = new (require('node:sqlite').DatabaseSync)(store.file, { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare('SELECT op_key, previous_status, quote, quote_date FROM hub_owner_settlement WHERE op_key = ?')
+      .all(key).map(row => ({ ...row })), [{ op_key: key, previous_status: 'admitted', quote, quote_date: '2026-12-21' }]);
+  } finally { db.close(); }
 });
 
 for (const detached of [false, true]) test(
