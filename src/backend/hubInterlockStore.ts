@@ -28,9 +28,12 @@ const LOST_WITHOUT_EXIT = 'The ledger records a store loss with no owner exit fo
 const LOST_IN_HANDLE_ONLY = 'This daemon opened the store as lost, but the ledger at its path records no loss, so exit-lost-state '
   + 'cannot apply: restart the daemon, then read status and the ledger before importing';
 const NOT_THIS_STORE = 'The ledger at this path is not the store this daemon opened: restart the daemon, then read status and the '
-  + 'ledger before importing; the import then needs a fresh idle proof';
+  + 'ledger before importing. A pending import then needs a fresh idle proof, which a restarted daemon can make only for a target '
+  + 'that ends a turn in it; when none can, settle-import returns the import to its prior state once the Hub is in shadow. If '
+  + 'this daemon\'s own ledger and marker are put back instead, its recorded proof counts again';
 const AUTHORITY_CHANGED = 'The store\'s loss or owner exit changed while the import ran: read status and the ledger, then import again '
-  + 'with a fresh idle proof';
+  + 'with a fresh idle proof; a Claude super needs --acknowledge-local-idle again. When no fresh proof can be made, settle-import '
+  + 'returns a pending import to its prior state once the Hub is in shadow';
 const refusal = (code: string, cause: string) => Object.assign(Error(code), { details: { cause } });
 export type CompanyMode = 'legacy' | 'frozen' | 'hub';
 export interface ApprovedSelection { providerId: string; model: string; effort: string; thinking: boolean }
@@ -384,12 +387,14 @@ export class HubInterlockStore {
   /**
    * Immediately before reconcile asks the Hub: the authority the import was read under still holds and the pending
    * transition is the one this command proved. Read-only; the apply checks the authority again in its transaction.
+   * Returns the checked pending record: the Hub request is built from it, not from a later read.
    */
-  checkImportBeforeHub(identityKey: string, transitionId: string, company: string, authority: ImportAuthority): void {
-    this.database(db => {
+  checkImportBeforeHub(identityKey: string, transitionId: string, company: string, authority: ImportAuthority): IdentityRecord {
+    return this.database(db => {
       this.requireImportAuthority(db, company, authority);
       const current = selectIdentity(db, identityKey);
-      if (current?.state !== 'pending' || current.transitionId !== transitionId) throw Error('hub_identity_changed');
+      if (current?.state !== 'pending' || current.transitionKind !== 'import' || current.transitionId !== transitionId) throw Error('hub_identity_changed');
+      return current;
     });
   }
 
@@ -1060,6 +1065,32 @@ export class HubInterlockStore {
       if (!row) return undefined;
       return { proof: row.proof, ...(typeof row.store_id === 'string' && { authority: {
         storeId: row.store_id, lost: row.lost === 1, ...(typeof row.exit_id === 'number' && { exitId: row.exit_id }) } }) };
+    });
+  }
+
+  /**
+   * The owner's settlement of a pending import that cannot be proven or reconciled (A8-a merge fix 4): the identity
+   * returns to its prior state as an abort would (`unknown` stays `unknown` for the company, SP-A6d), with an audit row,
+   * under the authority the command read and only for that exact pending record. Nothing becomes managed, so no idle
+   * proof is needed; the operator asks it only after the Hub answered the pilot projection with `pilot_mode_off`.
+   */
+  ownerSettleImport(identityKey: string, company: string, transitionId: string, expectedVersion: number, authority: ImportAuthority,
+    quote: string, date: string): { previous: string; identity: IdentityRecord } {
+    return this.transaction(db => {
+      this.requireImportAuthority(db, company, authority);
+      const current = selectIdentity(db, identityKey);
+      if (current?.state !== 'pending' || current.transitionKind !== 'import' || current.company !== company) throw Error('hub_import_not_pending');
+      if (current.transitionId !== transitionId || current.version !== expectedVersion) throw Error('hub_identity_changed');
+      db.exec(`CREATE TABLE IF NOT EXISTS hub_import_settlement (
+        identity_key TEXT NOT NULL, transition_id TEXT NOT NULL, previous_state TEXT NOT NULL, resulting_state TEXT NOT NULL,
+        quote TEXT NOT NULL, quote_date TEXT NOT NULL, settled_at INTEGER NOT NULL, PRIMARY KEY (identity_key, transition_id)
+      )`);
+      const previous = JSON.stringify({ state: current.state, priorState: current.priorState, transitionId, version: current.version,
+        storeId: authority.storeId, lost: authority.lost, ...(authority.exitId !== undefined && { exitId: authority.exitId }) });
+      const identity = this.resolveOne(db, current, 'abort');
+      db.prepare('INSERT INTO hub_import_settlement VALUES (?,?,?,?,?,?,?)')
+        .run(identityKey, transitionId, previous, identity.state, quote, date, Date.now());
+      return { previous, identity };
     });
   }
 

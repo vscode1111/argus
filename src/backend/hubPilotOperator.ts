@@ -182,9 +182,9 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
     }
     if (action !== 'status' && action !== 'freeze' && action !== 'hub' && action !== 'legacy'
       && action !== 'import' && action !== 'release' && action !== 'settle-detached' && action !== 'settle-journal'
-      && action !== 'exit-lost-state')
+      && action !== 'exit-lost-state' && action !== 'settle-import')
       return fail('hub_pilot_invalid_request');
-    if ((action === 'import' || action === 'release')
+    if ((action === 'import' || action === 'release' || action === 'settle-import')
       && (typeof sessionId !== 'string' || !/^(codex|claude):[\w-]{1,128}$/.test(sessionId))) return fail('hub_pilot_invalid_request');
     if (action === 'import' && (!Number.isSafeInteger(bindingGeneration) || (bindingGeneration as number) < 1)) {
       return fail('hub_pilot_invalid_request');
@@ -277,6 +277,26 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
         store.setCompanyMode(company, 'frozen', current.generation + 1, randomUUID(), current.generation);
       } else {
         if (current.mode !== 'frozen') return fail('hub_company_transition_invalid');
+        if (action === 'settle-import') {
+          // A pending import that no fresh idle proof can finish (A8-a merge fix 4): after a daemon start no target has
+          // a thread until a turn ends, and a pending identity refuses every input. The owner returns it to its prior
+          // state. Nothing becomes managed, so no proof is needed; the Hub must answer with its own `pilot_mode_off`,
+          // which ends its import locks (the same proof as exit-lost-state legacy). Every other answer refuses.
+          const { quote, quoteDate } = request;
+          if (typeof quote !== 'string' || !quote.trim()) return fail('detached_settle_quote_required');
+          if (/["\p{Cc}]/u.test(quote)) return fail('detached_settle_quote_invalid');
+          if (!calendarDate(quoteDate)) return fail('detached_settle_bad_date');
+          const id = sessionId as string;
+          // The authority read refuses with its cause (another ledger, a loss with no exit) before the Hub is asked.
+          const snapshot = store.importSnapshot(id, company);
+          const pending = snapshot.record;
+          if (pending?.state !== 'pending' || pending.transitionKind !== 'import' || pending.company !== company) return fail('hub_import_not_pending');
+          const refused = await requireHubShadow(deps.projection ?? hubPilotProjection);
+          if (refused) return fail(refused.code, { hubReply: refused.hubReply, status: status(store) });
+          // The store settles only this pending record under the authority read above, after the lookup.
+          const settlement = store.ownerSettleImport(id, company, pending.transitionId!, pending.version, snapshot.authority, quote, quoteDate);
+          return { ok: true, settlement, status: status(store) };
+        }
         if (action === 'import') {
           const id = sessionId as string;
           const binding = (await projectedBindings()).find(each => each.sessionId === id);

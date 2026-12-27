@@ -97,8 +97,13 @@ function setup(t, { id = WORK, node = WORK_NODE, claudeSuper = false, seed, lost
     channel.listAgentStates = listed;
     interlockModule.installHubInterlockForTest(undefined);
   });
+  // `mode.projection` answers the pilot projection in place of the two modes above (a Hub off, unreachable, ...).
   const operator = createHubPilotOperator({
-    projection: async () => { if (mode.shadow) throw new HubRefusal('pilot_mode_off', 'pilot_mode_off'); return view; },
+    projection: async () => {
+      if (mode.projection) return mode.projection();
+      if (mode.shadow) throw new HubRefusal('pilot_mode_off', 'pilot_mode_off');
+      return view;
+    },
   });
   const run = (extra = {}, operate = operator) =>
     operate(JSON.stringify({ type: 's3aPilot', action: 'import', sessionId: id, bindingGeneration: 1, ownerKey, ...extra }));
@@ -612,31 +617,47 @@ test('O2 store authority: a proof row from a build before the authority columns 
   assert.deepEqual(decisions.map(each => [each.transitionId, each.decision]), [[old, 'abort']]);
 });
 
-test('O2 store authority: R4, a commit refused beside a copy under another store ID needs a daemon restart, and after it a fresh proof', async t => {
-  const { store, decisions, states, run } = setup(t);
+// A daemon start leaves no runtime attached, and a pending identity refuses the input that would attach one, so after
+// it no import can be proven (Fable B1 of round 3). R4 ends at that refusal and continues with the settlement.
+test('O2 store authority: R4 (K2), a commit refused beside a copy under another store ID needs a daemon restart; after it no target is warm, and settle-import settles the import once the Hub is in shadow', async t => {
+  const ctx = setup(t);
+  const { decisions, states, run, mode } = ctx;
   const target = runtime(idle()); states.push(target.state);
   const held = heldDecision();
   const result = run();
   await held.asked;
-  copyWithNewStoreId(store);
+  copyWithNewStoreId(ctx.store);
   held.release();
   const answer = await result;
   assert.equal(answer.code, 'hub_store_authority_changed');
   assert.match(answer.cause, /restart the daemon/);
+  assert.match(answer.cause, /settle-import/);
   const again = await run();
   assert.equal(again.code, 'hub_store_authority_changed', 'this handle refuses every later import');
   assert.match(again.cause, /restart the daemon/);
   assert.equal(target.reads.length, 1, 'before any read');
-  const reopened = restart(store);
-  assert.equal(reopened.identity(WORK).state, 'pending');
-  states.length = 0;
+  mode.shadow = true;
+  assert.equal((await settle(ctx)).code, 'hub_store_authority_changed', 'and settles nothing on the other ledger');
+  mode.shadow = false;
+  const store = daemonRestart(ctx);
+  assert.equal(store.lostState, false);
+  const before = pendingOf(store);
+  assert.equal(before[0], 'pending');
   assert.equal((await run()).code, 'hub_import_target_cold', 'the recorded proof belongs to the old store ID');
-  assert.equal(decisions.length, 1);
-  states.push(target.state);
-  const done = await run();
-  assert.equal(done.ok, true, JSON.stringify(done));
-  assert.equal(target.reads.length, 2);
-  assert.equal(reopened.identity(WORK).state, 'managed');
+  const reopened = coldRuntime(); states.push(reopened.state);
+  assert.equal(await sendThrough(reopened.session), 'hub_identity_pending', 'input to a pending identity is refused');
+  assert.equal(reopened.reads.length, 0);
+  assert.equal((await run()).code, 'hub_import_target_cold');
+  assert.equal((await ctx.ask('legacy')).code, 'hub_pilot_bindings_remaining');
+  assert.deepEqual(pick(await settle(ctx)), { ok: false, code: 'hub_shadow_required', hubReply: 'pilot' });
+  assert.deepEqual(pendingOf(store), before);
+  mode.shadow = true;
+  const settled = await settle(ctx);
+  assert.equal(settled.ok, true, JSON.stringify(settled));
+  assert.equal(store.identity(WORK).state, 'plain');
+  assert.deepEqual(settlements(store), [[WORK, before[1], 'pending', 'plain', 'plain']]);
+  assert.equal(decisions.length, 1, 'the Hub holds the commit of the first command and is not asked again');
+  await walkToLegacy(ctx);
 });
 
 test('O2 store authority: G1, on a handle opened lost whose ledger no longer records the loss, the refusal names a restart and exit-lost-state does not apply', async t => {
@@ -705,6 +726,357 @@ test('O2 recovery order: R5, on a lost store that kept managed bindings each bin
   };
   assert.deepEqual(steps, { beforeExit: 'hub_identity_unavailable', exitLegacy: 'hub_pilot_bindings_remaining', exitFrozen: true,
     legacy: 'hub_pilot_bindings_remaining', releaseWork: 'plain', releaseSuper: 'plain', legacyAfter: 'legacy' });
+});
+
+// --- A way out after a daemon start (A8-a merge fix 4, supervisor decisions of 2026-12-28) ------------------------
+// A daemon start is modelled as a new handle on the ledger at the path, a new interlock on it and an empty runtime
+// list; warming a target is attempted through the provider's own `send`. `settle-import` returns a pending import to
+// its prior identity state on the Hub's own `pilot_mode_off`; every other Hub answer refuses.
+const SETTLE_QUOTE = 'The import cannot be proven after the restart; return it to its prior state';
+function settle(ctx, id = WORK) {
+  return ctx.ask('settle-import', { sessionId: id, quote: SETTLE_QUOTE, quoteDate: '2026-12-28' });
+}
+function pick(answer) { return { ok: answer.ok, code: answer.code, hubReply: answer.hubReply }; }
+/** Audit rows: [session, transition, previous state, its prior state, resulting state]. */
+function settlements(store) {
+  const db = new DatabaseSync(store.file, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_import_settlement'").get()) return [];
+    return db.prepare('SELECT identity_key, transition_id, previous_state, resulting_state, quote, quote_date FROM hub_import_settlement').all()
+      .map(row => {
+        assert.deepEqual([row.quote, row.quote_date], [SETTLE_QUOTE, '2026-12-28']);
+        const previous = JSON.parse(row.previous_state);
+        return [row.identity_key, row.transition_id, previous.state, previous.priorState, row.resulting_state];
+      });
+  } finally { db.close(); }
+}
+function daemonRestart(ctx, { loss = false } = {}) {
+  if (loss) fs.writeFileSync(`${ctx.store.file}.store-id`, 'replaced-while-down\n');
+  const reopened = restart(ctx.store);
+  ctx.states.length = 0;
+  ctx.store = reopened;
+  return reopened;
+}
+/** The conversation opened in a panel of the new daemon: a runtime that has run no turn here, so no thread. */
+function coldRuntime() {
+  const cold = runtime(idle());
+  cold.session.threadId = undefined;
+  return cold;
+}
+/** One owner send through the provider's own entry: 'sent' or the refusal code. */
+function sendThrough(session) {
+  return session.send({ text: 'Warm up', mode: 'edit' }).then(() => 'sent', error => error.code ?? error.message);
+}
+/** The written order after the settlement: release the managed Codex super if any, then legacy with the Hub in shadow. */
+async function walkToLegacy(ctx, { codexSuper = true } = {}) {
+  ctx.mode.shadow = true;
+  if (codexSuper) assert.equal((await ctx.ask('release', { sessionId: SUPER })).identity?.state, 'plain');
+  const legacy = await ctx.ask('legacy');
+  assert.equal(legacy.status?.mode, 'legacy', JSON.stringify(legacy));
+  assert.deepEqual(legacy.status.bindings, []);
+}
+const pendingOfId = (store, id) => { const row = store.identity(id); return row && [row.state, row.transitionId, row.version, row.priorState]; };
+function liveExit(store) {
+  const db = new DatabaseSync(store.file, { readOnly: true });
+  try { return db.prepare('SELECT id FROM hub_lost_state_exit WHERE company=? AND superseded=0').get(COMPANY)?.id; } finally { db.close(); }
+}
+// Every Hub answer to the pilot projection but `pilot_mode_off`: [label, answer, code, hubReply]. `null` serves it.
+const NOT_SHADOW = [
+  ['Hub in pilot', null, 'hub_shadow_required', 'pilot'],
+  ['Hub off or an old build', () => { throw new HubRefusal('unknown_method', 'Unknown method'); }, 'hub_shadow_unverified', 'unknown_method'],
+  ['Hub unreachable', () => { throw new interlockModule.HubUnavailable(); }, 'hub_shadow_unverified', 'no_answer'],
+  ['another refusal', () => { throw new HubRefusal('invalid_arguments', 'Invalid arguments'); }, 'hub_shadow_unverified', 'invalid_arguments'],
+];
+
+// Codex important of round 4: the fresh import checks the authority and its pending row before its first Hub call.
+function atDecide(during) {
+  const interlock = interlockModule.hubInterlock(), decide = interlock.decideTransition.bind(interlock);
+  interlock.decideTransition = async (...args) => { during(); return decide(...args); };
+}
+for (const [label, during, code] of laterWrites) {
+  test(`O2 store authority: on an exited lost store, ${label} after the fresh import's compare-and-set asks no Hub`, async t => {
+    const { store, decisions, states, run } = setup(t, { lost: true });
+    states.push(runtime(idle()).state);
+    atDecide(() => during(store));
+    const answer = await run();
+    assert.equal(answer.code, code);
+    statusNamesPending(answer);
+    assert.equal(pendingOf(store)[0], 'pending', 'the compare-and-set stands');
+    assert.equal(decisions.length, 0, 'no Hub request');
+  });
+}
+test('O2 store authority: reconcile asks the Hub about the pending transition it checked, not about one read after the check', async t => {
+  const old = crypto.randomUUID();
+  const { store, decisions, states, run } = setup(t, { lost: true, seed: store => {
+    store.recordFirst(WORK, 'plain');
+    store.beginTransition(WORK, 'import', old, COMPANY);
+  } });
+  states.push(runtime(idle()).state);
+  let replaced;
+  const check = store.checkImportBeforeHub.bind(store);
+  // Another writer right after the check (only another process could be there): the transition is replaced.
+  store.checkImportBeforeHub = (...args) => {
+    const checked = check(...args);
+    store.resolveTransition(WORK, old, 'abort');
+    replaced = crypto.randomUUID();
+    store.beginTransition(WORK, 'import', replaced, COMPANY);
+    return checked;
+  };
+  const answer = await run();
+  assert.deepEqual(decisions.map(each => [each.transitionId, each.decision]), [[old, 'abort']], 'only the checked transition reaches the Hub');
+  assert.equal(answer.code, 'hub_transition_mismatch');
+  assert.equal(pendingOf(store)[1], replaced, 'the replacing transition is untouched');
+});
+
+for (const lost of [false, true]) {
+  test(`O2 way out: C1 (${lost ? 'exited lost store' : 'store never lost'}), a plain daemon restart keeps the authority, so the recorded proof is reused with no target attached`, async t => {
+    const ctx = setup(t, { lost });
+    const target = runtime(idle()); ctx.states.push(target.state);
+    const restore = loseReply();
+    assert.equal((await ctx.run()).code, 'hub_import_pending');
+    restore();
+    const store = daemonRestart(ctx);
+    assert.equal(store.lostState, lost);
+    const done = await ctx.run();
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(target.reads.length, 1, 'no read after the restart');
+    assert.deepEqual(ctx.decisions.map(each => each.decision), ['abort']);
+    assert.equal(store.identity(WORK).state, 'managed');
+  });
+}
+
+for (const lost of [false, true]) {
+  test(`O2 way out: K1 (${lost ? 'second loss on an exited lost store' : 'first loss of a healthy store'}), a pending import kept across a daemon start that found a loss is settled with settle-import once the Hub is in shadow`, async t => {
+    const ctx = setup(t, { lost });
+    const first = runtime(idle()); ctx.states.push(first.state);
+    const restore = loseReply();
+    assert.equal((await ctx.run()).code, 'hub_import_pending');
+    restore();
+    const before = pendingOf(ctx.store);
+    const prior = lost ? 'unknown' : 'plain';
+    assert.equal(before[3], prior);
+
+    const store = daemonRestart(ctx, { loss: true });
+    assert.equal(store.lostState, true);
+    assert.equal((await ctx.run()).code, 'hub_identity_unavailable');
+    ctx.mode.shadow = true;
+    assert.equal((await settle(ctx)).code, 'hub_identity_unavailable', 'no settlement before the exit');
+    ctx.mode.shadow = false;
+    assert.equal((await ctx.exit('frozen')).ok, true);
+    // The fresh-proof rule of 14cafa8 stands: no import can be proven here.
+    assert.equal((await ctx.run()).code, 'hub_import_target_cold');
+    const reopened = coldRuntime(); ctx.states.push(reopened.state);
+    assert.equal(await sendThrough(reopened.session), 'hub_identity_pending');
+    assert.equal(reopened.session.threadId, undefined, 'no thread was attached');
+    assert.equal(reopened.reads.length, 0, 'nothing reached the provider');
+    assert.equal((await ctx.run()).code, 'hub_import_target_cold');
+    assert.equal((await ctx.ask('release', { sessionId: WORK })).code, 'hub_transition_invalid_state');
+    assert.equal((await ctx.ask('legacy')).code, 'hub_pilot_bindings_remaining');
+    for (const [label, answer, code, hubReply] of NOT_SHADOW) {
+      ctx.mode.projection = answer;
+      assert.deepEqual(pick(await settle(ctx)), { ok: false, code, hubReply }, label);
+    }
+    ctx.mode.projection = undefined;
+    assert.deepEqual(pendingOf(store), before, 'every refusal leaves the pending import');
+    assert.deepEqual(settlements(store), []);
+
+    ctx.mode.shadow = true;
+    const settled = await settle(ctx);
+    assert.equal(settled.ok, true, JSON.stringify(settled));
+    const after = store.identity(WORK);
+    // A prior `unknown` comes back as `unknown` for the company: its turns stay refused (SP-A6d).
+    assert.deepEqual([after.state, after.company, after.transitionId], [prior, lost ? COMPANY : undefined, undefined]);
+    assert.deepEqual(settlements(store), [[WORK, before[1], 'pending', prior, prior]]);
+    assert.equal((await settle(ctx)).code, 'hub_import_not_pending', 'a settled import is not settled twice');
+    assert.equal(ctx.decisions.length, 0, 'the Hub is never asked to decide');
+    assert.equal(first.reads.length, 1);
+    await walkToLegacy(ctx);
+    const reopenedStore = new HubInterlockStore(store.file);
+    assert.deepEqual(settlements(reopenedStore).length, 1, 'the audit survives a reopen');
+  });
+}
+
+/** A Claude super whose turn ended with a result and whose process closed: provable with the acknowledgement. */
+async function provenClaude(t, fakes) {
+  interlockModule.installHubInterlockForTest(undefined);
+  useFakeSpawn(t, fakes);
+  const entry = claudeState();
+  await entry.session.send({ text: 'Plan the audit', mode: 'edit' });
+  assert.equal(fakes[0].writes.length, 1);
+  fakes[0].emit(claudeResult);
+  await entry.session.stop();
+  closeFake(fakes[0]);
+  return entry;
+}
+
+test('O2 way out: W1, the Claude super still attached in this daemon is proven again after a loss and a new exit, and only with the acknowledgement', async t => {
+  const entry = await provenClaude(t, [fakeClaude()]);
+  const ctx = setup(t, { id: CLAUDE, claudeSuper: true });
+  ctx.states.push(entry.state);
+  const restore = loseReply();
+  assert.equal((await ctx.run({ acknowledgeLocalIdle: true })).code, 'hub_import_pending');
+  restore();
+  const before = pendingOfId(ctx.store, CLAUDE);
+  assert.equal(ctx.store.importProof(CLAUDE, before[1]).authority.exitId, undefined);
+  lossAndExit(ctx.store);
+  const withoutAck = await ctx.run();
+  assert.equal(withoutAck.code, 'hub_import_provider_unproven', 'the retry is a new proof and needs the acknowledgement again');
+  assert.deepEqual(pendingOfId(ctx.store, CLAUDE), before);
+  assert.equal(ctx.decisions.length, 0);
+  const done = await ctx.run({ acknowledgeLocalIdle: true });
+  assert.equal(done.ok, true, JSON.stringify(done));
+  assert.equal(ctx.store.importProof(CLAUDE, before[1]).authority.exitId, liveExit(ctx.store), 'the row carries the new exit');
+  assert.equal(ctx.store.identity(CLAUDE).state, 'managed');
+});
+
+test('O2 way out: K3, the Claude super after a daemon start that found the loss cannot be proven, and settle-import settles it', async t => {
+  const first = fakeClaude(), second = fakeClaude();
+  const entry = await provenClaude(t, [first, second]);
+  const ctx = setup(t, { id: CLAUDE, claudeSuper: true });
+  ctx.states.push(entry.state);
+  const restore = loseReply();
+  assert.equal((await ctx.run({ acknowledgeLocalIdle: true })).code, 'hub_import_pending');
+  restore();
+  const before = pendingOfId(ctx.store, CLAUDE);
+  const store = daemonRestart(ctx, { loss: true });
+  assert.equal((await ctx.exit('frozen')).ok, true);
+  const reopened = claudeState();
+  ctx.states.push(reopened.state);
+  assert.equal((await ctx.run({ acknowledgeLocalIdle: true })).code, 'hub_import_provider_unproven');
+  assert.equal(await sendThrough(reopened.session), 'hub_identity_pending');
+  assert.equal(second.writes.length, 0, 'nothing was written to a CLI');
+  assert.equal((await ctx.run({ acknowledgeLocalIdle: true })).code, 'hub_import_provider_unproven');
+  assert.deepEqual(pick(await settle(ctx, CLAUDE)), { ok: false, code: 'hub_shadow_required', hubReply: 'pilot' });
+  assert.deepEqual(pendingOfId(store, CLAUDE), before);
+  ctx.mode.shadow = true;
+  const settled = await settle(ctx, CLAUDE);
+  assert.equal(settled.ok, true, JSON.stringify(settled));
+  assert.equal(store.identity(CLAUDE).state, 'plain');
+  assert.deepEqual(settlements(store), [[CLAUDE, before[1], 'pending', 'plain', 'plain']]);
+  assert.equal(ctx.decisions.length, 0);
+  await walkToLegacy(ctx, { codexSuper: false });
+});
+
+test('O2 way out: K2 for the Claude super, a commit refused beside a copy under another store ID, then the prescribed restart: settle-import settles it', async t => {
+  const first = fakeClaude(), second = fakeClaude();
+  const entry = await provenClaude(t, [first, second]);
+  const ctx = setup(t, { id: CLAUDE, claudeSuper: true });
+  ctx.states.push(entry.state);
+  const held = heldDecision();
+  const result = ctx.run({ acknowledgeLocalIdle: true });
+  await held.asked;
+  copyWithNewStoreId(ctx.store);
+  held.release();
+  const answer = await result;
+  assert.equal(answer.code, 'hub_store_authority_changed');
+  assert.match(answer.cause, /settle-import/);
+  const store = daemonRestart(ctx);
+  assert.equal(store.lostState, false);
+  const before = pendingOfId(store, CLAUDE);
+  assert.equal(before[0], 'pending');
+  const reopened = claudeState();
+  ctx.states.push(reopened.state);
+  assert.equal((await ctx.run({ acknowledgeLocalIdle: true })).code, 'hub_import_provider_unproven');
+  assert.equal(await sendThrough(reopened.session), 'hub_identity_pending');
+  assert.equal(second.writes.length, 0);
+  assert.deepEqual(pick(await settle(ctx, CLAUDE)), { ok: false, code: 'hub_shadow_required', hubReply: 'pilot' });
+  ctx.mode.shadow = true;
+  const settled = await settle(ctx, CLAUDE);
+  assert.equal(settled.ok, true, JSON.stringify(settled));
+  assert.equal(store.identity(CLAUDE).state, 'plain');
+  assert.equal(ctx.decisions.length, 1, 'only the commit of the first command');
+  await walkToLegacy(ctx, { codexSuper: false });
+});
+
+/** One owner send as the providers make it: the route, then the frame veto (local path) or the admission. */
+async function ownerSend(lock, id) {
+  const state = createSessionState(dir);
+  state.sessionId = id;
+  const input = { text: 'Hello', mode: 'edit' };
+  lock.tagPrincipal(input, 'owner-ui');
+  let route;
+  try { route = lock.route(state, input, { active: false, activeTurn: () => undefined }); }
+  catch (error) { return { written: false, at: 'route', code: error.code ?? error.message }; }
+  if (route.local) {
+    try { route.veto(); return { written: true, at: 'local' }; }
+    catch (error) { return { written: false, at: 'frame', code: error.code ?? error.message }; }
+  }
+  try { await route.admit(); return { written: true, at: 'managed' }; }
+  catch (error) { return { written: false, at: 'admission', code: error.code ?? error.message }; }
+}
+test('O2 way out: K4, while that pending import is left the company stays frozen and refuses every member; settle-import lets it leave frozen', async t => {
+  const ctx = setup(t);
+  ctx.states.push(runtime(idle()).state);
+  const restore = loseReply();
+  assert.equal((await ctx.run()).code, 'hub_import_pending');
+  restore();
+  const store = daemonRestart(ctx, { loss: true });
+  assert.equal((await ctx.exit('frozen')).ok, true);
+  assert.equal((await ctx.run()).code, 'hub_import_target_cold');
+  assert.equal((await ctx.ask('legacy')).code, 'hub_pilot_bindings_remaining');
+  assert.equal((await ctx.ask('hub')).code, 'hub_pilot_bindings_incomplete');
+  assert.equal(store.companyMode(COMPANY).mode, 'frozen');
+  const hub = { decide: async () => assert.fail('no transition expected'), prepareAdmission: async () => assert.fail('no admission expected'),
+    admit: async () => assert.fail('no admission expected'), report: async () => {} };
+  const lock = new interlockModule.HubInterlock({ store, hub, pilotCompany: COMPANY, evidenceOf: () => ({ kind: 'company', company: COMPANY }) });
+  const sends = { pending: await ownerSend(lock, WORK), managedSuper: await ownerSend(lock, SUPER), memberWithNoRecord: await ownerSend(lock, 'codex:member9') };
+  for (const each of Object.values(sends)) assert.equal(each.written, false, JSON.stringify(sends));
+  assert.equal(sends.pending.code, 'hub_identity_pending');
+  ctx.mode.shadow = true;
+  assert.equal((await settle(ctx)).ok, true);
+  await walkToLegacy(ctx);
+  assert.equal(store.companyMode(COMPANY).mode, 'legacy');
+});
+
+test('O2 way out: K2b, after the refusal that names a restart, this daemon\'s own ledger and marker put back with no restart: the recorded proof counts again', async t => {
+  const ctx = setup(t);
+  const first = runtime(idle()); ctx.states.push(first.state);
+  const held = heldDecision();
+  const result = ctx.run();
+  await held.asked;
+  const own = path.join(dir, `own-${++files}.sqlite`);
+  fs.copyFileSync(ctx.store.file, own);
+  const ownMarker = fs.readFileSync(`${ctx.store.file}.store-id`, 'utf8');
+  copyWithNewStoreId(ctx.store);
+  held.release();
+  assert.equal((await result).code, 'hub_store_authority_changed');
+  assert.equal((await ctx.run()).code, 'hub_store_authority_changed', 'this handle refuses while the other ledger is at the path');
+  fs.copyFileSync(own, ctx.store.file);
+  fs.writeFileSync(`${ctx.store.file}.store-id`, ownMarker);
+  ctx.states.length = 0;
+  const done = await ctx.run();
+  assert.equal(done.ok, true, JSON.stringify(done));
+  assert.equal(first.reads.length, 1, 'no second read');
+  assert.deepEqual(ctx.decisions.map(each => each.decision), ['commit', 'abort']);
+  assert.equal(ctx.store.identity(WORK).state, 'managed');
+});
+
+test('O2 way out: settle-import refuses what is not a pending import of the company, bad input, and a row replaced while the Hub is asked', async t => {
+  const old = crypto.randomUUID();
+  const ctx = setup(t, { seed: store => {
+    store.recordFirst(WORK, 'plain');
+    store.beginTransition(WORK, 'import', old, COMPANY);
+  } });
+  const { store, mode } = ctx;
+  mode.shadow = true;
+  const ask = fields => ctx.ask('settle-import', { quote: SETTLE_QUOTE, quoteDate: '2026-12-28', ...fields });
+  assert.equal((await ask({ sessionId: SUPER })).code, 'hub_import_not_pending', 'a managed identity');
+  assert.equal((await ask({ sessionId: 'codex:never-seen' })).code, 'hub_import_not_pending');
+  assert.equal((await ask({ sessionId: 'not a session' })).code, 'hub_pilot_invalid_request');
+  assert.equal((await ask({ sessionId: WORK, quote: '  ' })).code, 'detached_settle_quote_required');
+  assert.equal((await ask({ sessionId: WORK, quote: 'say "no"' })).code, 'detached_settle_quote_invalid');
+  assert.equal((await ask({ sessionId: WORK, quoteDate: '2026-02-30' })).code, 'detached_settle_bad_date');
+  assert.equal(pendingOf(store)[1], old);
+  let replaced;
+  mode.projection = async () => {
+    store.resolveTransition(WORK, old, 'abort');
+    replaced = crypto.randomUUID();
+    store.beginTransition(WORK, 'import', replaced, COMPANY);
+    throw new HubRefusal('pilot_mode_off', 'pilot_mode_off');
+  };
+  assert.equal((await ask({ sessionId: WORK })).code, 'hub_identity_changed');
+  assert.equal(pendingOf(store)[1], replaced, 'the replacing import is untouched');
+  assert.deepEqual(settlements(store), []);
 });
 
 // Declared residual (supervisor decision 3): restoring any copy of this ledger with the same store ID, lost flag and

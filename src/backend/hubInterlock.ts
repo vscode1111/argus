@@ -854,6 +854,9 @@ export class HubInterlock {
   /** `authority`: an owner import's, required again when the Hub's reply is applied. */
   async decideTransition(started: ReturnType<HubInterlock['startTransition']>, expectedGeneration?: number, authority?: ImportAuthority) {
     const { identityKey, kind, company, transitionId, pending } = started;
+    // An owner import (A8-a): the same last check as reconcile before the Hub is asked. A loss, an owner exit or another
+    // ledger recorded after the compare-and-set (through another handle or another process) never reaches the Hub.
+    if (authority) this.store.checkImportBeforeHub(identityKey, transitionId, company, authority);
     let decision: HubDecision;
     try { decision = await this.hub.decide(transitionId, 'commit', expectedGeneration, { company, identityKey, kind }); } catch { return pending; }
     return this.applyDecision(identityKey, transitionId, decision, authority && { company, authority });
@@ -861,8 +864,9 @@ export class HubInterlock {
   /** `bound`: an owner import's retry, bound to the pending transition it proved and the authority it was read under. */
   async reconcile(identityKey: string, bound?: { transitionId: string; company: string; authority: ImportAuthority }): Promise<IdentityRecord> {
     // The last check before the Hub is asked: nothing written since the proof may have changed the authority or the row.
-    if (bound) this.store.checkImportBeforeHub(identityKey, bound.transitionId, bound.company, bound.authority);
-    const record = this.store.identity(identityKey);
+    // The request is built from the record that check read, never from a second read.
+    const record = bound ? this.store.checkImportBeforeHub(identityKey, bound.transitionId, bound.company, bound.authority)
+      : this.store.identity(identityKey);
     if (record?.state !== 'pending' || !record.transitionId) throw Error('hub_transition_not_pending');
     let decision: HubDecision;
     // An inspection that finds nothing is never an abort; only decide() resolves (design "Transition decisions").
