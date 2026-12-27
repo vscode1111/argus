@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'crypto';
+import type { ChildProcess } from 'child_process';
 import * as os from 'os';
 import * as path from 'path';
 import { performance } from 'perf_hooks';
@@ -94,6 +95,7 @@ export interface HubWriteGate {
   commit(kind: HubWriteKind, consume?: () => void, prepared?: PreparedWrite): void;
   /** Optional final check after all provider and receipt bookkeeping. */
   beforeNativeWrite?(): void;
+  observeProviderEnd?(proc: ChildProcess, proven: () => boolean): void;
   /** Correlated evidence that the native turn exists (a reply naming it). */
   admitted(nativeTurn?: string, liveProof?: () => boolean): void;
   /** Correlated evidence that the native turn ended. UI completion is not evidence. */
@@ -801,6 +803,9 @@ class ManagedStartGate implements HubWriteGate {
     this.phase = 'claimed';
     try { consume?.(); } catch (error) { this.revoke((error as Error).message || 'admission_refused'); throw error; }
   }
+  observeProviderEnd(proc: ChildProcess, proven: () => boolean): void {
+    this.interlock.store.observeProviderEnd(this.operationKey, proc, proven);
+  }
   admitted(nativeTurn?: string, liveProof?: () => boolean): void {
     if (this.phase !== 'claimed') return;
     // The process-backed Claude proof is used for the pilot's live-supervision exception.
@@ -817,13 +822,11 @@ class ManagedStartGate implements HubWriteGate {
   }
   ended(outcome: string, nativeTurn?: string): void {
     if (this.phase !== 'claimed' && this.phase !== 'admitted') return;
-    this.interlock.store.endSupervision(this.operationKey);
-    try {
-      const entry = this.interlock.store.markTerminal(this.operationKey, outcome, nativeTurn);
-      this.phase = 'closed';
+    this.phase = 'closed';
+    this.interlock.store.recordProviderResult(this.operationKey, outcome, nativeTurn, entry => {
       const turn = entry.nativeTurn ?? nativeTurn;
       this.interlock.report({ operationKey: this.operationKey, state: 'terminal', version: entry.version, outcome, ...(turn && { nativeTurn: turn }) });
-    } catch { /* held until a matched fact or owner recovery */ }
+    });
   }
   close(): void {
     if (this.phase !== 'authorized') return;
@@ -997,7 +1000,7 @@ export function routeHubSend(state: SessionState, input: TurnInput, options: Hub
 }
 
 // Claude has no native turn ID: the `result` that ends the user's turn on the same process is the
-// correlated evidence. A pipe error, a timeout or a kill leaves the operation dispatch-uncertain.
+// correlated evidence. The process close observer handles a missing result.
 const claudeTurns = new WeakMap<SessionState, { gate: HubWriteGate; proc: object }>();
 export function awaitClaudeTurnEnd(state: SessionState, proc: NonNullable<SessionState['currentProc']>, gate: HubWriteGate): void {
   if (!gate.operationKey) return;

@@ -224,6 +224,7 @@ export class HubAdapter {
       const { opKey } = record;
       const repair = record.state === 'acknowledged' && record.outcome === OWNER_LOST;
       if (opKey === exclude) continue;
+      if (store.providerEndPending(opKey)) throw new AdapterError('hub_dispatch_pending');
       if (record.state === 'admitted' && store.isSupervised(opKey)) {
         if (record.identityKey === target) throw new AdapterError('hub_dispatch_pending');
         continue;
@@ -234,6 +235,7 @@ export class HubAdapter {
       let disposition: HubDisposition;
       try { disposition = await withTimeout(hub.lookup(opKey), timeout); }
       catch { if (repair) continue; throw new AdapterError('hub_unavailable'); }
+      if (store.providerEndPending(opKey)) throw new AdapterError('hub_dispatch_pending');
       if (repair) {
         const context = store.legacyRecovery(opKey), { state, nativeTurn, outcome } = disposition;
         if (disposition.operationKey === opKey && state === 'terminal' && nativeTurn && outcome && (!record.nativeTurn || record.nativeTurn === nativeTurn)
@@ -273,7 +275,9 @@ export class HubAdapter {
         // A row finished locally as owner_lost may meet a Hub that already holds the real terminal fact for that turn.
         const lostAgreed = current.state === 'terminal' && current.outcome === OWNER_LOST && state === 'terminal'
           && (!nativeTurn || !!outcome) && (!current.nativeTurn || current.nativeTurn === nativeTurn);
-        let recovered = lostAgreed && nativeTurn && outcome ? { nativeTurn, outcome } : undefined;
+        const context = current.outcome === OWNER_LOST ? store.legacyRecovery(opKey) : undefined;
+        const claudeOutcome = !context && !nativeTurn && !current.nativeTurn && current.identityKey.startsWith('claude:');
+        let recovered = lostAgreed && outcome && (nativeTurn || claudeOutcome) ? { nativeTurn, outcome } : undefined;
         if (state === 'terminal' && !lostAgreed
           && (current.state !== 'terminal' || current.nativeTurn !== nativeTurn || current.outcome !== outcome)) {
           throw new AdapterError('hub_dispatch_pending');
@@ -288,7 +292,6 @@ export class HubAdapter {
         }
         // The detached ledger keeps the lost send open and fences its worker; a proven native turn settles it too.
         // Without a native turn the write is unproven and the fence stays (receipt dispatch-unknown).
-        const context = current.outcome === OWNER_LOST ? store.legacyRecovery(opKey) : undefined;
         if (context) {
           const settled = recovered ? receiptOfDisposition(context.operationId, { state, ...recovered })
             : receiptOf(context.operationId, current);
@@ -438,6 +441,7 @@ export class HubAdapter {
         revoke(code);
         refuse(code);
       },
+      observeProviderEnd: (proc, proven) => store.observeProviderEnd(opKey, proc, proven),
       admitted: nativeTurn => {
         if (!claimed) return;
         store.markAdmitted(opKey, nativeTurn);
@@ -446,9 +450,8 @@ export class HubAdapter {
       },
       ended: (outcome, nativeTurn) => {
         if (!claimed) return;
-        store.endSupervision(opKey);
-        store.markTerminal(opKey, outcome, nativeTurn);
-        this.fact({ operationKey: opKey, state: 'terminal', nativeTurn, outcome });
+        store.recordProviderResult(opKey, outcome, nativeTurn, () =>
+          this.fact({ operationKey: opKey, state: 'terminal', nativeTurn, outcome }));
       },
       close: () => {},
     };

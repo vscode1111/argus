@@ -8,9 +8,10 @@ import { noteCliLaunch } from '../cliLaunchCount';
 import { readServerVersion } from '../version';
 import { agentEnvironment } from '../agentEnvironment';
 import type { SessionState } from '../sessionState';
+import type { HubWriteGate } from '../hubInterlock';
 import { providerCommand, providerNetworkEnvironment, vpnMode } from '../providerVpn';
 import type { ProviderVpnMode } from '../../shared/providerVpn';
-import type { SupervisorEvidence } from '../supervisorEvidence';
+import { providerEndProven, recordTrustedProviderLaunch, SupervisorEvidence } from '../supervisorEvidence';
 import { DurableSupervisorEvidence } from '../durableSupervisorEvidence';
 import type { SuperOwner, SuperOwnership } from '../superOwnership';
 import type { AgentSession } from './types';
@@ -49,6 +50,11 @@ export class AppServerRpc {
   onFailure: (error: Error) => void = () => {};
   get pid(): number | undefined { return this.proc?.pid; }
   launchMode?: ProviderVpnMode;
+
+  observeProviderEnd(gate: HubWriteGate): void {
+    const proc = this.proc;
+    if (proc) gate.observeProviderEnd?.(proc, () => providerEndProven(proc, this.ownership?.evidence));
+  }
 
   constructor(private readonly binary = resolveCodexBinary(), private readonly args = ['app-server'],
     private readonly agent?: Pick<SessionState, 'agentToken' | 'agentScopeToken' | 'daemonPort' | 'sessionId'>,
@@ -90,8 +96,10 @@ export class AppServerRpc {
     const options = { windowsHide: true, shell: supervisor !== undefined ? false : command.shell, env: providerNetworkEnvironment(mode, env) };
     this.proc = this.ownership
       ? this.ownership.evidence.spawn(supervisor!, command.binary, command.args, options)
-      : spawn(supervisor ?? command.binary, supervisor !== undefined ? [command.binary, ...command.args] : command.args,
-        { ...options, stdio: ['pipe', 'pipe', 'pipe'] });
+      : supervisor !== undefined
+        ? SupervisorEvidence.spawnOrdinary(supervisor, [command.binary, ...command.args], options)
+        : spawn(command.binary, command.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] });
+    if (supervisor !== undefined) recordTrustedProviderLaunch(this.proc, command.binary);
     if (this.proc.pid) noteCliLaunch('codex');
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk: string) => {
@@ -110,7 +118,7 @@ export class AppServerRpc {
     // Never relay raw stderr: runtimes may include private configuration in diagnostics.
     this.proc.stderr.resume();
     this.proc.on('error', () => this.fail(new Error(mode !== 'normal' ? 'Cannot start Codex through the protected route launcher.' : 'Cannot start Codex. Install its CLI or set ARGUS_CODEX_BIN on the server.')));
-    this.proc.on('exit', () => this.fail(new Error(mode !== 'normal' ? 'The protected Codex process exited. Check the selected route and retry.' : 'Provider process exited. Reopen the conversation before retrying.')));
+    this.proc.on('close', () => this.fail(new Error(mode !== 'normal' ? 'The protected Codex process exited. Check the selected route and retry.' : 'Provider process exited. Reopen the conversation before retrying.')));
     await this.request('initialize', { clientInfo: { name: 'argus', version: readServerVersion() || '0.0.0' } });
     this.write({ method: 'initialized' });
   }
@@ -181,7 +189,7 @@ export class AppServerRpc {
     this.closed = true;
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('Provider connection closed')); }
     this.pending.clear();
-    if (this.proc) {
+    if (this.proc && this.proc.exitCode == null && this.proc.signalCode == null) {
       if (graceful) this.proc.stdin.end();
       else if (nonBlocking && process.platform === 'win32' && this.proc.pid)
         execFile('taskkill', ['/T', '/F', '/PID', String(this.proc.pid)], { windowsHide: true }, () => {});

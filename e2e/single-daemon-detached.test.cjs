@@ -472,6 +472,36 @@ function fixtureVault(f, location = path.join(f.root, 'private-vault.cjs')) {
   return location;
 }
 
+test('SP-F2 delayed config verification refreshes the configured Vault proof once', async t => {
+  const f = await fixture(t);
+  const key = randomBytes(32).toString('hex');
+  const marker = path.join(f.root, 'vault-probes');
+  const hold = path.join(f.root, 'hold-vault-settings');
+  fs.writeFileSync(hold, '');
+  const vault = fixtureVault(f);
+  fs.appendFileSync(vault, `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'probe\\n');`);
+  f.settings({ hubVaultLib: vault });
+  const preload = path.join(f.root, 'hold-settings.cjs');
+  fs.writeFileSync(preload, `
+    const fs = require('node:fs');
+    const read = fs.readFileSync;
+    fs.readFileSync = (file, ...args) => {
+      if (file === process.env.ARGUS_CONFIG && fs.existsSync(${JSON.stringify(hold)}))
+        throw Object.assign(Error('fixture settings busy'), { code: 'EBUSY' });
+      return read(file, ...args);
+    };
+  `);
+  const child = f.launch({ ARGUS_S3A_OWNER_KEY: key,
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, `--require="${preload.replaceAll('\\', '/')}"`].filter(Boolean).join(' ') });
+  await f.health(child.pid);
+  assert.equal(fs.existsSync(marker), false);
+  fs.unlinkSync(hold);
+  await ownerCommand(f, key, 'status');
+  try { await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true); }
+  catch (error) { t.diagnostic(child.diagnostics); throw error; }
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'probe\n');
+});
+
 test('personal config supplies a usable Hub vault module and owner status', async t => {
   const f = await fixture(t);
   f.settings({ hubVaultLib: fixtureVault(f) });

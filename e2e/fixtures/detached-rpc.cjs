@@ -43,6 +43,12 @@ const settlementProbe = setInterval(() => {
 }, 20);
 settlementProbe.unref();
 AppServerRpc.prototype.request = async function(method, params, before, after, proof) {
+  if (method === 'turn/start' && params.input?.some(part => part.text?.endsWith('Hold write reply'))) {
+    const timer = global.setTimeout;
+    global.setTimeout = (callback, ms, ...args) => timer(callback, ms === 30000 ? 60 : ms, ...args);
+    try { return request.call(this, method, params, before, after, proof); }
+    finally { global.setTimeout = timer; }
+  }
   if (method === 'turn/start' && setting('settlement-idle')) settlementRpcs.set(params.threadId, this);
   if (method === 'thread/read' && settlementRpcs.get(params.threadId) === this && setting('settlement-idle')) {
     fs.writeFileSync(file('settlement-read'), '');

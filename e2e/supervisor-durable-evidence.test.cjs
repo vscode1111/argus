@@ -8,8 +8,11 @@ const { DatabaseSync } = require('node:sqlite');
 
 test('surviving observer persists evidence for the exact launch across restart', { skip: process.platform !== 'win32', timeout: 60000 }, async t => {
   const repo = path.resolve(__dirname, '..');
-  fs.mkdirSync(path.join(repo, 'tmp'), { recursive: true });
-  const dir = fs.mkdtempSync(path.join(repo, 'tmp', 'durable-proof-'));
+  const { tmpdir, userInfo } = require('node:os');
+  const home = fs.realpathSync.native(userInfo().homedir);
+  assert.equal(home, fs.realpathSync.native(tmpdir()));
+  assert.equal(home, fs.realpathSync.native(process.env.ARGUS_TEST_RUNTIME_HOME));
+  const dir = fs.mkdtempSync(path.join(home, 'durable-proof-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const run = (cmd, args, options = {}) => spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, ...options });
   const compiled = path.join(dir, 'out');
@@ -47,6 +50,33 @@ test('surviving observer persists evidence for the exact launch across restart',
     const result = run(process.execPath, ['-e', 'process.stdout.write(String(require(process.argv[1]).verifyDurableLaunch(process.argv[2], JSON.parse(process.argv[3]))))', modulePath, file, JSON.stringify(launch)]);
     assert.equal(result.status, 0, result.stderr); return result.stdout;
   };
+  await t.test('process end proves only the exact durable child with a live sibling', async t => {
+    const { DurableSupervisorEvidence } = require(path.join(compiled, 'backend/durableSupervisorEvidence.js'));
+    const evidence = new DurableSupervisorEvidence(file, owner);
+    const sibling = evidence.spawn(helper, process.execPath, ['-e', 'console.log("ready"); process.stdin.resume()']);
+    const siblingClosed = new Promise(resolve => sibling.once('close', resolve));
+    t.after(async () => { sibling.stdin.end(); await siblingClosed; });
+    let output = '';
+    sibling.stdout.on('data', chunk => { output += chunk; });
+    sibling.stderr.resume();
+    await wait(() => output.includes('ready'), () => 'durable sibling did not start');
+    const child = evidence.spawn(helper, process.execPath, ['-e', 'process.stdin.resume()']);
+    const childClosed = new Promise(resolve => child.once('close', resolve));
+    t.after(async () => { child.stdin.end(); await childClosed; });
+    child.stdout.resume(); child.stderr.resume();
+    assert.equal(evidence.provesProcessEnd(child), false);
+    child.stdin.end();
+    assert.equal(await childClosed, 0);
+    assert.equal(sibling.exitCode, null);
+    assert.equal(sibling.signalCode, null);
+    assert.equal(evidence.provesProcessEnd(child), true);
+    assert.equal(evidence.provesProcessEnd(sibling), false);
+    assert.equal(evidence.provesProcessEnd({ pid: child.pid }), false);
+    const db = new DatabaseSync(file);
+    db.prepare("UPDATE supervisor_durable_launch SET evidence=? WHERE state='complete'").run(Buffer.from('conflicting evidence'));
+    db.close();
+    assert.equal(evidence.provesProcessEnd(child), false);
+  });
   await t.test('observer preserves the helper exit status', async () => {
     const reservation = reserveDurableLaunch(file, owner, 'exit-status');
     const backend = fork(path.join(__dirname, 'fixtures/durable-owner-backend.cjs'), [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true });

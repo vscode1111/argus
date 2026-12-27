@@ -13,6 +13,8 @@ function migrateConfig(): void {
 }
 
 export interface ArgusConfig {
+  /** Owner settings only. Exact absolute paths trusted for supervised journal recovery. */
+  trustedProviderBinaries?: string[];
   /** Personal config only. An absent value leaves existing graph startup unchanged. */
   detachedMode?: boolean;
   /** Personal config only. Absolute directory containing Workday Hub discovery. */
@@ -187,7 +189,7 @@ export function selectHubVaultLib(config?: ArgusConfig): HubVaultSelection {
 }
 
 export function startHubVaultProbe(): void {
-  if (vaultProbeStarted) return;
+  if (vaultProbeStarted || selectHubVaultLib().source === 'default') return;
   vaultProbeStarted = true;
   void refreshHubVaultProof();
 }
@@ -211,7 +213,7 @@ export function hubDiagnostics() {
 }
 
 export function publicSettings(config: ArgusConfig) {
-  const { hubData, hubVaultLib, ...settings } = config;
+  const { hubData, hubVaultLib, trustedProviderBinaries, ...settings } = config;
   return settings;
 }
 

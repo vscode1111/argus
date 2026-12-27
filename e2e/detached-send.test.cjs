@@ -3,13 +3,13 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const { createHash, randomUUID, randomBytes } = require('node:crypto');
-const { execFile, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const { homedir } = require('node:os');
 const { privateQuestionServer } = require('./fixtures/private-question-server.cjs');
 const { WebSocket } = require('ws');
 
-async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot, pilotOwnerKey, company, daemon = false) {
+async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = false, parentProviderId = 'claude', shadow, pilot, pilotOwnerKey, company, daemon = false, settings) {
   const server = await privateQuestionServer({
     providerPreload: path.join(__dirname, 'fixtures/delivery-spawn.cjs'),
     serverPreload: path.join(__dirname, shadow ? 'fixtures/detached-shadow.cjs' : 'fixtures/detached-rpc.cjs'),
@@ -19,6 +19,7 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
     captureIdentity: true,
     detachedOwner,
     daemon,
+    settings,
     managedApprovals,
     queueLimits,
     entryGraceMs: 30000,
@@ -55,7 +56,7 @@ async function fixture(t, detachedOwner = true, queueLimits, managedApprovals = 
     assert.equal((await request(socket, { type: 'linkAgents', ...bindingScope, key, child: null,
       parent: parentId, parentProviderId, expectedRevision: revision || 1, worker: specification })).pending, true);
     socket.send({ type: 'send', text: 'Prepare inventory', ...(pilot && { mode: specification.mode }) });
-    const id = (await socket.wait(f => f.type === 'agentRegistration' && f.ok)).sessionId;
+    const id = (await socket.wait(f => f.type === 'agentRegistration' && f.ok, daemon ? 8000 : undefined)).sessionId;
     await socket.wait(f => f.type === 'done');
     return id;
   }
@@ -139,7 +140,7 @@ async function pilotFixture(t, options = {}) {
   t.after(async () => { await daemon?.close(); fs.rmSync(data, { recursive: true, force: true }); });
   const key = randomBytes(32);
   const provider = options.provider ?? 'codex';
-  const setup = await fixture(t, true, undefined, false, provider, { key, data }, true, options.pilotOwnerKey);
+  const setup = await fixture(t, true, undefined, false, provider, { key, data }, true, options.pilotOwnerKey, undefined, options.daemon, options.settings);
   const { server, owner, operation, request, parent, registerWorker, worker } = setup;
   const { company, goal } = operation;
   const scopeToken = server.spawns.find(f => f.type === 'identity' && f.id === owner).scopeToken;
@@ -226,6 +227,334 @@ function pilotWire(server, fields) {
     });
   });
 }
+
+let fixtureSupervisor;
+function providerEndSupervisor() {
+  if (fixtureSupervisor) return fixtureSupervisor;
+  const { userInfo, tmpdir } = require('node:os');
+  const home = fs.realpathSync.native(userInfo().homedir);
+  assert.equal(home, fs.realpathSync.native(tmpdir()), 'supervisor build requires the guarded disposable home');
+  assert.equal(home, fs.realpathSync.native(process.env.ARGUS_TEST_RUNTIME_HOME));
+  const helper = path.join(home, 'fixture-provider-supervisor.exe');
+  execFileSync('gcc', ['-O2', '-municode', path.join(__dirname, '../src/backend/native/argus-supervisor.c'), '-o', helper],
+    { windowsHide: true });
+  return fixtureSupervisor = helper;
+}
+
+async function providerEndPilot(t, provider = 'codex', direct = true, forwarding, { pipe, barrier, trusted = !forwarding } = {}) {
+  const ownerKey = randomBytes(32).toString('hex');
+  const names = ['ARGUS_TEST_DIRECT_CLAUDE', 'ARGUS_CODEX_BIN', 'ARGUS_TEST_FORWARDING_PROVIDER', 'ARGUS_TEST_FORWARD_PIPE', 'ARGUS_TEST_FORWARD_BARRIER', 'ARGUS_CODEX_SUPERVISOR', 'ARGUS_CLAUDE_SUPERVISOR'];
+  const previous = names.map(name => [name, process.env[name]]);
+  if (direct) process.env.ARGUS_TEST_DIRECT_CLAUDE = '1';
+  if (direct && (!forwarding || pipe) && process.platform === 'win32') {
+    process.env.ARGUS_CODEX_SUPERVISOR = process.env.ARGUS_CLAUDE_SUPERVISOR = providerEndSupervisor();
+    process.env.ARGUS_CODEX_BIN = process.execPath;
+  }
+  if (forwarding) Object.assign(process.env, { ARGUS_CODEX_BIN: process.execPath, ARGUS_TEST_FORWARDING_PROVIDER: forwarding });
+  if (pipe) Object.assign(process.env, { ARGUS_TEST_FORWARD_PIPE: pipe, ARGUS_TEST_FORWARD_BARRIER: barrier });
+  let pilot;
+  try { pilot = await pilotFixture(t, { provider, pilotOwnerKey: ownerKey, daemon: true,
+    settings: trusted ? { trustedProviderBinaries: [process.execPath] } : undefined }); }
+  finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+  pilot.enterHubPilot();
+  const bindings = [pilot.projection.super, ...pilot.projection.teams[0].bindings];
+  for (const binding of bindings) pilot.adopt(binding);
+  pilot.store.setCompanyMode(pilot.company, 'hub', 1);
+  const command = (action, fields = {}) => pilotWire(pilot.server, { action, ownerKey, ...fields });
+  return { ...pilot, bindings, command, ownerKey };
+}
+
+function providerExited(pid) {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { if (error.code === 'ESRCH') return true; throw error; }
+}
+
+async function providerAdmission(pilot, offset) {
+  await until(() => pilot.server.spawns.slice(offset).some(event => event.type === 'shadowReply' && event.method === 'admit'));
+  return pilot.server.spawns.slice(offset).find(event => event.type === 'shadowReply' && event.method === 'admit').args.operationKey;
+}
+
+async function providerStart(server, offset, claude, sessionId) {
+  let frame;
+  await until(() => frame = server.spawns.slice(offset).find(event =>
+    event.type === (claude ? 'nativeClaudeStart' : 'nativeStart') && (!sessionId || event.sessionId === sessionId)));
+  if (!frame.pidFile) return frame;
+  await until(() => fs.existsSync(frame.pidFile) && fs.statSync(frame.pidFile).size > 0);
+  const pid = Number(fs.readFileSync(frame.pidFile, 'utf8'));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== frame.pid, 'recorded the fixture provider, distinct from its supervisor');
+  return { ...frame, pid };
+}
+
+const supervisedPilotBuild = { ...pilotBuild, skip: pilotBuild.skip || (process.platform !== 'win32' && 'Requires the Windows supervisor') };
+
+test('SP-F2 correction executable launcher cannot release a running descendant', pilotBuild, async t => {
+  const trace = path.join(require('node:os').tmpdir(), 'provider-heartbeat-' + randomUUID());
+  const pilot = await providerEndPilot(t, 'codex', true, trace);
+  const { server, store, operation, control, command } = pilot;
+  const old = server.spawns.filter(event => event.type === 'nativeStart' && event.sessionId === operation.sessionId).at(-1);
+  assert.ok(old?.pid);
+  process.kill(old.pid);
+  await until(() => providerExited(old.pid));
+  fs.writeFileSync(trace + '.ready', '');
+  const offset = server.spawns.length;
+  try {
+    await control('send', 'worker', 'forwarded-inventory', 'Hold inventory');
+    const key = await providerAdmission(pilot, offset);
+    const { launcher, worker } = JSON.parse(fs.readFileSync(trace + '.pids', 'utf8'));
+    await until(() => providerExited(launcher) && store.journal(key)?.outcome);
+    assert.equal((await command('freeze')).ok, true);
+    const before = fs.statSync(trace).size;
+    const released = await command('release', { sessionId: operation.sessionId });
+    assert.equal(providerExited(worker), false);
+    await until(() => fs.statSync(trace).size > before);
+    assert.equal(released.code, 'hub_transition_outstanding', JSON.stringify({ ok: released.ok, code: released.code }));
+    assert.equal(store.journal(key).outcome, 'provider_launcher_exit_unverified');
+  } finally {
+    if (fs.existsSync(trace + '.pids')) {
+      const { worker } = JSON.parse(fs.readFileSync(trace + '.pids', 'utf8'));
+      await until(() => fs.existsSync(trace + '.finished') && providerExited(worker), 8000);
+    }
+  }
+});
+
+for (const detached of [false, true]) test(
+  'SP-F2 supervised forwarding fences an independent ' + (detached ? 'detached' : 'ordinary') + ' worker',
+  supervisedPilotBuild, async t => {
+    const trace = path.join(require('node:os').tmpdir(), 'outside-job-' + randomUUID());
+    const pipe = '\\\\.\\pipe\\argus-test-' + randomUUID();
+    const barrier = 'Outside job ' + randomUUID();
+    const workers = [];
+    const bridge = require('node:net').createServer(socket => {
+      // A history or setup RPC can open its own launcher. Keep its replies off the turn's pipe.
+      const heartbeat = trace + '-worker-' + workers.length;
+      const worker = spawn(process.execPath, [path.join(__dirname, 'fixtures/delivery-provider.cjs'), 'rpc'], {
+        detached, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+        env: { ...process.env, ARGUS_TEST_FORWARD_HEARTBEAT: heartbeat, ARGUS_TEST_FORWARD_BARRIER: barrier },
+      });
+      const closed = new Promise(resolve => worker.once('close', resolve));
+      workers.push({ worker, socket, heartbeat, closed });
+      socket.pipe(worker.stdin, { end: false });
+      worker.stdout.pipe(socket);
+      socket.on('error', () => {});
+    });
+    t.after(async () => {
+      for (const { worker, socket } of workers) {
+        socket.destroy();
+        if (worker.exitCode === null && worker.signalCode === null) worker.kill();
+      }
+      await Promise.all(workers.map(({ closed }) => closed));
+      await new Promise(resolve => bridge.close(resolve));
+    });
+    await new Promise((resolve, reject) => bridge.once('error', reject).listen(pipe, resolve));
+    const pilot = await providerEndPilot(t, 'codex', true, trace, { pipe, barrier });
+    const { server, store, owner, operation, control, command } = pilot;
+    let parent;
+    const session = detached ? operation.sessionId : owner;
+    if (detached) {
+      const original = await providerStart(server, 0, false, session);
+      process.kill(original.pid);
+      await until(() => providerExited(original.pid));
+    } else {
+      await server.restart();
+    }
+    fs.writeFileSync(trace + '.ready', '');
+    const offset = server.spawns.length;
+    if (detached) assert.equal((await control('send', 'worker', 'outside-job', barrier)).receipt?.status, 'admitted');
+    else {
+      parent = await server.connect(server.dir, owner);
+      parent.send({ type: 'resumeSession', id: owner });
+      await parent.wait(frame => frame.type === 'sessionLoaded');
+      parent.send({ type: 'send', text: barrier, mode: 'edit' });
+    }
+    const fromSend = () => server.spawns.slice(offset).find(event => event.type === 'forwardingTurn' && 'codex:' + event.thread === session);
+    await until(() => fromSend(), 10000).catch(error => {
+      assert.fail(JSON.stringify({ message: error.message,
+        events: server.spawns.slice(offset).map(({ type, method, thread }) => ({ type, method, thread })),
+        frames: parent?.frames.map(({ type, text, reason, error }) => ({ type, text, reason, error })) }));
+    });
+    const holding = () => workers.find(({ heartbeat }) => fs.existsSync(heartbeat));
+    await until(() => holding() && providerExited(fromSend().pid), 10000);
+    const { worker, heartbeat, closed } = holding();
+    const admission = () => server.spawns.slice(offset).find(event => event.type === 'shadowReply' && event.method === 'admit'
+      && store.journal(event.args.operationKey)?.identityKey === session && store.journal(event.args.operationKey)?.outcome);
+    await until(() => admission(), 10000);
+    const key = admission().args.operationKey;
+    assert.equal((await command('freeze')).ok, true);
+    for (let attempt = 0; attempt < 2; ++attempt) {
+      const before = fs.statSync(heartbeat).size;
+      const release = await command('release', { sessionId: session });
+      assert.equal(providerExited(worker.pid), false);
+      await until(() => fs.statSync(heartbeat).size > before);
+      assert.equal(release.code, 'hub_transition_outstanding');
+      assert.equal(store.journal(key).state, 'admitted');
+      assert.equal(store.journal(key).outcome, 'provider_launcher_exit_unverified');
+    }
+    fs.writeFileSync(heartbeat + '.stop', '');
+    await closed;
+    assert.ok(fs.existsSync(heartbeat + '.finished'));
+  });
+
+for (const provider of ['codex', 'claude']) test('SP-F2 unlisted supervised ' + provider + ' death stays fenced',
+  supervisedPilotBuild, async t => {
+    const pilot = await providerEndPilot(t, provider, true, undefined, { trusted: false });
+    const { server, store, parent, owner, operation, control, command } = pilot;
+    const offset = server.spawns.length;
+    if (provider === 'claude') parent.send({ type: 'send', text: 'Hold inventory', mode: 'edit' });
+    else assert.equal((await control('send', 'worker', 'unlisted-direct', 'Hold inventory')).receipt?.status, 'admitted');
+    const key = await providerAdmission(pilot, offset);
+    const native = await providerStart(server, offset, provider === 'claude');
+    process.kill(native.pid);
+    await until(() => store.journal(key)?.outcome);
+    assert.equal(store.journal(key).outcome, 'provider_launcher_exit_unverified');
+    assert.equal(store.journal(key).state, 'admitted');
+    assert.equal((await command('freeze')).ok, true);
+    assert.equal((await command('release', { sessionId: provider === 'claude' ? owner : operation.sessionId })).code, 'hub_transition_outstanding');
+  });
+
+for (const receivedResult of [false, true]) test(
+  `SP-F2 correction retries terminal persistence after ${receivedResult ? 'result then close' : 'observed close'}`, supervisedPilotBuild, async t => {
+    const pilot = await providerEndPilot(t, 'claude');
+    const { server, store, parent, control, operations, company, owner } = pilot;
+    const execute = sql => {
+      const db = new (require('node:sqlite').DatabaseSync)(store.file);
+      try { db.exec('PRAGMA busy_timeout=5000'); db.exec(sql); }
+      finally { db.close(); }
+    };
+    execute(`
+      CREATE TRIGGER fixture_terminal_busy BEFORE UPDATE OF state ON hub_dispatch_journal
+      WHEN NEW.state='terminal' BEGIN SELECT RAISE(ABORT, 'fixture terminal write failed'); END`);
+    parent.frames.length = 0;
+    const offset = server.spawns.length;
+    parent.send({ type: 'send', text: receivedResult ? 'Finish inventory before close' : 'Hold inventory', mode: 'edit' });
+    const key = await providerAdmission(pilot, offset);
+    await until(() => store.journal(key)?.state === 'admitted');
+    const native = await providerStart(server, offset, true, owner);
+    if (!receivedResult) process.kill(native.pid);
+    await parent.wait(frame => frame.type === 'done');
+    assert.equal(store.journal(key).state, 'admitted');
+    if (!receivedResult) {
+      assert.notEqual((await control('send', 'review', 'during-journal-failure')).exit, 0);
+    }
+    execute('DROP TRIGGER fixture_terminal_busy');
+    await until(() => providerExited(native.pid) && ['terminal', 'acknowledged'].includes(store.journal(key)?.state));
+    const next = await control('send', 'review', 'after-journal-failure');
+    assert.equal(next.receipt?.status, 'admitted', JSON.stringify(next));
+    const outcome = receivedResult ? 'success' : 'owner_lost';
+    assert.equal(store.journal(key).outcome, outcome);
+    assert.equal(operations.lookup(company, key).outcome, outcome);
+  });
+
+for (const provider of ['claude', 'codex']) test(
+  `SP-F2 correction adopts the matching late ${provider} Hub outcome`, supervisedPilotBuild, async t => {
+    const pilot = await providerEndPilot(t, provider);
+    const { server, store, command, parent, control, operations, company, owner, operation } = pilot;
+    const offset = server.spawns.length;
+    if (provider === 'claude') parent.send({ type: 'send', text: 'Hold inventory', mode: 'edit' });
+    else assert.equal((await control('send', 'worker', 'late-hub-fact', 'Hold inventory')).receipt?.status, 'admitted');
+    const key = await providerAdmission(pilot, offset);
+    await until(() => store.journal(key)?.state === 'admitted' && operations.lookup(company, key).state === 'admitted');
+    const native = await providerStart(server, offset, provider === 'claude');
+    process.kill(native.pid);
+    await until(() => store.journal(key)?.outcome === 'owner_lost');
+    const row = store.journal(key);
+    operations.report({ operationKey: key, company, state: 'terminal', version: row.version + 1,
+      nativeTurn: row.nativeTurn, outcome: 'success' });
+    assert.equal((await command('freeze')).ok, true);
+    assert.equal((await command('release', { sessionId: provider === 'claude' ? owner : operation.sessionId })).ok, true);
+    assert.equal(store.journal(key).state, 'acknowledged');
+    assert.equal(store.journal(key).outcome, 'success');
+    assert.equal(operations.lookup(company, key).outcome, 'success');
+  });
+
+for (const scenario of ['Codex exit', 'Claude close', 'Claude stop fallback', 'launcher close', 'timeout', 'unusable reply', 'result then exit']) {
+  test(`SP-F2 ${scenario} leaves the company able to send and release`, pilotBuild, async t => {
+    const launcher = scenario === 'launcher close';
+    if (process.platform !== 'win32' && (launcher || ['Codex exit', 'Claude close', 'result then exit'].includes(scenario))) {
+      return t.skip('Tests Windows provider supervision');
+    }
+    const claude = launcher || scenario.startsWith('Claude');
+    const pilot = await providerEndPilot(t, claude ? 'claude' : 'codex', !launcher);
+    const { server, store, control, command, parent, bindings, request } = pilot;
+    const text = scenario === 'timeout' ? 'Hold write reply' : scenario === 'unusable reply' ? 'Unusable write reply'
+      : scenario === 'result then exit' ? 'Complete then disconnect' : 'Hold inventory';
+    const start = server.spawns.length;
+    const sending = claude
+      ? Promise.resolve(parent.send({ type: 'send', text, mode: 'edit' }))
+      : control('send', 'worker', 'observed-end', text);
+    await until(() => server.spawns.slice(start).some(event => event.type === 'shadowReply' && event.method === 'admit'));
+    const admission = server.spawns.slice(start).find(event => event.type === 'shadowReply' && event.method === 'admit');
+    const key = admission.args.operationKey;
+    await sending;
+    if (scenario === 'Codex exit' || claude) {
+      await until(() => store.journal(key)?.state === 'admitted');
+      const native = await providerStart(server, start, claude);
+      if (scenario === 'Claude stop fallback') {
+        assert.equal((await request(parent, { type: 'stop' })).type, 'sessionStopAccepted');
+      } else process.kill(native.pid);
+    }
+    // Forced retirement can kill the supervisor before its job-empty proof arrives.
+    if (launcher || ['Claude stop fallback', 'timeout', 'unusable reply'].includes(scenario)) {
+      await until(() => store.journal(key)?.outcome === 'provider_launcher_exit_unverified', 8000);
+      assert.equal(store.journal(key).state, ['timeout', 'unusable reply'].includes(scenario) ? 'intent' : 'admitted');
+      assert.notEqual((await control('send', 'review', 'while-launcher-unverified')).exit, 0);
+      assert.equal((await command('settle-journal', { operationId: key, quote: 'Confirmed the old inventory process ended.',
+        quoteDate: '2026-12-21' })).ok, true);
+      assert.equal((await command('freeze')).ok, true);
+      assert.equal((await command('hub')).ok, true, 'frozen reconciliation needs no fresh send');
+    }
+    if (scenario === 'result then exit') {
+      const native = await providerStart(server, start, false);
+      await until(() => {
+        try { process.kill(native.pid, 0); return false; }
+        catch (error) { if (error.code === 'ESRCH') return true; throw error; }
+      });
+    }
+    await until(() => ['terminal', 'acknowledged'].includes(store.journal(key)?.state), 8000);
+    assert.equal(store.journal(key).outcome, scenario === 'result then exit' ? 'success' : 'owner_lost');
+    const next = await control('send', 'review', 'after-observed-end');
+    assert.equal(next.receipt?.status, 'admitted', JSON.stringify(next));
+    await until(() => !store.outstandingOperations(pilot.company).length);
+    assert.equal((await command('freeze')).ok, true);
+    for (const binding of bindings) assert.equal((await command('release', { sessionId: binding.sessionId })).ok, true);
+    assert.equal((await command('legacy')).ok, true);
+  });
+}
+
+test('SP-F2 owner settles only the named journal row and refuses a live provider', pilotBuild, async t => {
+  const { server, control, store, command, bindings, ownerKey } = await providerEndPilot(t);
+  const start = server.spawns.length;
+  assert.equal((await control('send', 'worker', 'live-end', 'Hold inventory')).receipt?.status, 'admitted');
+  const live = server.spawns.slice(start).find(event => event.type === 'shadowReply' && event.method === 'admit').args.operationKey;
+  const stale = 'op:stale-inventory';
+  store.reserve(stale, bindings.find(binding => binding.node.role === 'review').sessionId, 'fixture', { pid: process.pid, instance: 'fixture' });
+  store.claimIntent(stale, () => undefined);
+  const quote = 'Close the inventory operation after verifying the old process.';
+  const settle = (operationId, fields = {}) => command('settle-journal', { operationId, quote, quoteDate: '2026-12-21', ...fields });
+  assert.equal((await settle(live)).code, 'hub_journal_provider_alive');
+  assert.equal((await settle(stale, { ownerKey: undefined })).code, 'hub_pilot_owner_required');
+  const cli = spawn(process.execPath, [path.join(__dirname, '../scripts/hub-pilot.js'),
+    'settle-journal', stale, '--quote', quote, '--quote-date', '2026-12-21'],
+  { env: { ...process.env, ARGUS_DAEMON_FILE: path.join(server.dir, 'daemon.json') }, windowsHide: true });
+  let stdout = '', stderr = '';
+  cli.stdout.on('data', chunk => { stdout += chunk; });
+  cli.stderr.on('data', chunk => { stderr += chunk; });
+  cli.stdin.end(ownerKey + '\n');
+  assert.equal(await new Promise(resolve => cli.once('close', resolve)), 0, stderr);
+  assert.equal(JSON.parse(stdout).ok, true);
+  assert.equal(store.journal(stale).outcome, 'owner_lost');
+  assert.equal(store.journal(live).state, 'admitted');
+  assert.equal((await settle(stale)).ok, false);
+  const db = new (require('node:sqlite').DatabaseSync)(store.file, { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare('SELECT op_key, previous_status, native_turn, quote, quote_date FROM hub_owner_settlement')
+      .all().map(row => ({ ...row })), [{ op_key: stale, previous_status: 'intent', native_turn: null, quote, quote_date: '2026-12-21' }]);
+  } finally { db.close(); }
+});
 
 test('S3a cutover status works with both switches off and reports the latched shadow value', async t => {
   const ownerKey = randomBytes(32).toString('hex');
@@ -2128,8 +2457,8 @@ test('A10 a managed observer keeps MCP responses named like commands and still g
   assertProjected('active snapshot', late.frames, live);
 });
 
-async function until(predicate) {
-  const end = Date.now() + 5000;
+async function until(predicate, timeout = 5000) {
+  const end = Date.now() + timeout;
   while (!await predicate()) {
     assert.ok(Date.now() < end, 'fixture reached the expected boundary');
     await sleep(10);

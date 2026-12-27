@@ -10,7 +10,7 @@ async function privateQuestionServer(options = {}) {
   const root = path.resolve(__dirname, '../..'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-wire-'));
   const discovery = path.join(dir, 'daemon.json'), config = path.join(dir, 'settings.json');
   fs.writeFileSync(config, JSON.stringify({ defaultProvider: 'claude', watchdogEnabled: false, errorRetryEnabled: false,
-    ...(options.pilot && { hubInterlock: true }),
+    ...(options.pilot && { hubInterlock: true }), ...options.settings,
     ...(options.shadow && !options.shadow.off && { hubShadow: true }) }));
   const env = { ...process.env, ARGUS_CONFIG: config, ARGUS_AUTH_FILE: path.join(dir, 'auth.json'),
     ARGUS_STATS_FILE: path.join(dir, 'stats.jsonl'), ARGUS_STATS_DB: path.join(dir, 'stats.sqlite'), ARGUS_GRAPH_DB: options.graphFile || path.join(dir, 'graph.sqlite'), ARGUS_TEST_RUNTIME_HOME: dir,

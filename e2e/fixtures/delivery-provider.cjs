@@ -3,6 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const rpc = process.argv[2] === 'rpc'; let session = process.argv[3] || randomUUID(), turn, held = false;
 let threadCwd;
+if (process.argv[4]) fs.writeFileSync(process.argv[4], String(process.pid));
 const emit = v => process.stdout.write(JSON.stringify(v) + '\n');
 function finish(interrupted = false) {
   held = false;
@@ -43,6 +44,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       return;
     }
     if (text.includes('Test provider watchdog hold')) return;
+    if (text === 'Finish inventory before close') { finish(); setTimeout(() => process.exit(0), 500); return; }
     if (text === 'Coordinate inventory' && process.env.ARGUS_TEST_CONTROLLER) {
       const { spawn } = require('node:child_process'), path = require('node:path');
       const child = spawn(process.execPath, [path.join(__dirname, 'controller-runner.cjs')], { env: process.env, cwd: process.cwd(), windowsHide: true });
@@ -99,6 +101,25 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'turn/start') {
     turn = randomUUID();
     const earlyText = params.input?.[0]?.text || '';
+    const heartbeat = process.env.ARGUS_TEST_FORWARD_HEARTBEAT;
+    const barrier = process.env.ARGUS_TEST_FORWARD_BARRIER;
+    if (heartbeat && (barrier ? params.input?.some(part => part.text?.includes(barrier)) : earlyText.endsWith('Hold inventory'))) {
+      fs.writeFileSync(heartbeat, 'running\n');
+      emit({ id, result: { turn: { id: turn } } });
+      const finishHeartbeat = () => {
+        clearInterval(pulse);
+        fs.writeFileSync(heartbeat + '.finished', '');
+        process.exit(0);
+      };
+      const pulse = setInterval(() => {
+        if (barrier && fs.existsSync(heartbeat + '.stop')) finishHeartbeat();
+        fs.appendFileSync(heartbeat, 'running\n');
+      }, 40);
+      setTimeout(finishHeartbeat, barrier ? 30000 : 5000);
+      return;
+    }
+    if (earlyText.endsWith('Hold write reply')) return;
+    if (earlyText.endsWith('Unusable write reply')) { emit({ id, result: {} }); return; }
     const relayCap = /Probe relay (frame|byte) cap$/.exec(earlyText)?.[1];
     if (relayCap && process.env.ARGUS_TEST_REVIEW_PHASE === 'relay') {
       const frameCount = relayCap === 'frame' ? 32 : 5;

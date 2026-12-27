@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import type { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import type { Database } from './agentGraph';
 import { inImmediateTransaction, withDurableLedger } from './durableSqlite';
@@ -224,6 +225,8 @@ export function hasDurableHubAuthority(file: string): boolean {
 
 export class HubInterlockStore {
   private readonly supervised = new Map<string, () => boolean>();
+  private readonly providerWatches = new Map<string, () => void>();
+  private readonly providerEnds = new Map<string, { result: boolean; retry?: () => void }>();
 
   supervise(opKey: string, active: () => boolean): void { this.supervised.set(opKey, active); }
   endSupervision(opKey: string): void { this.supervised.delete(opKey); }
@@ -759,21 +762,111 @@ export class HubInterlockStore {
   }
   /** Correlated provider evidence that the native turn ended; a recorded native turn must match. */
   markTerminal(opKey: string, outcome: string, nativeTurn?: string): JournalRecord {
-    return this.transaction(db => {
+    const terminal = this.transaction(db => {
       const row = selectJournal(db, opKey);
       if (row?.nativeTurn && nativeTurn !== row.nativeTurn) throw Error('hub_journal_turn_mismatch');
       return this.advance(db, opKey, ['intent', 'admitted'], 'terminal', { outcome, nativeTurn });
     });
+    this.providerWatches.get(opKey)?.();
+    return terminal;
+  }
+
+  observeProviderEnd(opKey: string, proc: ChildProcess, proven: () => boolean): void {
+    if (this.providerWatches.has(opKey)) return;
+    const forget = () => {
+      proc.off('close', end);
+      this.providerWatches.delete(opKey);
+    };
+    const end = () => {
+      const ended = proven();
+      this.persistProviderEnd(opKey, false, () => this.transaction(db => {
+        const row = selectJournal(db, opKey);
+        if (row?.state !== 'intent' && row?.state !== 'admitted') return;
+        if (ended) this.finishLostDispatch(db, opKey);
+        else db.prepare('UPDATE hub_dispatch_journal SET outcome=? WHERE op_key=?')
+          .run('provider_launcher_exit_unverified', opKey);
+      }));
+    };
+    // Close follows stdio delivery, so a correlated terminal frame can settle first.
+    this.providerWatches.set(opKey, forget);
+    proc.once('close', end);
+  }
+
+  recordProviderResult(opKey: string, outcome: string, nativeTurn: string | undefined, report: (row: JournalRecord) => void): void {
+    this.persistProviderEnd(opKey, true, () => {
+      const row = this.journal(opKey);
+      if (row?.state !== 'intent' && row?.state !== 'admitted') return;
+      const terminal = this.markTerminal(opKey, outcome, nativeTurn);
+      return () => report(terminal);
+    });
+  }
+
+  private persistProviderEnd(opKey: string, result: boolean, write: () => void | (() => void)): void {
+    const previous = this.providerEnds.get(opKey);
+    if (previous && (previous.result || !result)) return;
+    const evidence: { result: boolean; retry?: () => void } = { result };
+    this.providerEnds.set(opKey, evidence);
+    this.endSupervision(opKey);
+    const persist = (attempt: number) => {
+      if (this.providerEnds.get(opKey) !== evidence) return;
+      evidence.retry = undefined;
+      let report;
+      try { report = write(); }
+      catch {
+        if (attempt < 5) setTimeout(() => persist(attempt + 1), 50 * 2 ** attempt).unref();
+        else {
+          evidence.retry = () => persist(0);
+          console.warn('[hub-interlock] Provider end persistence is still pending');
+        }
+        return;
+      }
+      this.providerWatches.get(opKey)?.();
+      this.providerEnds.delete(opKey);
+      try { report?.(); } catch { /* Durable fact remains available for reconciliation. */ }
+    };
+    persist(0);
+  }
+
+  providerEndPending(opKey: string): boolean {
+    this.providerEnds.get(opKey)?.retry?.();
+    return this.providerEnds.has(opKey);
+  }
+
+  hasProviderEnd(opKey: string): boolean { return this.providerEnds.has(opKey); }
+
+  settleJournal(company: string, opKey: string, quote: string, date: string): JournalRecord {
+    return this.transaction(db => {
+      const row = selectJournal(db, opKey);
+      if ((row?.state !== 'intent' && row?.state !== 'admitted') ||
+        !db.prepare('SELECT 1 FROM hub_journal_company WHERE op_key=? AND company=?').get(opKey, company))
+        throw Error('hub_journal_settle_unavailable');
+      if (this.providerEnds.has(opKey)) throw Error('hub_journal_end_pending');
+      if (this.providerWatches.has(opKey) || this.isSupervised(opKey)) throw Error('hub_journal_provider_alive');
+      db.exec(`CREATE TABLE IF NOT EXISTS hub_owner_settlement (
+        op_key TEXT PRIMARY KEY, previous_status TEXT NOT NULL, native_turn TEXT,
+        quote TEXT NOT NULL, quote_date TEXT NOT NULL, settled_at INTEGER NOT NULL
+      )`);
+      db.prepare('INSERT INTO hub_owner_settlement VALUES (?,?,?,?,?,?)')
+        .run(opKey, row.state, row.nativeTurn ?? null, quote, date, Date.now());
+      return this.finishLostDispatch(db, opKey);
+    });
+  }
+
+  private finishLostDispatch(db: Database, opKey: string): JournalRecord {
+    return this.advance(db, opKey, ['intent', 'admitted'], 'terminal', { outcome: OWNER_LOST });
   }
   /** The Hub acknowledged the final fact; the room reserved for the operation is returned. */
-  acknowledge(opKey: string, recovered?: { nativeTurn: string; outcome: string }): JournalRecord {
+  acknowledge(opKey: string, recovered?: { nativeTurn?: string; outcome: string }): JournalRecord {
     return this.transaction(db => {
       if (recovered) {
         const row = selectJournal(db, opKey);
         if (row?.outcome !== OWNER_LOST || row.nativeTurn && row.nativeTurn !== recovered.nativeTurn
+          || !recovered.nativeTurn && !row.identityKey.startsWith('claude:')
           || !['terminal', 'acknowledged'].includes(row.state)) throw Error('hub_journal_recovery_conflict');
-        const marked = db.prepare('UPDATE hub_legacy_fence SET confirmed=1 WHERE op_key=? AND confirmed=0').run(opKey) as { changes: number };
-        if (row.state === 'acknowledged' && !marked.changes) return row;
+        const marked = recovered.nativeTurn
+          ? db.prepare('UPDATE hub_legacy_fence SET confirmed=1 WHERE op_key=? AND confirmed=0').run(opKey) as { changes: number }
+          : undefined;
+        if (row.state === 'acknowledged' && !marked?.changes) return row;
       }
       return this.advance(db, opKey, recovered ? ['terminal', 'acknowledged'] : ['terminal', 'abandoned'], 'acknowledged', { ...recovered, units: 0 });
     });
@@ -807,7 +900,7 @@ export class HubInterlockStore {
     return this.transaction(db => {
       const rows = db.prepare(`SELECT op_key FROM hub_dispatch_journal WHERE state IN ('intent','admitted')
         AND owner_instance<>? AND updated_at<?`).all(self.instance, bootedAt) as { op_key: string }[];
-      for (const row of rows) this.advance(db, row.op_key, ['intent', 'admitted'], 'terminal', { outcome: OWNER_LOST });
+      for (const row of rows) this.finishLostDispatch(db, row.op_key);
       return rows.length;
     });
   }
