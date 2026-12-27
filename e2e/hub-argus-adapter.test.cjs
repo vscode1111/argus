@@ -20,6 +20,7 @@ let files = 0;
 const storeFile = () => path.join(dir, `store-${++files}.sqlite`);
 const SELECTION = { providerId: 'codex', model: 'm-1', effort: 'medium', thinking: true };
 const COMPANY = 'scub111g';
+const PILOT_OWNER_KEY = require('node:crypto').randomBytes(32).toString('hex');
 const SUPER = 'codex:super1', WORK = 'codex:work1', REVIEW = 'codex:review1', OTHER = 'codex:other1';
 const OWNER = { pid: process.pid, instance: 'adapter-test' };
 
@@ -64,6 +65,439 @@ const send = (adapter, store, over = {}, execution) => {
     expectedMode: target.identity.mode ?? 'edit', observedGrants: [], ...over }, execution);
 };
 const code = expected => error => error.code === expected;
+
+for (const [failure, trigger, reply] of [
+  ['markRefused', "UPDATE ON hub_dispatch_journal WHEN NEW.outcome='refused:capacity'", () => ({ result: 'refused', code: 'capacity' })],
+  ['markUnknown', "UPDATE ON hub_dispatch_journal WHEN NEW.state='unknown'", () => ({ result: 'authorized', operationKey: 'wrong' })],
+  ['markAbandoned', "UPDATE ON hub_dispatch_journal WHEN NEW.state='abandoned'", request => ({ result: 'authorized', operationKey: request.operationKey, bindingGeneration: -1 })],
+  ['recordExistingDisposition', 'INSERT ON hub_existing_disposition', request => ({ result: 'existing', operationKey: request.operationKey,
+    state: 'terminal', version: 3, nativeTurn: 'existing-turn', outcome: 'success' })],
+]) test('SP-F3 detached ' + failure + ' returns unknown and recovers', async t => {
+  let first = true;
+  const { store, adapter, calls } = fixture({ hub: { admit(request) {
+    if (first) { first = false; return reply(request); }
+    return { result: 'authorized', operationKey: request.operationKey, bindingGeneration: request.bindingGeneration, windowMs: 10000 };
+  } } });
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_transition BEFORE " + trigger + " BEGIN SELECT RAISE(ABORT,'fixture disk error'); END");
+  const result = await send(adapter, store);
+  assert.equal(result.status, 'dispatch-unknown');
+  assert.equal(calls.dispatch.length, 0);
+  db.exec('DROP TRIGGER reject_transition');
+  const operationKey = calls.admit[0].operationKey;
+  const stop = Date.now() + 4000;
+  while (store.journal(operationKey).state === 'reserved') {
+    assert.ok(Date.now() < stop, 'state write recovered');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal((await send(adapter, store, { operationId: 'next', key: 'review', sessionId: REVIEW, expectedMode: 'plan' })).status, 'admitted');
+  assert.equal(calls.dispatch.length, 1);
+});
+
+test('SP-F3 a failed admitted write does not reach the result handler and converges after recovery', async t => {
+  const { store, adapter, calls } = fixture();
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_admitted BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='admitted' BEGIN SELECT RAISE(ABORT,'fixture disk error'); END");
+  const result = await send(adapter, store);
+  assert.equal(result.status, 'dispatch-unknown');
+  assert.equal(calls.dispatch.length, 1);
+  const operationKey = calls.admit[0].operationKey;
+  assert.equal(store.journal(operationKey).state, 'intent', 'the fence stays closed while the write is pending');
+  db.exec('DROP TRIGGER reject_admitted');
+  const stop = Date.now() + 4000;
+  while (store.journal(operationKey).state !== 'admitted') {
+    assert.ok(Date.now() < stop, 'admitted write recovered');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(store.journal(operationKey).nativeTurn, 'turn-1');
+  assert.ok(calls.report.some(fact => fact.operationKey === operationKey && fact.state === 'admitted'));
+});
+
+async function f3Wait(check, timeout = 4000) {
+  const deadline = Date.now() + timeout;
+  while (!check()) {
+    assert.ok(Date.now() < deadline, 'journal reached the expected state');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+for (const result of [false, true]) test('SP-F3 correction retains the native turn across ' + (result ? 'result and close' : 'proven close'), async t => {
+  const { store, adapter, calls } = fixture();
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_admitted BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='admitted' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  if (result) db.exec("CREATE TRIGGER reject_terminal BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='terminal' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  const proc = new (require('node:events').EventEmitter)();
+  await send(adapter, store, {}, { binding: 'test-binding', validate() {}, isLive: () => true, dispatch: async gate => {
+    gate.commit('start', undefined, { selection: SELECTION });
+    gate.observeProviderEnd(proc, () => true);
+    gate.admitted('native-f3');
+    if (result) gate.ended('success', 'native-f3');
+    proc.emit('close');
+  } });
+  const key = calls.admit[0].operationKey;
+  if (result) {
+    db.exec('DROP TRIGGER reject_admitted');
+    await f3Wait(() => {
+      store.retryTransitions(key);
+      return store.journal(key)?.state === 'admitted';
+    });
+    db.exec('DROP TRIGGER reject_terminal');
+    await f3Wait(() => {
+      store.providerEndPending(key);
+      return store.journal(key)?.state === 'acknowledged';
+    });
+    assert.equal(store.supervised.has(key), false);
+    assert.equal(store.journal(key).outcome, 'success');
+  } else {
+    assert.equal(store.journal(key).outcome, 'owner_lost');
+  }
+  assert.equal(store.journal(key).nativeTurn, 'native-f3');
+});
+
+for (const revoke of [false, true]) test('SP-F3 correction retries ' + (revoke ? 'proven unwritten revoke' : 'final journal read'), async t => {
+  const { store, adapter, calls } = fixture();
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  let prepared = 0, writes = 0;
+  const answer = await send(adapter, store, {}, { binding: 'test-binding', validate() {}, dispatch: async gate => {
+    if (revoke) {
+      db.exec("CREATE TRIGGER reject_revoke BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='abandoned' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+      gate.commit('start', () => { ++prepared; throw new Error('fixture non-write'); }, { selection: SELECTION });
+    } else {
+      const read = store.journal.bind(store);
+      store.journal = (...args) => {
+        store.journal = read;
+        throw new Error('fixture read error');
+      };
+      throw new NotWritten('fixture_busy');
+    }
+    ++writes;
+  } });
+  assert.deepEqual([prepared, writes], [revoke ? 1 : 0, 0]);
+  assert.equal(answer.status, 'dispatch-unknown');
+  if (revoke) db.exec('DROP TRIGGER reject_revoke');
+  await f3Wait(() => store.journal(calls.admit[0].operationKey)?.state === 'acknowledged');
+  assert.equal((await send(adapter, store, { operationId: 'next', key: 'review', sessionId: REVIEW, expectedMode: 'plan' })).status, 'admitted');
+});
+
+test('SP-F3 correction repeats a parked refusal once per request and returns unknown meanwhile', async t => {
+  const { store, adapter, calls } = fixture({ hub: { admit: async () => ({ result: 'refused', code: 'capacity' }) } });
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_refusal BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='acknowledged' BEGIN SELECT RAISE(ABORT,'hub_fixture_disk_error'); END");
+  let attempts = 0;
+  const mark = store.markRefused.bind(store);
+  store.markRefused = (...args) => { ++attempts; return mark(...args); };
+  assert.equal((await send(adapter, store)).status, 'dispatch-unknown');
+  assert.equal((await f3Lookup(adapter)).status, 'dispatch-unknown');
+  assert.equal(attempts, 1);
+  await f3Wait(() => attempts === 6);
+  assert.equal((await f3Lookup(adapter)).status, 'dispatch-unknown');
+  assert.equal(attempts, 7);
+  await new Promise(resolve => setTimeout(resolve, 125));
+  assert.equal(attempts, 7);
+  db.exec('DROP TRIGGER reject_refusal');
+  assert.equal((await f3Lookup(adapter)).status, 'refused');
+  assert.deepEqual([calls.admit.length, calls.dispatch.length], [1, 0]);
+});
+
+for (const state of ['acknowledged', 'abandoned', 'unknown']) test('SP-F3 correction frozen release drives an exhausted ' + state + ' write', async t => {
+  let respond;
+  const { store, adapter, client, calls } = fixture({ hub: {
+    admit: () => new Promise(resolve => { respond = resolve; }),
+  }, admitTimeoutMs: 5000 });
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_frozen BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='" + state
+    + "' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  const { installHubInterlockForTest } = require(path.join(out, 'backend/hubInterlock'));
+  const ownerKey = PILOT_OWNER_KEY;
+  const previous = process.env.ARGUS_S3A_OWNER_KEY;
+  process.env.ARGUS_S3A_OWNER_KEY = ownerKey;
+  installHubInterlockForTest(new HubInterlock({ store, evidenceOf: () => ({ kind: 'none' }),
+    pilotCompany: COMPANY, reconcilePilot: () => HubAdapter.reconcile(store, client, COMPANY) }));
+  t.after(() => {
+    installHubInterlockForTest(undefined);
+    if (previous === undefined) delete process.env.ARGUS_S3A_OWNER_KEY;
+    else process.env.ARGUS_S3A_OWNER_KEY = previous;
+  });
+  const operator = require(path.join(out, 'backend/hubPilotOperator')).createHubPilotOperator();
+  const owner = (action, extra = {}) => operator(JSON.stringify({ type: 's3aPilot', action, ownerKey, ...extra }));
+  const pending = send(adapter, store);
+  await f3Wait(() => respond);
+  const key = calls.admit[0].operationKey;
+  assert.equal((await owner('freeze')).ok, true);
+  assert.equal((await owner('release', { sessionId: WORK })).code, 'hub_transition_outstanding');
+  respond(state === 'acknowledged' ? { result: 'refused', code: 'capacity' }
+    : { result: 'authorized', operationKey: state === 'unknown' ? 'other-op' : key, bindingGeneration: -1, windowMs: 10000 });
+  assert.equal((await pending).status, 'dispatch-unknown');
+  await f3Wait(() => typeof store.pendingTransitions.get(key)?.retry === 'function');
+  assert.equal(store.journal(key).state, 'reserved');
+  db.exec('DROP TRIGGER reject_frozen');
+  if (state === 'unknown') {
+    store.retryTransitions(key);
+    assert.equal(store.journal(key).state, 'unknown');
+  }
+  assert.equal((await owner('release', { sessionId: WORK })).ok, true);
+  assert.equal(store.journal(key).state, 'acknowledged');
+  assert.deepEqual([calls.admit.length, calls.dispatch.length], [1, 0]);
+  assert.equal(calls.report.filter(fact => fact.state === 'abandoned').length, state === 'abandoned' ? 1 : 0);
+});
+
+test('SP-F3 correction a copied disposition stays fenced until its detached receipt commits', async t => {
+  const { DetachedReceipts, provisionDetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+  const { store, adapter, client, calls } = fixture({ hub: {
+    admit: request => ({ result: 'existing', operationKey: request.operationKey, state: 'terminal', version: 3, nativeTurn: 'copied-turn', outcome: 'success' }),
+  } });
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_copy BEFORE INSERT ON hub_existing_disposition BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  const file = storeFile();
+  provisionDetachedReceipts(file, 'frozen');
+  const ledger = new DetachedReceipts(file, 'frozen', () => true);
+  const save = (receipt, digest) => ledger.preserveHubReceipt(receipt, WORK, 'binding', 1, digest);
+  const execution = { binding: 'binding', validate() {}, legacyDigest: 'legacy-digest', legacyRevision: 1,
+    dispatch: () => assert.fail('copied receipt must not dispatch') };
+  assert.equal((await send(adapter, store, {}, execution)).status, 'dispatch-unknown');
+  const key = calls.admit[0].operationKey;
+  db.exec('DROP TRIGGER reject_copy');
+  await f3Wait(() => store.journal(key).state === 'terminal');
+  store.setCompanyMode(COMPANY, 'frozen', 2);
+  await assert.rejects(HubAdapter.reconcile(store, client, COMPANY, undefined, undefined, undefined,
+    () => { throw new Error('fixture ledger write error'); }));
+  assert.throws(() => store.releasePilotBinding(WORK, COMPANY), /hub_transition_outstanding/);
+  await HubAdapter.reconcile(store, client, COMPANY, undefined, undefined, undefined,
+    (receipt, _row, context) => save(receipt, context.digest));
+  assert.equal(ledger.lookup('op-1', 'binding', 'legacy-digest').turnId, 'copied-turn');
+  assert.equal(store.releasePilotBinding(WORK, COMPANY).state, 'plain');
+  assert.equal(calls.dispatch.length, 0);
+});
+
+test('SP-F3 correction a committed refusal needs no second journal read', async () => {
+  const { store, adapter, calls } = fixture({ hub: { admit: async () => ({ result: 'refused', code: 'capacity' }) } });
+  const write = store.markRefused.bind(store);
+  store.markRefused = (...args) => {
+    const row = write(...args);
+    store.journal = () => { throw new Error('fixture read after commit'); };
+    return row;
+  };
+  assert.equal((await send(adapter, store)).status, 'refused');
+  assert.deepEqual([calls.admit.length, calls.dispatch.length], [1, 0]);
+});
+
+test('SP-F3 correction a repeat that writes an exhausted unavailable refusal never asks the Hub again', async t => {
+  const { store, adapter, calls } = fixture({ hub: { admit: async () => { throw new HubUnavailable(); } } });
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_unavailable BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='acknowledged' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  assert.equal((await send(adapter, store)).status, 'dispatch-unknown');
+  const key = calls.admit[0].operationKey;
+  await f3Wait(() => typeof store.pendingTransitions.get(key)?.retry === 'function');
+  db.exec('DROP TRIGGER reject_unavailable');
+  assert.equal((await send(adapter, store)).outcome, 'hub_unavailable');
+  assert.deepEqual([calls.admit.length, calls.dispatch.length], [1, 0]);
+});
+
+test('SP-F3 correction an eligible owner settlement preserves the turn from a blocked admission', async t => {
+  const { store, adapter, calls } = fixture();
+  const key = 'op:owner-f3';
+  store.reserve(key, WORK, 'fingerprint', OWNER);
+  store.claimIntent(key, () => undefined);
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_admit BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='admitted' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  store.retainNativeTurn(key, 'owner-turn');
+  assert.equal(store.persistTransition(key, () => store.markAdmitted(key, 'owner-turn'), undefined, true), undefined);
+  const proc = new (require('node:events').EventEmitter)();
+  store.observeProviderEnd(key, proc, () => false);
+  const { owner } = c2Operator(t, store);
+  const settle = () => owner('settle-journal', { operationId: key, quote: 'Confirmed the worker ended.', quoteDate: '2026-12-21' });
+  await f3Wait(() => store.pendingTransitions.get(key)?.retry);
+  assert.equal((await settle()).code, 'hub_journal_provider_alive');
+  proc.emit('close');
+  assert.equal(store.hasTransition(key), true, 'an unverified close does not retire the admission');
+  const { ok, journal: settled } = await settle();
+  assert.equal(ok, true);
+  assert.deepEqual([settled.state, settled.outcome, settled.nativeTurn], ['terminal', 'owner_lost', 'owner-turn']);
+  assert.equal(db.prepare('SELECT native_turn FROM hub_owner_settlement WHERE op_key=?').get(key).native_turn, 'owner-turn');
+  assert.equal(store.hasTransition(key), false);
+  db.exec('DROP TRIGGER reject_admit');
+  assert.equal((await send(adapter, store, { operationId: 'after-owner' })).status, 'admitted');
+  assert.equal(calls.dispatch.length, 1);
+});
+
+test('SP-F3 correction a stale transition stops and rollback preserves its primary error', () => {
+  const { store } = fixture();
+  const key = 'op:stale-f3';
+  store.reserve(key, WORK, 'fingerprint', OWNER);
+  store.markRefused(key, 'capacity');
+  assert.throws(() => store.persistTransition(key, () => store.markUnknown(key)), /hub_journal_state_acknowledged/);
+  assert.equal(store.hasTransition(key), false);
+  const { inImmediateTransaction } = require(path.join(out, 'backend/durableSqlite'));
+  const primary = new Error('primary state write error');
+  const db = { exec(statement) { if (statement === 'ROLLBACK') throw new Error('rollback write error'); } };
+  assert.throws(() => inImmediateTransaction(db, () => { throw primary; }), error => error === primary);
+});
+
+function f3Lookup(adapter) {
+  return adapter.getDetachedReceipt({ type: 'getDetachedReceipt', operationId: 'op-1', sessionId: WORK,
+    company: COMPANY, goal: 'task-1', key: 'work', agentToken: 'token-super' });
+}
+
+for (const outcome of ['close', 'success']) test('SP-F3 C2 immediate terminal receipt after ' + outcome, async t => {
+  const { store, adapter, calls } = fixture();
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER c2_hold BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='admitted' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  let starts = 0, attempts = 0;
+  const admitted = store.markAdmitted.bind(store);
+  store.markAdmitted = (...args) => { ++attempts; return admitted(...args); };
+  const execution = { binding: 'test-binding', validate() {}, dispatch: async gate => {
+    gate.commit('start', undefined, { selection: SELECTION });
+    const proc = new (require('node:events').EventEmitter)();
+    gate.observeProviderEnd(proc, () => true);
+    ++starts;
+    gate.admitted('native-first');
+    if (outcome === 'success') gate.ended('success', 'native-first');
+    proc.emit('close');
+  } };
+  const receipt = await send(adapter, store, {}, execution);
+  assert.deepEqual([receipt.status, receipt.turnId, receipt.outcome], ['terminal', 'native-first', outcome === 'close' ? 'interrupted' : 'success']);
+  assert.deepEqual(await f3Lookup(adapter), receipt);
+  assert.deepEqual(await send(adapter, store, {}, execution), receipt);
+  assert.equal(store.hasTransition(calls.admit[0].operationKey), false);
+  await new Promise(resolve => setTimeout(resolve, 125));
+  assert.deepEqual([attempts, starts, calls.admit.length], [1, 1, 1]);
+});
+
+test('SP-F3 C2 copied disposition keeps the typed refusal', async () => {
+  const { AdapterError } = require(path.join(out, 'backend/hubAdapter'));
+  const { store, adapter, calls } = fixture({ hub: { admit: request => ({
+    result: 'existing', operationKey: request.operationKey, state: 'terminal', nativeTurn: 't-copy', outcome: 'success',
+  }) } });
+  const execution = { binding: 'copy', validate() {}, preserveReceipt() { throw new AdapterError('detached_binding_changed'); } };
+  await assert.rejects(send(adapter, store, {}, execution), code('detached_binding_changed'));
+  await assert.rejects(send(adapter, store, {}, execution), code('detached_binding_changed'));
+  assert.deepEqual([calls.admit.length, calls.dispatch.length], [1, 0]);
+});
+
+function c2Operator(t, store, reconcilePilot) {
+  const { installHubInterlockForTest } = require(path.join(out, 'backend/hubInterlock'));
+  const interlock = new HubInterlock({ store, evidenceOf: () => ({ kind: 'none' }), pilotCompany: COMPANY, reconcilePilot });
+  installHubInterlockForTest(interlock);
+  const previous = process.env.ARGUS_S3A_OWNER_KEY;
+  process.env.ARGUS_S3A_OWNER_KEY = PILOT_OWNER_KEY;
+  t.after(() => {
+    installHubInterlockForTest(undefined);
+    if (previous === undefined) delete process.env.ARGUS_S3A_OWNER_KEY;
+    else process.env.ARGUS_S3A_OWNER_KEY = previous;
+  });
+  const operator = require(path.join(out, 'backend/hubPilotOperator')).createHubPilotOperator();
+  return { interlock, owner: (action, extra = {}) => operator(JSON.stringify({ type: 's3aPilot', action, ownerKey: PILOT_OWNER_KEY, ...extra })) };
+}
+
+test('SP-F3 C2 frozen recovery prioritizes a parked result over admission', async t => {
+  let remote;
+  const { store, adapter, client, calls } = fixture({ hub: {
+    lookup: key => remote ?? { operationKey: key, state: 'authorized' },
+    report: fact => { remote = fact; },
+  } });
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  for (const state of ['admitted', 'terminal']) db.exec('CREATE TRIGGER c2_' + state
+    + " BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='" + state + "' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  let starts = 0;
+  await send(adapter, store, {}, { binding: 'test-binding', validate() {}, dispatch: async gate => {
+    gate.commit('start', undefined, { selection: SELECTION });
+    const proc = new (require('node:events').EventEmitter)();
+    gate.observeProviderEnd(proc, () => true);
+    ++starts;
+    gate.admitted('native-parked');
+    gate.ended('success', 'native-parked');
+    proc.emit('close');
+  } });
+  const key = calls.admit[0].operationKey;
+  await f3Wait(() => store.pendingTransitions.get(key)?.retry && store.providerEnds.get(key)?.retry);
+  const { owner } = c2Operator(t, store, () => HubAdapter.reconcile(store, client, COMPANY));
+  assert.equal((await owner('freeze')).ok, true);
+  assert.equal((await owner('settle-journal', { operationId: key, quote: 'Provider ended.', quoteDate: '2026-12-21' })).code, 'hub_journal_end_pending');
+  assert.equal((await owner('release', { sessionId: WORK })).code, 'hub_transition_outstanding');
+  assert.equal(store.journal(key).state, 'intent');
+  db.exec('DROP TRIGGER c2_terminal');
+  assert.equal((await owner('release', { sessionId: WORK })).ok, true);
+  assert.deepEqual([store.journal(key).nativeTurn, store.journal(key).outcome, remote.nativeTurn, remote.outcome],
+    ['native-parked', 'success', 'native-parked', 'success']);
+  assert.equal(store.hasTransition(key), false);
+  assert.deepEqual([starts, calls.admit.length], [1, 1]);
+});
+
+test('SP-F3 C2 frozen operator recovers a local refusal without a Hub callback', async t => {
+  const { store } = fixture();
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER c2_refusal BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='acknowledged' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+  const { interlock, owner } = c2Operator(t, store);
+  const uncertain = 'op:c2-uncertain';
+  store.reserve(uncertain, REVIEW, 'fingerprint', OWNER);
+  store.markUnknown(uncertain);
+  const input = { text: 'stock', mode: 'edit' };
+  interlock.tagPrincipal(input, 'owner-ui');
+  let nativeStarts = 0;
+  await assert.rejects(async () => {
+    await interlock.admit({ sessionId: WORK, selection: SELECTION }, input, { active: false });
+    ++nativeStarts;
+  }, code('hub_admission_unknown'));
+  const key = store.unsettled(COMPANY).find(row => row.identityKey === WORK).opKey;
+  await f3Wait(() => store.pendingTransitions.get(key)?.retry);
+  assert.equal((await owner('freeze')).ok, true);
+  db.exec('DROP TRIGGER c2_refusal');
+  assert.equal((await owner('release', { sessionId: WORK })).ok, true);
+  assert.deepEqual([store.journal(key).state, store.journal(key).outcome], ['acknowledged', 'refused:hub_unavailable']);
+  assert.equal((await owner('release', { sessionId: REVIEW })).code, 'hub_transition_outstanding');
+  assert.equal(store.journal(uncertain).state, 'unknown');
+  assert.equal(nativeStarts, 0);
+});
+
+test('SP-F3 C2 retry attempts yield while a worker holds the journal lock', async t => {
+  const { store } = fixture();
+  const key = 'op:c2-busy';
+  store.reserve(key, WORK, 'fingerprint', OWNER);
+  const { Worker } = require('node:worker_threads');
+  const worker = new Worker("const { parentPort, workerData } = require('node:worker_threads');"
+    + "const db = new (require('node:sqlite').DatabaseSync)(workerData);"
+    + "db.exec('BEGIN IMMEDIATE'); parentPort.postMessage('locked');"
+    + "const release = () => { db.exec('ROLLBACK'); db.close(); parentPort.close(); };"
+    + "const timer = setTimeout(release, 9500); parentPort.once('message', () => { clearTimeout(timer); release(); });",
+  { eval: true, workerData: store.file });
+  const exited = new Promise(resolve => worker.once('exit', resolve));
+  t.after(() => worker.terminate());
+  await new Promise((resolve, reject) => { worker.once('message', resolve); worker.once('error', reject); });
+  const attempts = [];
+  let last = performance.now(), longestGap = 0;
+  const monitor = setInterval(() => {
+    const now = performance.now();
+    longestGap = Math.max(longestGap, now - last);
+    last = now;
+  }, 10);
+  t.after(() => clearInterval(monitor));
+  assert.equal(store.persistTransition(key, () => {
+    const start = performance.now();
+    try { return store.markUnknown(key); } finally { attempts.push(performance.now() - start); }
+  }), undefined);
+  assert.ok(attempts[0] >= 4000);
+  last = performance.now();
+  await f3Wait(() => store.pendingTransitions.get(key)?.retry || !store.hasTransition(key), 8000);
+  if (store.hasTransition(key)) store.retryTransitions(key);
+  assert.ok(Math.max(longestGap, ...attempts.slice(1)) < 1000, JSON.stringify({ attempts, longestGap }));
+  assert.equal(attempts.length, 7);
+  worker.postMessage('release');
+  await exited;
+  store.retryTransitions(key);
+  assert.equal(store.journal(key).state, 'unknown');
+});
 
 for (const readopt of [false, true]) test(`round 2: reservation checks the target after reconciliation (re-adopt=${readopt})`, async () => {
   let peer;
@@ -208,7 +642,7 @@ test('frozen rollback lists a copied admission until restart recovery mirrors it
   assert.equal(receipt.status, 'admitted');
   store.setCompanyMode(COMPANY, 'frozen', 2);
   hubState = 'terminal';
-  const ownerKey = require('node:crypto').randomBytes(32).toString('hex');
+  const ownerKey = PILOT_OWNER_KEY;
   process.env.ARGUS_S3A_OWNER_KEY = ownerKey;
   const { createHubPilotOperator } = require(path.join(out, 'backend/hubPilotOperator'));
   const { installHubInterlockForTest } = require(path.join(out, 'backend/hubInterlock'));

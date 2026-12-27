@@ -16,13 +16,14 @@ cp.spawn = (binary, args, options) => {
   if (args?.[0] !== 'app-server' && !args?.includes('--input-format')) return spawn(binary, original, options);
   const rpc = args[0] === 'app-server', resumed = args[args.indexOf('--resume') + 1];
   const forwarding = process.env.ARGUS_TEST_FORWARDING_PROVIDER;
-  if (rpc && (supervised ? original[0] : binary) === process.execPath && forwarding && fs.existsSync(forwarding + '.ready')) {
+  const launched = supervised ? original[0] : binary;
+  if (rpc && [process.execPath, process.env.ARGUS_TEST_FORWARD_DISCOVERED].includes(launched) && forwarding && fs.existsSync(forwarding + '.ready')) {
     const script = path.join(__dirname, 'forwarding-provider.cjs');
     const pipe = process.env.ARGUS_TEST_FORWARD_PIPE;
     const args = [script, forwarding, ...(pipe ? [pipe, process.env.ARGUS_TEST_FORWARD_BARRIER] : [])];
     const child = supervised ? spawn(binary, [process.execPath, ...args], options)
       : spawn(binary, args, { ...options, shell: false });
-    process.send?.({ type: 'forwardingLauncher', pid: child.pid });
+    process.send?.({ type: 'forwardingLauncher', pid: child.pid, selected: launched });
     if (pipe) {
       const write = child.stdin.write.bind(child.stdin);
       child.stdin.write = (data, ...rest) => {

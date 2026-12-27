@@ -1039,7 +1039,8 @@ test('Core correction: an unavailable approval graph preserves the existing Code
   assert.deepEqual([candidate, text], ['Stock audit B', ['Stock audit B']]);
 });
 
-for (const failure of ['Codex closed input', 'Codex unavailable final graph', 'Claude freeze at stdin', 'Claude sync spawn failure']) {
+// SP-A6: a Claude veto at stdin is not a Retry path any more; its report goes back to the queue (tests below).
+for (const failure of ['Codex closed input', 'Codex unavailable final graph', 'Claude sync spawn failure']) {
   for (const retry of [false, true]) {
     test(`Core replay: ${failure} has a single execution path ${retry ? 'with Retry' : 'without Retry'}`, async t => {
       const baseline = !!process.env.ARGUS_TEST_OUT && process.env.A12_CORE_REPLAY_BASELINE === '1';
@@ -1090,15 +1091,6 @@ for (const failure of ['Codex closed input', 'Codex unavailable final graph', 'C
           throw Error('Fixture final report graph unavailable');
         };
         restore = () => { atCodexFrame = undefined; fixture.graph.snapshot = snapshot; };
-      } else if (failure === 'Claude freeze at stdin') {
-        const log = state.sendLog;
-        state.sendLog = (level, message) => {
-          log(level, message);
-          if (!message.startsWith('stdin:')) return;
-          reached = true;
-          store.setCompanyMode('correction-stock', 'frozen', 2);
-        };
-        restore = () => { state.sendLog = log; store.setCompanyMode('correction-stock', 'hub', 3); };
       } else {
         claude.fake.proc.stdin.writable = false;
         const spawn = cp.spawn;
@@ -1114,7 +1106,7 @@ for (const failure of ['Codex closed input', 'Codex unavailable final graph', 'C
       const pending = fixture.delivery.stats().reports;
       const candidate = state.lastMessage?.text;
       // The base lacks these two late guards. Its initial frame is a positive control for the seam.
-      const baselineInitial = baseline && ['Codex unavailable final graph', 'Claude freeze at stdin'].includes(failure) ? 1 : 0;
+      const baselineInitial = baseline && failure === 'Codex unavailable final graph' ? 1 : 0;
       assert.equal(reached, true);
       assert.equal(nativeWritesOnClosedInput, 0);
       if (failure === 'Codex unavailable final graph') assert.equal(finalRead, !baseline);
@@ -1152,6 +1144,325 @@ for (const failure of ['Codex closed input', 'Codex unavailable final graph', 'C
       }
     });
   }
+}
+
+// SP-A6 slice A6-1. A Claude report consumed locally and then vetoed at stdin goes back to the queue and its Retry
+// candidate is retired: after the thaw it is delivered exactly once, by the scheduler, and Retry resends nothing. An
+// owner Stop or a push change before the veto still settles it (the candidate keeps it, as before).
+// Correction 1: the controls act inside the interlock veto, after `validate` passed. A change made before it is
+// refused by `validate` as AdmissionCancelled and never reaches requeueVetoed. The provider's own target check is not an
+// interlock veto and keeps the base behavior (Fable M1); the mid-turn inject path requeues too (Fable M3).
+// Correction 2: the other two interlock veto codes (the authority read returns nothing, or fails) requeue too (Fable N3),
+// and a full queue at the veto declines the requeue (Fable N4).
+function claudeReportFixture(t, claude) {
+  const { state, fake, ws } = claude;
+  const fixture = retryGuardDelivery(t, state, true);
+  const wireMark = fake.writes.length, eventMark = ws.seen.length;
+  const texts = () => fake.writes.slice(wireMark).map(raw => JSON.parse(raw)).filter(frame => frame.type === 'user')
+    .map(frame => frame.message.content.find(block => block.type === 'text').text);
+  const published = () => ws.seen.slice(eventMark).filter(frame => frame.type === 'user_inject' ? /turn ended/.test(frame.text)
+    : frame.type === 'message' && frame.message?.role === 'user' && /turn ended/.test(frame.message.content)).length;
+  return { fixture, texts, published };
+}
+for (const variant of ['without Retry', 'with Retry', 'child error before the veto', 'owner Stop before the veto', 'push change before the veto',
+  'target change at the frame', 'mid-turn inject', 'identity changed at the frame', 'identity unavailable at the frame',
+  'full queue at the veto']) {
+  test(`SP-A6 a Claude report vetoed at stdin is kept and delivered once: ${variant}`, async t => {
+    const claude = await retryGuardClaude(t);
+    const { state, fake, ws } = claude;
+    const midTurn = variant === 'mid-turn inject', targetChange = variant.startsWith('target change');
+    if (midTurn) {
+      send(ws, { type: 'send', text: 'Recount the shelf' });
+      await until(() => fake.writes.length === 2 && !state.cliDone, 'the parent turn is running');
+    }
+    const { fixture, texts, published } = claudeReportFixture(t, claude);
+    const identity = variant.startsWith('identity');
+    const settled = variant.startsWith('owner Stop') || variant.startsWith('push change') || targetChange || variant.startsWith('full queue');
+    const successor = variant.startsWith('child error');
+    let vetoed = false, intercepted = false;
+    const log = state.sendLog, authority = store.unboundAuthority, proc = state.currentProc;
+    store.unboundAuthority = function (...args) {
+      if (vetoed && !intercepted) {
+        intercepted = true;
+        // A newer fact during the send replaces the consumed report (SP-A5); the veto then requeues nothing twice.
+        if (successor) fixture.delivery.observe(fixture.child, { type: 'error' });
+        if (variant.startsWith('owner Stop')) fixture.delivery.stop(state);
+        if (variant.startsWith('push change')) {
+          const edge = fixture.graph.snapshot().edges[0];
+          fixture.graph.configurePush(edge.from, edge.to, edge.kind, { ...edge.push, errors: !edge.push.errors },
+            fixture.graph.snapshot().storeRevision);
+        }
+        if (variant.startsWith('full queue')) fixture.delivery.limits.reports = 0;
+        if (variant.startsWith('identity changed')) return undefined;
+        if (variant.startsWith('identity unavailable')) throw Error('Fixture authority unreadable');
+      }
+      return authority.apply(this, args);
+    };
+    state.sendLog = (level, message) => {
+      log(level, message);
+      if (vetoed || !message.startsWith(midTurn ? 'Mid-turn inject:' : 'stdin:')) return;
+      vetoed = true;
+      if (targetChange) state.currentProc = undefined;
+      if (!identity) store.setCompanyMode('correction-stock', 'frozen', 2);
+    };
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    try { await fixture.flush(); } finally { state.sendLog = log; store.unboundAuthority = authority; state.currentProc ??= proc; }
+    assert.deepEqual([vetoed, intercepted], [true, !targetChange], 'refused inside the interlock veto, after validate');
+    assert.deepEqual([fixture.delivery.stats().reports, texts().length], [settled ? 0 : 1, 0], 'the vetoed report is queued, unwritten');
+    if (settled) assert.match(state.lastMessage?.text, /turn ended/, 'a settled report keeps its Retry candidate');
+    else assert.doesNotMatch(String(state.lastMessage?.text), /turn ended/, 'the queued report is not also the Retry candidate');
+    assert.equal(fixture.graph.snapshot().edges[0].reverse, null, 'no reverse record for an unwritten report');
+    store.setCompanyMode('correction-stock', 'hub', 3);
+    if (variant === 'with Retry') {
+      send(ws, { type: 'retry' });
+      await settle();
+      assert.equal(texts().length, 0, 'Retry resent the queued report');
+    }
+    await fixture.flush();
+    if (!settled) await until(() => texts().length === 1, 'the kept report delivered after the thaw');
+    if (!state.cliDone) {
+      fake.finish();
+      await until(() => state.cliDone, 'Claude report finished');
+    }
+    await fixture.flush();
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    assert.deepEqual([texts().length, fixture.delivery.stats().reports, published()], settled ? [0, 0, 0] : [1, 0, 1], 'delivered once');
+    if (!settled) {
+      assert.match(texts()[0], /turn ended/);
+      if (successor) assert.match(texts()[0], /error/);
+      assert.equal(fixture.graph.snapshot().edges[0].reverse?.summary, successor ? 'Child error report' : 'Child turn report');
+    }
+  });
+}
+
+// SP-A6 slice A6-1, Q5, as decided in correction 4 (supervisor decision 2026-12-27, Fable round 4 option 1): the pilot
+// orchestrator of a frozen company is refused at entry with `hub_identity_unknown` because the unbound exception declines
+// during the freeze. The interlock marks that refusal (the exception's proof holds; correction 5 drops the mode check), so
+// it keeps the report.
+// It is retried at the interval and delivered once after the thaw. `Claude freeze at stdin` restores the base variant of
+// the Core replay group as a test of the new behavior: the veto at the frame requeues the report and retires its Retry
+// candidate, the re-attempt while still frozen is refused with `hub_identity_unknown` and keeps it, Retry after the
+// thaw writes nothing, and the scheduler delivers it exactly once. No drop is logged.
+for (const variant of ['Codex', 'Claude', 'Claude freeze at stdin']) {
+  test(`SP-A6 an unbound ${variant} report refused at entry while its company is frozen is kept and delivered once`, async t => {
+    const provider = variant.startsWith('Codex') ? 'Codex' : 'Claude', frameVeto = variant.endsWith('at stdin');
+    let state, texts, finish, ws;
+    if (provider === 'Codex') {
+      ws = await panel('entry-refusal');
+      const initial = await firstTurn(ws, 'Stock audit A');
+      await complete(initial);
+      state = initial.state;
+      enableUnbound(state.sessionId);
+      const mark = calls.length;
+      texts = () => calls.slice(mark).filter(frame => frame.method === 'turn/start').map(frame => frame.input.input[0].text);
+      finish = async () => { if (runtimeOf(state)?.busy) await complete(runtimeOf(state)); };
+    } else {
+      const claude = await retryGuardClaude(t);
+      state = claude.state;
+      ws = claude.ws;
+      const mark = claude.fake.writes.length;
+      texts = () => claude.fake.writes.slice(mark).map(raw => JSON.parse(raw)).filter(frame => frame.type === 'user')
+        .map(frame => frame.message.content.find(block => block.type === 'text').text);
+      finish = async () => {
+        if (state.cliDone) return;
+        claude.fake.finish();
+        await until(() => state.cliDone, 'Claude report finished');
+      };
+    }
+    const fixture = retryGuardDelivery(t, state, true);
+    const codes = [], deliver = fixture.delivery.deps.send;
+    fixture.delivery.deps.send = async (...args) => {
+      try { return await deliver(...args); } catch (error) { codes.push(error.code); throw error; }
+    };
+    const warnings = [], warn = console.warn;
+    console.warn = (...args) => { warnings.push(args.join(' ')); };
+    t.after(() => { console.warn = warn; });
+    if (frameVeto) {
+      const log = state.sendLog;
+      t.after(() => { state.sendLog = log; });
+      state.sendLog = (level, message) => {
+        log(level, message);
+        if (message.startsWith('stdin:') && !codes.length) store.setCompanyMode('correction-stock', 'frozen', 2);
+      };
+    } else store.setCompanyMode('correction-stock', 'frozen', 2);
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    if (frameVeto) {
+      await fixture.flush();
+      assert.deepEqual([codes, fixture.delivery.stats().reports, texts().length], [['hub_company_frozen'], 1, 0], 'requeued after the frame veto');
+      assert.doesNotMatch(String(state.lastMessage?.text), /turn ended/, 'the requeued report is not also the Retry candidate');
+    }
+    for (const attempt of [1, 2]) {
+      await fixture.flush();
+      assert.deepEqual([codes.slice(-1), fixture.delivery.stats().reports, texts().length], [['hub_identity_unknown'], 1, 0],
+        `kept at the frozen re-attempt ${attempt}`);
+    }
+    assert.equal(codes.length, frameVeto ? 3 : 2, 'attempts while frozen');
+    store.setCompanyMode('correction-stock', 'hub', 3);
+    if (frameVeto) {
+      send(ws, { type: 'retry' });
+      await settle();
+      assert.equal(texts().length, 0, 'Retry resent the kept report');
+    }
+    await fixture.flush();
+    await until(() => texts().length === 1, 'the kept report delivered after the thaw');
+    await finish();
+    await fixture.flush();
+    console.warn = warn;
+    assert.deepEqual([texts().length, fixture.delivery.stats().reports], [1, 0], 'delivered once');
+    assert.match(texts()[0], /turn ended/);
+    assert.deepEqual(warnings.filter(line => line.includes('Dropped a report')), [], 'a drop was logged');
+  });
+}
+
+// SP-A6 correction 5 (supervisor decision 2026-12-27, Codex round 5 and Fable O1): the interlock marks the unknown
+// refusal whenever the unbound exception's proof holds, whatever company mode it reads, since a candidate always leads
+// to a fresh route at the next attempt. `thaw between the reads`: the route reads the company frozen and takes the
+// managed path, another writer thaws it, and the admission's reread finds the candidate in `hub` mode. That attempt
+// writes nothing and keeps the report; the next route takes the unbound exception and writes it once. `freeze ending
+// in legacy` pins what happens today, which is not a delivery: the rollback leaves the orchestrator's unknown record in
+// place, so the next routes take the legacy local path and the frame check, which accepts only a plain record, vetoes
+// each with `hub_identity_changed` (as on 9fdb578 for any input to that session). The report stays queued, nothing is
+// written or logged as dropped, and the owner's Stop of the parent clears it. `rollback between the reads` (Fable round 6,
+// M1) pins the same rollback landing right after the route's authority read: `classify` now answers `legacy`, the
+// admission refuses with `hub_identity_changed`, which is not kept, and the report is dropped with one log line and
+// nothing written. Both rollback outcomes are accepted for this slice (backlog SP-A6d).
+const endingOutcome = { 'thaw between the reads': 'is delivered once after a', 'freeze ending in legacy': 'stays queued, unwritten, after a',
+  'rollback between the reads': 'is dropped with a log line, unwritten, after a' };
+for (const ending of Object.keys(endingOutcome)) {
+  test(`SP-A6 an unbound Claude report kept after a freeze at stdin ${endingOutcome[ending]} ${ending}`, async t => {
+    const claude = await retryGuardClaude(t), { state, ws } = claude;
+    const mark = claude.fake.writes.length;
+    const texts = () => claude.fake.writes.slice(mark).map(raw => JSON.parse(raw)).filter(frame => frame.type === 'user')
+      .map(frame => frame.message.content.find(block => block.type === 'text').text);
+    const fixture = retryGuardDelivery(t, state, true);
+    const codes = [], deliver = fixture.delivery.deps.send;
+    fixture.delivery.deps.send = async (...args) => {
+      try { return await deliver(...args); } catch (error) { codes.push(error.code); throw error; }
+    };
+    const warnings = [], warn = console.warn;
+    console.warn = (...args) => { warnings.push(args.join(' ')); };
+    t.after(() => { console.warn = warn; });
+    const log = state.sendLog, read = store.unboundAuthority;
+    t.after(() => { state.sendLog = log; store.unboundAuthority = read; });
+    state.sendLog = (level, message) => {
+      log(level, message);
+      if (message.startsWith('stdin:') && !codes.length) store.setCompanyMode('correction-stock', 'frozen', 2);
+    };
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    await fixture.flush();
+    assert.deepEqual([codes, fixture.delivery.stats().reports, texts().length], [['hub_company_frozen'], 1, 0], 'requeued after the frame veto');
+    await fixture.flush();
+    assert.deepEqual([codes.slice(-1), fixture.delivery.stats().reports, texts().length], [['hub_identity_unknown'], 1, 0], 'kept while frozen');
+    if (ending === 'thaw between the reads') {
+      // The first authority read of the next attempt is the route's; the thaw lands right after it.
+      let reads = 0;
+      store.unboundAuthority = (...args) => {
+        const result = read.apply(store, args);
+        if (++reads === 1) store.setCompanyMode('correction-stock', 'hub', 3);
+        return result;
+      };
+      await fixture.flush();
+      store.unboundAuthority = read;
+      assert.ok(reads >= 2, `the admission did not reread the authority (${reads} reads)`);
+      assert.deepEqual([codes.slice(-1), codes.length, fixture.delivery.stats().reports, texts().length], [['hub_identity_unknown'], 3, 1, 0],
+        'the attempt that crossed the thaw wrote or dropped the report');
+      // Thawed now, so a surviving Retry candidate would be writable: there is none.
+      send(ws, { type: 'retry' });
+      await settle();
+      assert.equal(texts().length, 0, 'Retry resent the kept report');
+    } else if (ending === 'rollback between the reads') {
+      // The same wrap: the rollback lands right after the route's read, before the admission rereads.
+      let reads = 0;
+      store.unboundAuthority = (...args) => {
+        const result = read.apply(store, args);
+        if (++reads === 1) store.setCompanyMode('correction-stock', 'legacy', 3);
+        return result;
+      };
+      await fixture.flush();
+      store.unboundAuthority = read;
+      console.warn = warn;
+      const edge = fixture.delivery.store.snapshot().edges[0].id, drops = warnings.filter(line => line.includes('Dropped a report'));
+      assert.deepEqual([reads, codes.slice(-1), codes.length, fixture.delivery.stats().reports, texts().length], [1, ['hub_identity_changed'], 3, 0, 0],
+        'the attempt that crossed the rollback');
+      assert.ok(drops.length === 1 && drops[0].includes(edge) && drops[0].includes('hub_identity_changed'), drops.join('\n'));
+      await fixture.flush();
+      assert.deepEqual([codes.length, fixture.delivery.stats().reports, texts().length], [3, 0, 0], 'the dropped report was attempted or written later');
+      return;
+    } else {
+      store.setCompanyMode('correction-stock', 'legacy', 3);
+      await fixture.flush();
+      await fixture.flush();
+      console.warn = warn;
+      assert.deepEqual([codes.slice(2), fixture.delivery.stats().reports, texts().length], [['hub_identity_changed', 'hub_identity_changed'], 1, 0],
+        'the routes after the rollback');
+      assert.deepEqual(warnings.filter(line => line.includes('Dropped a report')), [], 'a drop was logged');
+      assert.doesNotMatch(String(state.lastMessage?.text), /turn ended/, 'the queued report is also the Retry candidate');
+      fixture.delivery.stop(state);
+      await fixture.flush();
+      assert.deepEqual([fixture.delivery.stats().reports, texts().length], [0, 0], 'the owner Stop left the report queued or wrote it');
+      return;
+    }
+    await fixture.flush();
+    await until(() => texts().length === 1, 'the kept report delivered by the next route');
+    if (!state.cliDone) {
+      claude.fake.finish();
+      await until(() => state.cliDone, 'Claude report finished');
+    }
+    await fixture.flush();
+    console.warn = warn;
+    assert.deepEqual([texts().length, fixture.delivery.stats().reports], [1, 0], 'delivered once');
+    assert.match(texts()[0], /turn ended/);
+    assert.deepEqual(warnings.filter(line => line.includes('Dropped a report')), [], 'a drop was logged');
+  });
+}
+
+// SP-A6 correction 5 (supervisor decision 2026-12-27, Codex round 5 minor): only the interlock can mark an unknown
+// refusal as the freeze. An exported `HubStartRefused` thrown through the scheduler's send with a caller-supplied flag
+// (a constructor argument or an assigned property) is an ordinary unknown refusal and drops the report with a log
+// line, while the company is frozen. The same code from the real interlock in the same state keeps the report.
+for (const origin of ['constructor argument', 'assigned property', 'interlock']) {
+  test(`SP-A6 an unknown refusal marked as the freeze by ${origin === 'interlock' ? 'the interlock keeps' : `a caller's ${origin} drops`} the report`, async t => {
+    const { HubStartRefused } = require(path.join(out, 'backend/hubInterlock'));
+    const ws = await panel(`freeze-mark-${origin.split(' ')[0]}`);
+    const initial = await firstTurn(ws, 'Stock audit A');
+    await complete(initial);
+    const state = initial.state;
+    enableUnbound(state.sessionId);
+    const mark = calls.length;
+    const texts = () => calls.slice(mark).filter(frame => frame.method === 'turn/start').map(frame => frame.input.input[0].text);
+    const fixture = retryGuardDelivery(t, state, true);
+    const codes = [], deliver = fixture.delivery.deps.send;
+    fixture.delivery.deps.send = async (...args) => {
+      if (origin === 'constructor argument') {
+        codes.push('hub_identity_unknown');
+        throw new HubStartRefused('hub_identity_unknown', 'Managed identity uncertain', undefined, false, true);
+      }
+      if (origin === 'assigned property') {
+        codes.push('hub_identity_unknown');
+        throw Object.assign(new HubStartRefused('hub_identity_unknown', 'Managed identity uncertain'), { byFreeze: true, freeze: true });
+      }
+      try { return await deliver(...args); } catch (error) { codes.push(error.code); throw error; }
+    };
+    const warnings = [], warn = console.warn;
+    console.warn = (...args) => { warnings.push(args.join(' ')); };
+    t.after(() => { console.warn = warn; });
+    store.setCompanyMode('correction-stock', 'frozen', 2);
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    await fixture.flush();
+    console.warn = warn;
+    const kept = origin === 'interlock', edge = fixture.delivery.store.snapshot().edges[0].id;
+    assert.deepEqual([codes, fixture.delivery.stats().reports, texts().length], [['hub_identity_unknown'], kept ? 1 : 0, 0],
+      kept ? 'the interlock freeze dropped the report' : 'a caller-supplied freeze flag kept the report');
+    const drops = warnings.filter(line => line.includes('Dropped a report'));
+    if (kept) assert.deepEqual(drops, [], 'a drop was logged');
+    else assert.ok(drops.length === 1 && drops[0].includes(edge) && drops[0].includes('hub_identity_unknown'), drops.join('\n'));
+    store.setCompanyMode('correction-stock', 'hub', 3);
+    await fixture.flush();
+    if (kept) await until(() => texts().length === 1, 'the kept report delivered after the thaw');
+    if (runtimeOf(state)?.busy) await complete(runtimeOf(state));
+    await fixture.flush();
+    assert.deepEqual([texts().length, fixture.delivery.stats().reports], [kept ? 1 : 0, 0], 'delivered at most once');
+  });
 }
 
 for (const duringPreparation of ['child completion', 'unchanged question', 'failed validation']) {

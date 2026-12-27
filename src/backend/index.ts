@@ -10,6 +10,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage, ServerResponse } from 'http';
 
 import { attachClientHandlers, startGraphDelivery } from './session';
+import { hasQueuedGraphReports } from './agentDelivery';
 import { getOrCreateChannel, listAgentStates, reapIdleCliProcs, reapIdleClients, hasDispatchOwnership, onDispatchOwnership } from './channel';
 import { closeClient, isLocalAddress, listClients, normalizeAddress, noteClientConnect } from './clients';
 import { WorkdayHubGoals } from './workdayHubGoals';
@@ -481,6 +482,8 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
     idleTimer = setTimeout(() => {
       idleTimer = undefined;
       if (clientCount() > 0 || hasDispatchOwnership() || graphDraining()) return;
+      // A queued graph report (one kept through a freeze included) holds the daemon: look again after another period.
+      if (hasQueuedGraphReports()) { scheduleIdleShutdown(); return; }
       console.log('[argus-server] idle timeout reached, shutting down');
       shutdown();
     }, options.idleTimeoutMs);

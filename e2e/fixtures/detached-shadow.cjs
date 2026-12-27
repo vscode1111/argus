@@ -16,7 +16,7 @@ console.warn = (...args) => {
 const keys = require('../../out/backend/hubPeerKeys');
 const key = Buffer.from(process.env.ARGUS_TEST_SHADOW_KEY, 'hex');
 assert.equal(key.length, 32);
-keys.vaultServiceKey = async () => key;
+keys.vaultServiceKey = async () => Buffer.from(key);
 const { HubServiceClient, HubOutcomeUnknown } = require('../../out/backend/hubService');
 const { HubShadowStore } = require('../../out/backend/hubShadowStore');
 if (process.env.ARGUS_HUB_INTERLOCK_DB) {
