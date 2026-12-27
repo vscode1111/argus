@@ -786,7 +786,8 @@ test('identity: real graph: an orchestrator before its first worker is company; 
     model: '', effort: '', sessionId: null };
   const scope = (owner, field) => ({ version: 1, goal, reviewCycles: [], [field]: { sessionId: owner }, workers: { work: worker } });
   graph.updateScope('acme', 'orchestrated', scope(orchestrator, 'orchestratorConfiguration'), 0);
-  assert.deepEqual(hub.graphEvidence(orchestrator), { kind: 'company', company: 'acme' });
+  assert.deepEqual(hub.graphEvidence(orchestrator), { kind: 'company', company: 'acme',
+    goals: [{ company: 'acme', goal: 'orchestrated', archived: false }] });
   graph.archiveScope('acme', 'orchestrated', () => null);
   // An archive row written before the field was renamed still names its owner the old way.
   const { DatabaseSync } = require('node:sqlite');
