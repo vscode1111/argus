@@ -274,6 +274,9 @@ export class HubInterlockStore {
     db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
     const row = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
     const lostState = storeIdentityLost(marker, row);
+    // A marker that names another store is a new loss: an earlier owner exit no longer applies, and stays readable.
+    if (row && marker !== undefined && marker !== row.store_id && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_lost_state_exit'").get())
+      db.exec('UPDATE hub_lost_state_exit SET superseded=1');
     if (!row) {
       const storeId = randomUUID();
       db.prepare('INSERT INTO hub_meta VALUES(1,?,?)').run(storeId, lostState ? 1 : 0);
@@ -850,6 +853,60 @@ export class HubInterlockStore {
         .run(opKey, row.state, row.nativeTurn ?? null, quote, date, Date.now());
       return this.finishLostDispatch(db, opKey);
     });
+  }
+
+  /** The owner has recorded an exit for this company from the current lost state. */
+  lostStateExited(company: string): boolean {
+    return this.database(db => {
+      // Only this store's own audit counts: a file replaced beneath an open handle carries another store's rows.
+      const meta = db.prepare('SELECT store_id FROM hub_meta WHERE id=1').get() as { store_id: string } | undefined;
+      return meta?.store_id === this.storeId && readStoreMarker(this.file) === this.storeId
+        && !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_lost_state_exit'").get()
+        && !!db.prepare('SELECT 1 FROM hub_lost_state_exit WHERE company=? AND superseded=0').get(company);
+    });
+  }
+  /**
+   * The owner's recorded exit of one company from lost state: a recorded authority row for that company (frozen
+   * unless the owner asks for legacy) and an audit row, on a store that stays lost. The store-wide flag stays set:
+   * other companies keep reading frozen, no unknown session becomes plain and the graph commands stay refused; each
+   * of those needs its own owner decision. The marker, the store ID and the durable flag are checked in the
+   * transaction, so a second handle or a replaced file refuses. It refuses while a provider watch, a supervised
+   * operation or a pending provider end exists. Journal rows that are not acknowledged hold only the legacy target:
+   * frozen keeps every fence, and settle-journal is open after it.
+   */
+  ownerExitLostState(company: string, quote: string, date: string, to: 'frozen' | 'legacy' = 'frozen'): { previous: string; mode: CompanyMode; generation: number } {
+    if (to !== 'frozen' && to !== 'legacy') throw Error('hub_company_mode_invalid');
+    return this.transaction(db => {
+      const meta = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
+      if (meta?.store_id !== this.storeId || readStoreMarker(this.file) !== this.storeId) throw Error('hub_identity_unavailable');
+      db.exec(`CREATE TABLE IF NOT EXISTS hub_lost_state_exit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, company TEXT NOT NULL, previous_state TEXT NOT NULL, resulting_mode TEXT NOT NULL,
+        quote TEXT NOT NULL, quote_date TEXT NOT NULL, exited_at INTEGER NOT NULL, superseded INTEGER NOT NULL DEFAULT 0
+      )`);
+      if (meta.lost_state !== 1) throw Error('hub_lost_state_not_set');
+      if (db.prepare('SELECT 1 FROM hub_lost_state_exit WHERE company=? AND superseded=0').get(company)) throw Error('hub_lost_state_already_exited');
+      if (this.providerEnds.size) throw Error('hub_lost_state_end_pending');
+      if (this.providerWatches.size || [...this.supervised.keys()].some(opKey => this.isSupervised(opKey))) throw Error('hub_lost_state_provider_alive');
+      if (to === 'legacy' && (this.outstandingRows(db, key(company, 'company')).length || this.unacknowledged(db))) throw Error('hub_transition_outstanding');
+      const row = db.prepare('SELECT mode,generation FROM hub_company_authority WHERE company=?').get(key(company, 'company')) as
+        { mode: CompanyMode; generation: number } | undefined;
+      if (to === 'legacy' && db.prepare("SELECT 1 FROM hub_identity WHERE company=? AND state IN ('pending','managed')").get(key(company, 'company')))
+        throw Error('hub_pilot_bindings_remaining');
+      const previous = JSON.stringify({ lostState: true, mode: row?.mode ?? 'frozen', generation: row?.generation ?? 0, recorded: !!row });
+      const generation = (row?.generation ?? 0) + 1;
+      db.prepare('INSERT INTO hub_lost_state_exit(company,previous_state,resulting_mode,quote,quote_date,exited_at) VALUES (?,?,?,?,?,?)')
+        .run(company, previous, to, quote, date, Date.now());
+      db.prepare(`INSERT INTO hub_company_authority VALUES(?,?,?,?) ON CONFLICT(company) DO UPDATE SET
+        mode=excluded.mode, generation=excluded.generation, transition_id=excluded.transition_id`)
+        .run(key(company, 'company'), to, generation, randomUUID());
+      return { previous, mode: to, generation };
+    });
+  }
+
+  /** Journal rows of any company, or of none, that are not acknowledged. */
+  unacknowledgedRows(): number { return this.database(db => this.unacknowledged(db)); }
+  private unacknowledged(db: Database): number {
+    return (db.prepare("SELECT COUNT(*) AS n FROM hub_dispatch_journal WHERE state<>'acknowledged'").get() as { n: number }).n;
   }
 
   private finishLostDispatch(db: Database, opKey: string): JournalRecord {

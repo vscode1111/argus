@@ -6,6 +6,7 @@ import { graphEvidence, hubInterlock, hubInterlockEnabled, hubPilotService } fro
 import { hubShadowEnabled } from './hubShadowSwitch';
 import { OWNER_LOST, type HubInterlockStore } from './hubInterlockStore';
 import type { ProjectedBinding } from './hubService';
+import type { SessionState } from './sessionState';
 import { admissionsInFlight, fenceGraph, graphDraining, resumeGraph } from './graphDrain';
 import { graphFamilyOutstanding } from './graphFamily';
 import { pendingGraphDelivery, resumeGraphDelivery, scheduledRetry } from './agentDelivery';
@@ -50,6 +51,7 @@ function status(store?: HubInterlockStore) {
     company,
     ...(store?.companyMode(company) ?? { mode: 'legacy', generation: 0 }),
     interlock: store !== undefined,
+    ...(store?.lostState && { lostState: true, lostStateExited: store.lostStateExited(company) }),
     shadowEffective: hubShadowEnabled(),
     ...hubDiagnostics(),
     detachedOwner: !!detachedReceipts(agentGraphPath()),
@@ -70,7 +72,41 @@ async function projectedBindings(requirePilot = false): Promise<ProjectedBinding
       && binding.node.parent === supervisor.node.nodeKey))];
 }
 
-export function createHubPilotOperator() {
+function hubPilotProjection(): Promise<unknown> {
+  const hub = hubPilotService();
+  return hub ? hub.pilotProjection() : Promise.reject(Error('hub_unavailable'));
+}
+/** Any live provider state of any conversation, or an admission in progress: the store's watch maps see neither. Names what blocks. */
+function localWork(states: SessionState[]): { sessions: string[]; unidentified: number; admissions: number } | undefined {
+  const live = states.filter(state => state.pendingInputs || state.runtime?.active
+    || state.currentProc && !state.cliDone || state.stopping || state.interaction || state.pendingBgTasks.size
+    || state.pendingFollowUp || state.pendingFollowUpScheduled || scheduledRetry(state));
+  const admissions = admissionsInFlight();
+  if (!live.length && !admissions) return;
+  const sessions = live.flatMap(state => state.sessionId ? [state.sessionId] : []);
+  return { sessions, unidentified: live.length - sessions.length, admissions };
+}
+/**
+ * A move to legacy after a loss needs the Hub's own word that it admits nothing for the company: its authenticated
+ * refusal `pilot_mode_off`, the answer of a Hub in shadow (the runbook's rollback order). A served projection means
+ * the Hub is still in pilot and holds its bindings. `unknown_method` (Hub off, or a build without the method), a
+ * transport failure and any other answer prove nothing. Either refusal tells the owner to put the Hub in shadow first.
+ */
+async function requireHubShadow(projection: () => Promise<unknown>): Promise<{ code: string; hubReply: string } | undefined> {
+  try { await projection(); } catch (error) {
+    // Loaded only here: with the switch off the Hub client modules are never loaded.
+    const { HubRefusal } = require('./hubService') as typeof import('./hubService');
+    if (error instanceof HubRefusal && error.code === 'pilot_mode_off') return;
+    return { code: 'hub_shadow_unverified', hubReply: error instanceof HubRefusal ? error.code : 'no_answer' };
+  }
+  return { code: 'hub_shadow_required', hubReply: 'pilot' };
+}
+/** The record an import starts from. After a loss an unrecorded session may have been managed, so it starts unknown. */
+export function importStart(store: HubInterlockStore, id: string) {
+  return store.identity(id) ?? (store.lostState ? store.recordFirst(id, 'unknown', company) : store.recordFirst(id, 'plain'));
+}
+
+export function createHubPilotOperator(deps: { states?: () => SessionState[]; projection?: () => Promise<unknown> } = {}) {
   let mutating = false;
   return async (raw: string) => {
     const fail = (code: string, details?: object) => ({ ok: false, code, ...details });
@@ -107,7 +143,8 @@ export function createHubPilotOperator() {
       } catch { return fail('graph_window_marker_unavailable'); }
     }
     if (action !== 'status' && action !== 'freeze' && action !== 'hub' && action !== 'legacy'
-      && action !== 'import' && action !== 'release' && action !== 'settle-detached' && action !== 'settle-journal')
+      && action !== 'import' && action !== 'release' && action !== 'settle-detached' && action !== 'settle-journal'
+      && action !== 'exit-lost-state')
       return fail('hub_pilot_invalid_request');
     if ((action === 'import' || action === 'release')
       && (typeof sessionId !== 'string' || !/^(codex|claude):[\w-]{1,128}$/.test(sessionId))) return fail('hub_pilot_invalid_request');
@@ -157,7 +194,33 @@ export function createHubPilotOperator() {
       if (action === 'status') return { ok: true, status: status(store) };
       if (!store) return fail('hub_interlock_disabled');
       const current = store.companyMode(company);
-      if (store.lostState) return fail('hub_identity_unavailable');
+      if (action === 'exit-lost-state') {
+        const { quote, quoteDate, to, company: named } = request;
+        if (named !== undefined && named !== company) return fail('hub_company_mismatch');
+        if (to !== undefined && to !== 'frozen' && to !== 'legacy') return fail('hub_pilot_invalid_request');
+        if (typeof quote !== 'string' || !quote.trim()) return fail('detached_settle_quote_required');
+        if (/["\p{Cc}]/u.test(quote)) return fail('detached_settle_quote_invalid');
+        if (!calendarDate(quoteDate)) return fail('detached_settle_bad_date');
+        // A recorded exit is answered first: the ordinary commands are the way on (the store checks it again).
+        if (store.lostStateExited(company)) return fail('hub_lost_state_already_exited');
+        const states = deps.states ?? listAgentStates;
+        let live = localWork(states());
+        if (live) return fail('hub_lost_state_provider_alive', live);
+        // Frozen keeps every fence, so only legacy waits for journal rows; settle-journal opens after a frozen exit.
+        if (to === 'legacy') {
+          const outstanding = store.outstandingOperations(company), journalRows = store.unacknowledgedRows();
+          if (outstanding.length || journalRows) return fail('hub_transition_outstanding', { outstanding, journalRows });
+          // A local binding rules this path out whatever the Hub says; answer that before sending the owner to shadow.
+          if (store.companyTransitions(company).length) return fail('hub_pilot_bindings_remaining');
+          const refused = await requireHubShadow(deps.projection ?? hubPilotProjection);
+          if (refused) return fail(refused.code, { hubReply: refused.hubReply });
+          // Work may have started during the lookup; the check and the write below run with no await between them.
+          if ((live = localWork(states()))) return fail('hub_lost_state_provider_alive', live);
+        }
+        const exit = store.ownerExitLostState(company, quote, quoteDate, to ?? 'frozen');
+        return { ok: true, exit, status: status(store) };
+      }
+      if (store.lostState && !store.lostStateExited(company)) return fail('hub_identity_unavailable');
       if (action === 'settle-journal') {
         const { operationId, quote, quoteDate } = request;
         if (typeof operationId !== 'string' || !/^[A-Za-z0-9_:.-]{1,200}$/.test(operationId)) return fail('hub_pilot_invalid_request');
@@ -184,7 +247,7 @@ export function createHubPilotOperator() {
           if (!binding || binding.bindingGeneration !== bindingGeneration || evidence.kind !== 'company' || evidence.company !== company) {
             return fail('hub_binding_changed');
           }
-          const identity = store.identity(id) ?? store.recordFirst(id, 'plain');
+          const identity = importStart(store, id);
           if (identity.company && identity.company !== company || identity.hidden || identity.launchId) return fail('hub_binding_changed');
           if (identity.state === 'managed' && identity.bindingGeneration === bindingGeneration && store.managedNode(id)) {
             return { ok: true, identity, status: status(store) };
@@ -214,6 +277,12 @@ export function createHubPilotOperator() {
         const identities = store.companyTransitions(company);
         if (action === 'legacy') {
           if (identities.length) return fail('hub_pilot_bindings_remaining');
+          // After a loss a journal row of any company, or of none, holds legacy as on the one-step exit.
+          const journalRows = store.lostState ? store.unacknowledgedRows() : 0;
+          if (journalRows) return fail('hub_transition_outstanding', { outstanding, journalRows });
+          // After a loss the local ledger cannot prove the Hub holds nothing; only a Hub in shadow can.
+          const refused = store.lostState ? await requireHubShadow(deps.projection ?? hubPilotProjection) : undefined;
+          if (refused) return fail(refused.code, { hubReply: refused.hubReply });
         } else {
           const nodes = store.companyNodes(company);
           const superNode = nodes.find(each => each.node.role === 'super');
