@@ -13,6 +13,16 @@ const ROOT = path.resolve(__dirname, '..');
 const DAEMON_JS = path.join(ROOT, 'out', 'backend', 'daemon.js');
 const WEBVIEW_JS = path.join(ROOT, 'media', 'webview.js');
 const WS_BRIDGE_JS = path.join(ROOT, 'media', 'ws-bridge.js');
+const createOwnedHome = require('./fixtures/owned-home.cjs') as (parent: string, prefix: string) =>
+  { root: string; verify(): void; remove(): Promise<void> };
+type Reservation = Readonly<{ file: string; home: ReturnType<typeof createOwnedHome> }>;
+type Fixture = Reservation & Readonly<{
+  proc: ChildProcess;
+  children: Set<ChildProcess>;
+  state: { stop?: Promise<void> };
+}>;
+const fixtures = new Map<string, Reservation | Fixture>();
+const stoppedFixtures = new WeakMap<ChildProcess, string>();
 
 // The daemon runs as compiled JS, so it must be built. Compile on demand (only when
 // missing) so a fresh checkout still works without a manual step.
@@ -34,7 +44,37 @@ export interface DaemonHandle {
 }
 
 export function uniqueDaemonFile(tag: string): string {
-  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), `argus-daemon-${tag}-`)), 'daemon.json');
+  const home = createOwnedHome(os.tmpdir(), `argus-daemon-${tag}-`);
+  const file = path.join(home.root, 'daemon.json');
+  fixtures.set(file, Object.freeze({ file, home }));
+  return file;
+}
+
+export async function releaseDaemonReservation(file: string): Promise<void> {
+  const reserved = fixtures.get(file);
+  if (!reserved || 'proc' in reserved) return;
+  await reserved.home.remove();
+  fixtures.delete(file);
+}
+
+function daemonRuntimeEnv(home: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const redirect = require('./fixtures/runtime-home.cjs');
+  const prepared: NodeJS.ProcessEnv = redirect.env(home, env);
+  const preload = path.resolve(__dirname, 'fixtures/private-runtime-home.cjs');
+  const tokens = prepared.NODE_OPTIONS?.match(/(?:[^\s"]+|"(?:[^"\\]|\\.)*")+/g) ?? [];
+  const fold = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file;
+  let seen = false;
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const option = tokens[i];
+    const separate = option === '--require' || option === '-r';
+    const argument = separate ? tokens[++i] : /^(?:--require|-r)=(.*)$/.exec(option)?.[1];
+    const file = argument?.replace(/^"|"$/g, '');
+    const samePreload = file && path.isAbsolute(file) && fold(path.normalize(file)) === fold(preload);
+    if (!samePreload || !seen) kept.push(option, ...(separate && argument ? [argument] : []));
+    if (samePreload) seen = true;
+  }
+  return { ...prepared, NODE_OPTIONS: kept.join(' ') };
 }
 
 // Base environment for every daemon this suite spawns. The only thing it does beyond
@@ -52,7 +92,7 @@ export function daemonEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   delete env.ARGUS_DAEMON_FORCE_START;
   const home = extra.ARGUS_DAEMON_FILE ? path.dirname(extra.ARGUS_DAEMON_FILE) : fs.mkdtempSync(path.join(os.tmpdir(), 'argus-daemon-'));
   env.ARGUS_GRAPH_DB = extra.ARGUS_GRAPH_DB ?? path.join(home, 'graph.sqlite');
-  return require('./fixtures/runtime-home.cjs').env(home, env);
+  return daemonRuntimeEnv(home, env);
 }
 
 export interface StartOpts {
@@ -91,9 +131,8 @@ export function isPortUp(port: number): Promise<boolean> {
 
 // Spawn the daemon and resolve once it has written its discovery file (i.e. it is
 // listening). Throws if the file never appears.
-export async function startDaemon(opts: StartOpts): Promise<DaemonHandle> {
+export async function startDaemon(opts: StartOpts, entry = DAEMON_JS, startupMs = 10_000): Promise<DaemonHandle> {
   const file = opts.file ?? uniqueDaemonFile('test');
-  try { fs.unlinkSync(file); } catch { /* not there */ }
   const env: NodeJS.ProcessEnv = daemonEnv({
     ARGUS_DAEMON_FILE: file,
     // The daemon records daemonLastStartAt (and would run the daily model-data
@@ -113,10 +152,58 @@ export async function startDaemon(opts: StartOpts): Promise<DaemonHandle> {
   // a suite run from inside an Argus session inherits the serving daemon's environment.
   if (opts.healMs != null) env.ARGUS_DAEMON_HEAL_MS = String(opts.healMs);
   else delete env.ARGUS_DAEMON_HEAL_MS;
-  const proc = spawn(process.execPath, [DAEMON_JS], { cwd: ROOT, env, stdio: 'ignore' });
-  const ok = await waitFor(() => fs.existsSync(file), 10_000);
-  if (!ok) { try { proc.kill(); } catch { /* */ } throw new Error('daemon did not write its discovery file'); }
-  return { proc, port: opts.port ?? readInfo(file).port, file };
+  const handle = launchFixtureDaemon(file, [entry], env);
+  let port = 0;
+  try {
+    const ready = await waitFor(() => {
+      try {
+        const info = readInfo(file);
+        if (info.pid !== handle.proc.pid || !Number.isSafeInteger(info.port) || info.port <= 0) return false;
+        port = info.port;
+        return true;
+      } catch { return false; }
+    }, startupMs);
+    if (!ready) throw Error('daemon did not write a valid discovery file');
+    return Object.freeze({ ...handle, port });
+  } catch (error) {
+    await stopDaemon(handle);
+    throw error;
+  }
+}
+
+export function launchFixtureDaemon(file: string, args: string[], env: NodeJS.ProcessEnv): DaemonHandle {
+  const reserved = fixtures.get(file);
+  if (!reserved) throw Error('Missing fixture home ownership');
+  if ('proc' in reserved) throw Error('Fixture home already claimed');
+  reserved.home.verify();
+  const children = new Set<ChildProcess>();
+  const state: Fixture['state'] = {};
+  const home = reserved.home.root;
+  const absentAgy = path.join(home, 'absent-agy.exe');
+  const isolated = {
+    HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TMP: home, TEMP: home, TMPDIR: home,
+    ARGUS_DAEMON_FILE: file, ARGUS_GRAPH_DB: env.ARGUS_GRAPH_DB, ARGUS_AGY_BIN: absentAgy, ARGUS_TEST_RUNTIME_HOME: home,
+  };
+  const launch = (requested: NodeJS.ProcessEnv) => {
+    if (fs.existsSync(absentAgy)) throw Error('Fixture Antigravity executable must be absent');
+    const forwarded = Object.fromEntries(Object.entries(requested)
+      .filter(([key]) => !Object.prototype.hasOwnProperty.call(isolated, key.toUpperCase())));
+    const childEnv = daemonRuntimeEnv(home, { ...forwarded, ...isolated });
+    const proc = spawn(process.execPath, ['--require', path.join(__dirname, 'fixtures/daemon-handoff.cjs'), ...args],
+      { cwd: ROOT, env: childEnv,
+        stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
+    children.add(proc);
+    proc.on('error', () => {}); // Failed launch still emits close; readiness and reaping verify the outcome.
+    proc.once('close', () => children.delete(proc));
+    proc.on('message', message => {
+      const request = message as { type?: string; env?: NodeJS.ProcessEnv } | null;
+      if (!state.stop && request?.type === 'fixture-daemon-handoff' && request.env) launch(request.env);
+    });
+    return proc;
+  };
+  const proc = launch(env);
+  fixtures.set(file, Object.freeze({ ...reserved, proc, children, state }));
+  return Object.freeze({ file, proc, port: 0 });
 }
 
 export function readInfo(file: string): { port: number; nonce: string; pid: number; version: string; startedAt: number } {
@@ -128,17 +215,19 @@ export function isAlive(pid: number): boolean {
   catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
-export function stopDaemon(h: DaemonHandle | undefined): void {
+export async function stopDaemon(h: DaemonHandle | undefined): Promise<void> {
   if (!h) return;
-  // Kill both the process we spawned and whatever the discovery file currently points
-  // at - after a self-restart the live daemon is a different (handed-off) process.
-  const pids = new Set<number>();
-  if (h.proc.pid) pids.add(h.proc.pid);
-  try { pids.add(readInfo(h.file).pid); } catch { /* no file */ }
-  for (const pid of pids) {
-    try { process.kill(pid); } catch { /* already gone */ }
-  }
-  try { fs.unlinkSync(h.file); } catch { /* already gone */ }
+  if (stoppedFixtures.get(h.proc) === h.file) return;
+  const fixture = fixtures.get(h.file);
+  if (!fixture || !('proc' in fixture) || fixture.proc !== h.proc) throw Error('Fixture ownership mismatch');
+  fixture.state.stop ??= Promise.resolve().then(async () => {
+    for (const child of fixture.children) if (child.pid && child.exitCode === null && child.signalCode === null) child.kill();
+    if (!await waitFor(() => fixture.children.size === 0, 5000)) throw Error('Fixture daemon exit could not be verified');
+    await fixture.home.remove();
+    stoppedFixtures.set(fixture.proc, fixture.file);
+    fixtures.delete(fixture.file);
+  });
+  await fixture.state.stop;
 }
 
 export async function waitFor(cond: () => boolean | Promise<boolean>, timeoutMs: number, intervalMs = 100): Promise<boolean> {

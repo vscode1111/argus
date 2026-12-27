@@ -756,8 +756,43 @@ test('approval fixtures remove database files even when setup does not reach a l
   assert.equal(existsSync(root), false);
 });
 
+function prepareApprovalRuntime(cleanup, root, env, load) {
+  cleanup.push(withEnv(env));
+  writeFileSync(join(root, 'daemon.json'), JSON.stringify({ watchdogEnabled: false }));
+  cleanup.push(require('./fixtures/runtime-home.cjs')(root));
+  return load();
+}
+
+async function unwind(cleanup) {
+  const errors = [];
+  while (cleanup.length) {
+    try { await cleanup.pop()(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw new AggregateError(errors, 'Approval fixture cleanup failed');
+}
+
+test('approval setup restores the runtime environment when backend loading fails', async t => {
+  const home = require('./fixtures/owned-home.cjs')(tmpdir(), 'approval-setup-');
+  t.after(home.remove);
+  const os = require('node:os');
+  const previous = [os.userInfo, process.env.ARGUS_AGY_BIN, process.env.ARGUS_CONFIG];
+  const cleanup = [];
+  try {
+    assert.throws(() => prepareApprovalRuntime(cleanup, home.root, { ARGUS_CONFIG: join(home.root, 'daemon.json') }, () => {
+      assert.equal(os.userInfo().homedir, home.root);
+      assert.equal(process.env.ARGUS_AGY_BIN, join(home.root, 'absent-agy.exe'));
+      assert.equal(process.env.ARGUS_CONFIG, join(home.root, 'daemon.json'));
+      throw Error('before backend load');
+    }), /before backend load/);
+  } finally { await unwind(cleanup); }
+  assert.deepEqual([os.userInfo, process.env.ARGUS_AGY_BIN, process.env.ARGUS_CONFIG], previous);
+});
+
 test('host worker controls and approval enrollment and decisions require the same certificate', { timeout: 20_000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), 'argus-host-authority-'));
+  const cleanup = [];
+  const home = require('./fixtures/owned-home.cjs')(tmpdir(), 'argus-host-authority-');
+  t.after(async () => { await unwind(cleanup); await home.remove(); });
+  const { root } = home;
   const client = operatorCert(root);
   const outsider = operatorCert(root, 'unbound-operator');
   let verifyWorkerDaemon = async () => true;
@@ -785,27 +820,29 @@ test('host worker controls and approval enrollment and decisions require the sam
     }
   }
 
-  const restore = withEnv({
+  const acquire = prepareApprovalRuntime(cleanup, root, {
     ARGUS_HOST_WORKER_CERT_FILE: client.certFile, ARGUS_CONFIG: join(root, 'daemon.json'),
     ARGUS_AUTH_FILE: join(root, 'daemon-auth.json'), ARGUS_GRAPH_DB: join(root, 'graph.sqlite'),
     ARGUS_USAGE_POLL: '0', ARGUS_MANAGED_APPROVALS: '1',
-  });
-  writeFileSync(join(root, 'daemon.json'), JSON.stringify({ watchdogEnabled: false }));
-  require('./fixtures/runtime-home.cjs')(mkdtempSync(join(tmpdir(), 'approval-runtime-')));
+  }, () => t.mock.method(require('../out/backend/graphRuntimeLease'), 'acquireGraphRuntimeLease'));
+  let daemon, graphService;
   const { startServer } = require('../out/backend/index');
   const channels = require('../out/backend/channel');
-  const tlsPort = await unusedPort(local);
-  const daemon = await startServer({ port: 0, tls: { ...host.certs, port: tlsPort }, detachedOwner: true, exclusiveGraphLease: true });
-  const graphService = require('../out/backend/agentGraphRequests').agentGraphService();
   const sockets = [];
-  t.after(() => {
+  cleanup.push(async () => {
     for (const socket of sockets) socket.terminate();
-    daemon.close();
-    channels.destroyChannel(root);
-    graphService.dispose();
-    restore();
-    rmSync(root, { recursive: true, force: true });
+    if (daemon) {
+      const closed = once(daemon.httpServer, 'close');
+      daemon.close();
+      await closed;
+      channels.destroyChannel(root);
+    }
+    graphService?.dispose();
+    acquire.mock.calls[0]?.result?.close();
   });
+  const tlsPort = await unusedPort(local);
+  daemon = await startServer({ port: 0, tls: { ...host.certs, port: tlsPort }, detachedOwner: true, exclusiveGraphLease: true });
+  graphService = require('../out/backend/agentGraphRequests').agentGraphService();
   const targetChannel = channels.getOrCreateChannel(root, daemon.port);
   const seed = Object.assign(new EventEmitter(), { readyState: 1, send() {} });
   targetChannel.addClient(seed, true);

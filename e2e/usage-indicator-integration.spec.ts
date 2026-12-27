@@ -10,6 +10,7 @@ import {
   stopDaemon,
   readInfo,
   uniqueDaemonFile,
+  releaseDaemonReservation,
   type DaemonHandle,
 } from './daemonHelpers';
 
@@ -82,9 +83,9 @@ async function waitForFrame(ws: WebSocket, type: string, timeoutMs = 25_000): Pr
 
 // Whether the live usage API can answer right now, so a test can skip instead of
 // flaking - the endpoint rate-limits aggressively (HTTP 429).
-async function liveUsageAvailable(): Promise<boolean> {
+async function liveUsageAvailable(home = os.homedir()): Promise<boolean> {
   try {
-    const p = path.join(os.homedir(), '.claude', '.credentials.json');
+    const p = path.join(home, '.claude', '.credentials.json');
     const token = JSON.parse(fs.readFileSync(p, 'utf8'))?.claudeAiOauth?.accessToken;
     if (!token) return false;
     const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
@@ -209,7 +210,7 @@ test.describe('daemon usage poller (integration)', () => {
   let d: DaemonHandle | undefined;
 
   test.beforeAll(() => { ensureCompiled(); });
-  test.afterEach(() => { stopDaemon(d); d = undefined; });
+  test.afterEach(async () => { await stopDaemon(d); d = undefined; });
 
   function openWs(port: number, nonce: string): Promise<WebSocket> {
     const ws = new WebSocket(`ws://localhost:${port}/agent?nonce=${nonce}`);
@@ -250,10 +251,12 @@ test.describe('daemon usage poller (integration)', () => {
   }
 
   test('the daemon polls on its own and serves every client from that one fetch', { tag: ["@claude","@claude-live"] }, async () => {
-    test.skip(!(await liveUsageAvailable()), 'live usage API unavailable (rate limited / offline)');
-
     const file = uniqueDaemonFile('usage-poll');
-    d = await startDaemon({ port: 4051, file, idleMs: 600_000, usagePoll: true });
+    try {
+      // launchFixtureDaemon sets the child's HOME/USERPROFILE to this owned directory.
+      test.skip(!(await liveUsageAvailable(path.dirname(file))), 'usage unavailable in the isolated daemon home');
+      d = await startDaemon({ port: 4051, file, idleMs: 600_000, usagePoll: true });
+    } finally { await releaseDaemonReservation(file); }
 
     const a = await openWs(4051, readInfo(file).nonce);
     const b = await openWs(4051, readInfo(file).nonce);

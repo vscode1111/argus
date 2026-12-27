@@ -662,8 +662,9 @@ test('S3a R1-1 and R1-6: two complete pilot windows preserve receipts on unchang
   for (const cycle of [1, 2]) {
     await pilot.prepare();
     assert.equal((await pilot.success('hub')).status.generation, (cycle - 1) * 4 + 2);
+    const mark = server.spawns.length;
     parent.send({ type: 'send', mode: 'edit', text: 'Hold inventory' });
-    const admission = () => server.spawns.find(frame => frame.type === 'shadowReply' && frame.method === 'admit'
+    const admission = () => server.spawns.slice(mark).find(frame => frame.type === 'shadowReply' && frame.method === 'admit'
       && frame.args.principal === 'owner-ui');
     await until(() => admission() && operations.lookup(company, admission().args.operationKey).state === 'admitted');
     assert.equal(matchingStarts(server, owner, 'Hold inventory'), 1);

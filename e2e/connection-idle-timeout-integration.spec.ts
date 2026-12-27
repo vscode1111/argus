@@ -35,8 +35,8 @@ test.beforeAll(async () => {
   d = await startDaemon({ port: PORT, configPath, idleMs: 5 * 60_000 });
 });
 
-test.afterAll(() => {
-  stopDaemon(d);
+test.afterAll(async () => {
+  await stopDaemon(d);
   d = undefined;
   delete process.env.ARGUS_REAP_SWEEP_MS;
   try { fs.unlinkSync(configPath); } catch { /* already gone */ }

@@ -62,7 +62,7 @@ test('session control distinguishes the running selection from the next selectio
   state.runtime = { active: true, getSessionControl: () => ({ activeTurnId: 'catalog-turn', activeSelection }), queueConfiguration: async () => {} };
   await handleProviderRequest(ws, channel, { type: 'getSessionControl', requestId: 'catalog-control' }, () => {});
   assert.deepEqual(frames.at(-1), { providerId: state.selection.providerId, requestId: 'catalog-control',
-    type: 'sessionControl', selection: state.selection, active: true, activeTurnId: 'catalog-turn', activeSelection,
+    type: 'sessionControl', workspace: state.workspaceDir, selection: state.selection, active: true, activeTurnId: 'catalog-turn', activeSelection,
     capabilities: { configureAfterTurn: true } });
   channel.getViewingSessionId = () => 'archive-conversation';
   await handleProviderRequest(ws, channel, { type: 'getSessionControl' }, () => {});

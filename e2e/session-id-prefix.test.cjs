@@ -79,7 +79,8 @@ test('a graph written with bare Claude IDs is read canonical and rewritten on th
   assert.deepEqual(snap.nodes.map(n => n.id).sort(), [`claude:${OTHER}`, `claude:${UUID}`]);
   assert.deepEqual([snap.edges[0].from, snap.edges[0].to, snap.edges[0].id], [`claude:${UUID}`, `claude:${OTHER}`, JSON.stringify(['delegates', `claude:${UUID}`, `claude:${OTHER}`])]);
   assert.equal(snap.scopes[0].data.workers.work.sessionId, `claude:${OTHER}`);
-  assert.equal(snap.scopes[0].data.coordinatorConfiguration.sessionId, `claude:${UUID}`);
+  assert.equal(snap.scopes[0].data.orchestratorConfiguration.sessionId, `claude:${UUID}`);
+  assert.equal(snap.scopes[0].data.coordinatorConfiguration, undefined);
   // Callers may still pass the bare form.
   graph.setUserStopped(OTHER, true);
   assert.equal(graph.snapshot().nodes.find(n => n.id === `claude:${OTHER}`).userStopped, true);

@@ -24,7 +24,7 @@ test.beforeAll(async () => {
   d = await startDaemon({ port: PORT, idleMs: 600_000 });
 });
 
-test.afterAll(() => { stopDaemon(d); d = undefined; });
+test.afterAll(async () => { await stopDaemon(d); d = undefined; });
 
 async function gotoDaemon(page: Page): Promise<void> {
   const placeholder = page.getByPlaceholder('Ask Argus');
