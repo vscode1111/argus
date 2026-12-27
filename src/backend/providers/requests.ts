@@ -129,7 +129,7 @@ export async function handleProviderRequest(ws: WebSocket, channel: Channel, msg
       checkAntigravityAuthority(selection.providerId);
       const detached = channel.detachToBrowsedSession(ws);
       if (detached) { state = detached; init(state); }
-      state.errorRetry?.cancel(true);
+      state.errorRetry?.cancel(true, !!state.runtime?.active);
       state.selection = next; persistSelection(state);
       saveDefaultSelection(next);
       state.broadcast(JSON.stringify(selectionMessage(state)));

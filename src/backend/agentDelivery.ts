@@ -374,7 +374,7 @@ export class AgentDelivery {
       };
       if (!valid()) return;
       const text = withAutomaticMarker(`Managed worker approval pending. Next action: inspect --company ${company} --goal ${goal} --key ${key} --approval-id ${head.id}`);
-      await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
+      await this.deps.send(state, { type: 'send', text, mode: recordedMode(state) }, {
         automatic: true, approvalNotice: true, ...(hubInterlockEnabled() && { operationKey: `approval:${head.id}:${node.id}` }), valid,
         admitted: () => { if (!wasActive || state.autonomousTurn) origins.set(state, true); },
       });
@@ -508,9 +508,13 @@ export class AgentDelivery {
   }
 }
 
+/** The mode of the last input, which automatic deliveries reuse; an Antigravity session keeps its default mode, as before. */
+function recordedMode(state: SessionState): TurnInput['mode'] {
+  return state.selection.providerId === 'antigravity' ? undefined : state.lastInputMode ?? state.lastMessage?.mode;
+}
 /** The session's last mode; a cold managed session with none takes its approved mode from current authority. */
 function automaticMode(state: SessionState): TurnInput['mode'] {
-  const mode = state.lastInputMode ?? state.lastMessage?.mode;
+  const mode = recordedMode(state);
   return mode !== undefined || !hubInterlockEnabled() ? mode : hubApprovedMode(state.sessionId) as TurnInput['mode'];
 }
 function superOperationKey(id: string, attempt?: number): string { return attempt ? `super:${id}:${attempt}` : `super:${id}`; }

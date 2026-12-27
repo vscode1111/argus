@@ -829,6 +829,34 @@ test('A12 Retry guard: Antigravity sends no Retry and the next report uses defau
   assert.match(frames[1].text, /turn ended/);
   assert.deepEqual([frames[1].full, frames[1].mode], [false, 'default']);
 });
+async function antigravityFullWritten(t) {
+  const panel = await antigravityPanel(t);
+  const { ws, frames } = panel;
+  const mark = ws.seen.length;
+  send(ws, { type: 'send', mode: 'full-access', text: 'Stock audit B' });
+  await until(() => ws.seen.slice(mark).some(m => m.type === 'done'), 'completed Full B');
+  assert.deepEqual(frames, [{ text: 'Stock audit A', full: false, mode: 'accept-edits' },
+    { text: 'Stock audit B', full: true, mode: 'default' }]);
+  return panel;
+}
+test('A12 Retry guard: after a written Full input, an Antigravity child report keeps default mode', async t => {
+  const { state, frames } = await antigravityFullWritten(t);
+  const fixture = retryGuardDelivery(t, state, true);
+  fixture.delivery.observe(fixture.child, { type: 'done' });
+  await fixture.flush();
+  assert.equal(frames.length, 3);
+  assert.match(frames[2].text, /turn ended/);
+  assert.deepEqual([frames[2].full, frames[2].mode], [false, 'default']);
+});
+test('A12 Retry guard: after a written Full input, an Antigravity inbox notice keeps default mode', async t => {
+  const { state, frames } = await antigravityFullWritten(t);
+  const fixture = retryGuardDelivery(t, state);
+  fixture.inbox();
+  await fixture.flush();
+  assert.equal(frames.length, 3);
+  assert.match(frames[2].text, /Stock inbox notice/);
+  assert.deepEqual([frames[2].full, frames[2].mode], [false, 'default']);
+});
 function approvalRetryFixture(t, state, onRead = () => {}) {
   const fixture = retryGuardDelivery(t, state, true);
   const { graph, child, delivery } = fixture;

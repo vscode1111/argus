@@ -152,7 +152,8 @@ function handle(msg) {
             title: 'whoami',
             rawInput: { CommandLine: 'whoami' },
           },
-          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
+          options: process.env.ARGUS_AGY_TEST_OPTIONS ? JSON.parse(process.env.ARGUS_AGY_TEST_OPTIONS)
+            : [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
         },
       });
       return;
@@ -204,6 +205,31 @@ function handle(msg) {
       });
       return;
     }
+    if (text === 'die-once') {
+      // Exits on the first prompt (marker file absent), then answers after ARGUS_AGY_TEST_DELAY_MS.
+      const fs = require('node:fs');
+      const once = process.env.ARGUS_AGY_TEST_ONCE_FILE;
+      if (once && !fs.existsSync(once)) { fs.writeFileSync(once, 'died'); process.exit(1); }
+      activePromptId = id;
+      setTimeout(() => {
+        if (activePromptId !== id) return;
+        activePromptId = null;
+        send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered' } } } });
+        send({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 50, outputTokens: 5 } } });
+      }, Number(process.env.ARGUS_AGY_TEST_DELAY_MS || 0));
+      return;
+    }
+    if (text === 'context-only' || text === 'turn-usage-only' || text === 'output-usage-only') {
+      // Context occupancy without turn usage, turn usage only in the update, or only its output half: the usage paths apart.
+      const turnUsage = text === 'turn-usage-only' ? { inputTokens: 700, outputTokens: 70 } : text === 'output-usage-only' ? { outputTokens: 70 } : undefined;
+      const meta = turnUsage ? { _meta: { antigravity: { turnUsage } } } : {};
+      const used = text === 'context-only' ? 10000 : text === 'output-usage-only' ? 9000 : 1000;
+      send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used, size: 100000, ...meta } } });
+      send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Counted' } } } });
+      send({ id, result: { stopReason: 'end_turn', ...(text === 'context-only' ? { usage: { inputTokens: 900, outputTokens: 100 } } : {}) } });
+      return;
+    }
+    if (text === 'die') process.exit(1);
     if (text === 'hang') {
       activePromptId = id;
       return;
