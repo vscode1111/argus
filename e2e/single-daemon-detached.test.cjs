@@ -92,11 +92,16 @@ async function fixture(t, parent = os.tmpdir()) {
   return { root, graph, registration, config, port, env, settings, launch, stop, health, adoptedPids, cleanup };
 }
 
-test('daemon startup recovers a frozen journal only when the interlock is enabled', async t => {
+for (const busy of [0, 1, 2]) test(busy
+  ? `SP-F1 daemon startup recovers a frozen journal after ${busy} transient config read failures`
+  : 'daemon startup recovers a frozen journal only when the interlock is enabled', async t => {
   const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
   const enabled = await fixture(t);
   const dbPath = path.join(enabled.root, 'hub-interlock.sqlite');
-  enabled.settings({ hubInterlock: true });
+  enabled.settings({ hubInterlock: true, hubData: enabled.root, detachedMode: busy < 2 });
+  const hold = path.join(enabled.root, 'hold-config-read');
+  const ownerKey = randomBytes(32).toString('hex');
+  if (busy === 2) fs.writeFileSync(hold, '');
   const store = new HubInterlockStore(dbPath);
   const identity = 'codex:startup-recovery';
   store.recordFirst(identity, 'plain');
@@ -112,12 +117,20 @@ test('daemon startup recovers a frozen journal only when the interlock is enable
   const preload = path.join(enabled.root, 'hub-double.cjs');
   fs.writeFileSync(preload, `
     const Module = require('node:module');
+    const fs = require('node:fs');
+    const read = fs.readFileSync;
+    let busy = ${busy};
+    fs.readFileSync = function(file, ...args) {
+      if (file === process.env.ARGUS_CONFIG && (busy-- > 0 || fs.existsSync(${JSON.stringify(hold)}))) {
+        throw Object.assign(Error('fixture first settings read'), { code: 'EBUSY' });
+      }
+      return read.call(this, file, ...args);
+    };
     console.warn = (...args) => process.stderr.write(args.join(' ') + '\\n');
     const load = Module._load;
     Module._load = function(request, parent, main) {
       const value = load.apply(this, arguments);
       if (request === './hubService') {
-        value.hubDataDir = () => process.env.ARGUS_TEST_RUNTIME_HOME;
         value.serviceHub = () => ({
           lookup: async operationKey => ({ operationKey, state: 'unknown-key' }),
           report: async () => {},
@@ -126,23 +139,77 @@ test('daemon startup recovers a frozen journal only when the interlock is enable
       }
       return value;
     };
+    process.send = event => {
+      if (event.type === 'fakeSpawn') fs.writeFileSync(${JSON.stringify(path.join(enabled.root, 'worker-started'))}, '');
+    };
+    require(${JSON.stringify(path.join(__dirname, 'fixtures/delivery-spawn.cjs'))});
   `);
-  const child = enabled.launch({ NODE_OPTIONS: `--require="${preload.replaceAll('\\', '/')}"` });
+  const nodeOptions = [process.env.NODE_OPTIONS, `--require="${preload.replaceAll('\\', '/')}"`].filter(Boolean).join(' ');
+  const child = enabled.launch({ NODE_OPTIONS: nodeOptions, ARGUS_S3A_OWNER_KEY: ownerKey });
   try {
     await enabled.health(child.pid);
+    if (busy === 2) {
+      const sockets = new Set();
+      enabled.cleanup.push(() => { for (const socket of sockets) socket.terminate(); });
+      const plain = await connect(enabled, sockets, 'frozen-unverified');
+      plain.send({ type: 'send', text: 'Inspect the inventory', mode: 'edit' });
+      await plain.wait(frame => frame.type === 'providerNotice' && /identity.*uncertain/i.test(frame.message ?? ''));
+      assert.equal(fs.existsSync(path.join(enabled.root, 'worker-started')), false);
+      assert.equal(store.journal('startup-recovery').state, 'unknown');
+      fs.unlinkSync(hold);
+      await ownerCommand(enabled, ownerKey, 'status');
+    }
     await until(() => store.journal('startup-recovery').state === 'acknowledged');
+    assert.deepEqual((await enabled.health(child.pid)).hubDataDir, { source: 'config', state: 'ready' });
+    if (busy) assert.match(child.diagnostics, /shadow_config_read_failed EBUSY/);
   } catch (error) {
     t.diagnostic(child.diagnostics);
     throw error;
   }
   assert.equal(store.usedUnits(), 0);
   assert.equal(fs.existsSync(path.join(enabled.root, 'unexpected-admission')), false);
+  assert.equal(fs.existsSync(path.join(enabled.root, 'worker-started')), false);
+  if (busy) return;
 
   const disabled = await fixture(t);
   disabled.settings({ hubInterlock: false });
   const offChild = disabled.launch();
   await disabled.health(offChild.pid);
   assert.equal(fs.existsSync(path.join(disabled.root, 'hub-interlock.sqlite')), false);
+});
+
+for (const detachedMode of [false, true]) test(detachedMode
+  ? 'SP-F1 recovered settings that change the graph lease explain the restart requirement'
+  : 'SP-F1 a plain daemon send completes after two startup config read failures', async t => {
+  const f = await fixture(t);
+  const sockets = new Set();
+  f.cleanup.push(() => { for (const socket of sockets) socket.terminate(); });
+  f.settings({ defaultProvider: 'claude', detachedMode });
+  const preload = path.join(f.root, 'config-busy.cjs');
+  fs.writeFileSync(preload, `
+    const fs = require('node:fs');
+    const read = fs.readFileSync;
+    let failures = 2;
+    fs.readFileSync = function(file, ...args) {
+      if (file === process.env.ARGUS_CONFIG && failures-- > 0)
+        throw Object.assign(Error('fixture busy settings'), { code: 'EBUSY' });
+      return read.call(this, file, ...args);
+    };
+    require(${JSON.stringify(path.join(__dirname, 'fixtures/delivery-spawn.cjs'))});
+  `);
+  const nodeOptions = [process.env.NODE_OPTIONS, `--require="${preload.replaceAll('\\', '/')}"`].filter(Boolean).join(' ');
+  const child = f.launch({ NODE_OPTIONS: nodeOptions });
+  await f.health(child.pid);
+  assert.equal(child.diagnostics.match(/shadow_config_read_failed EBUSY/g)?.length, 2);
+  const plain = await connect(f, sockets, 'plain-after-config-recovery');
+  plain.send({ type: 'send', text: 'Inspect ordinary inventory', mode: 'edit' });
+  const result = await plain.wait(frame => frame.type === 'done' || frame.type === 'providerNotice' && frame.error);
+  if (detachedMode) assert.match(result.message, /Restart the daemon/);
+  else {
+    assert.equal(result.type, 'done', result.message);
+    assert.ok(plain.frames.some(frame => frame.type === 'sessionId'));
+  }
+  assert.equal(fs.existsSync(path.join(f.root, 'hub-interlock.sqlite')), false);
 });
 
 test('personal config seals a fresh graph and a restart needs no detached environment flags', async t => {

@@ -3,6 +3,8 @@ import * as fs from 'fs';
 import type { Database } from './agentGraph';
 import { inImmediateTransaction, withDurableLedger } from './durableSqlite';
 
+const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string, options: { readOnly: boolean }) => Database };
+
 // Durable local half of the Hub-centric interlock (design "Identity, pending transitions
 // and cancellation" and "Admission phases"). Nothing here talks to the Hub: the store
 // records only what Argus itself must remember across a crash, so that a lost reply or a
@@ -186,6 +188,40 @@ const SCHEMA = `
   CREATE TRIGGER IF NOT EXISTS hub_pin_journal_company AFTER INSERT ON hub_dispatch_journal
     BEGIN INSERT INTO hub_journal_company SELECT NEW.op_key,company FROM hub_identity WHERE key=NEW.identity_key AND company IS NOT NULL; END;`;
 
+type StoreMeta = { store_id: string; lost_state: number };
+function readStoreMarker(file: string): string | undefined {
+  try { return fs.readFileSync(file + '.store-id', 'utf8').trim() || undefined; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+function storeIdentityLost(marker: string | undefined, row: StoreMeta | undefined): boolean {
+  return row?.lost_state === 1 || marker !== undefined && marker !== row?.store_id;
+}
+
+/** Cold startup evidence. Refuse an unsupported journal mode without opening SQLite. */
+export function hasDurableHubAuthority(file: string): boolean {
+  const marker = readStoreMarker(file);
+  let fd: number;
+  try { fd = fs.openSync(file, 'r'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return storeIdentityLost(marker, undefined);
+    throw error;
+  }
+  try {
+    // SQLite header bytes 18 and 19 encode the write and read format versions.
+    const versions = Buffer.alloc(2);
+    if (fs.readSync(fd, versions, 0, 2, 18) !== 2 || versions[0] !== 1 || versions[1] !== 1)
+      throw Error('hub_interlock_journal_unavailable');
+  } finally { fs.closeSync(fd); }
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const row = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
+    return storeIdentityLost(marker, row) || !!db.prepare("SELECT 1 FROM hub_company_authority WHERE mode <> 'legacy' LIMIT 1").get();
+  }
+  finally { db.close(); }
+}
+
 export class HubInterlockStore {
   private readonly supervised = new Map<string, () => boolean>();
 
@@ -211,7 +247,7 @@ export class HubInterlockStore {
   }
 
   private readMarker(): string | undefined {
-    try { return fs.readFileSync(this.markerFile, 'utf8').trim() || undefined; } catch { return undefined; }
+    return readStoreMarker(this.file);
   }
   // A marker beside the file records which store this was. A fresh store found next to an
   // old marker, or a store whose ID differs from it, means local state was lost or
@@ -233,19 +269,17 @@ export class HubInterlockStore {
       WHERE i.company=b.company AND i.binding_generation IS NOT NULL AND
         (i.state='managed' AND i.version<7 OR i.state='pending' AND i.prior_state='managed' AND i.version<8)`);
     db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
-    const row = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as
-      { store_id: string; lost_state: number } | undefined;
+    const row = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
+    const lostState = storeIdentityLost(marker, row);
     if (!row) {
       const storeId = randomUUID();
-      const lostState = marker !== undefined;
       db.prepare('INSERT INTO hub_meta VALUES(1,?,?)').run(storeId, lostState ? 1 : 0);
       return { storeId, lostState };
     }
-    if (marker !== undefined && marker !== row.store_id && row.lost_state === 0) {
+    if (lostState && row.lost_state === 0) {
       db.prepare('UPDATE hub_meta SET lost_state=1 WHERE id=1').run();
-      return { storeId: row.store_id, lostState: true };
     }
-    return { storeId: row.store_id, lostState: row.lost_state === 1 };
+    return { storeId: row.store_id, lostState };
   }
 
   private database<T>(action: (db: Database) => T): T { return withDurableLedger(this.file, action); }

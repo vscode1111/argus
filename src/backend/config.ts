@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { latchHubShadowSwitch } from './hubShadowSwitch';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -136,6 +137,7 @@ export const DEFAULT_CONFIG: ArgusConfig = {
 
 let cachedConfig: ArgusConfig | null = null;
 let cachedMtime = 0;
+let configReadFailed = false;
 
 type HubDataSelection = { source: 'config' | 'env' | 'none'; directory?: string };
 let selectedHubData: HubDataSelection | undefined;
@@ -147,7 +149,7 @@ function fullyQualified(value: unknown): value is string {
 
 /** Keep discovery and diagnostics on the same selection until restart. */
 export function selectHubData(config?: ArgusConfig): HubDataSelection {
-  if (selectedHubData) return selectedHubData;
+  if (selectedHubData && !config) return selectedHubData;
   const override = process.env.ARGUS_HUB_DATA;
   if (override) return selectedHubData = { source: 'env', directory: override };
   const hubData = (config ?? readConfig()).hubData;
@@ -213,15 +215,28 @@ export function publicSettings(config: ArgusConfig) {
   return settings;
 }
 
+function readConfigSnapshot(): { contents: string; settings: Record<string, unknown> } {
+  try {
+    const contents = fs.readFileSync(CONFIG_PATH, 'utf-8');
+    const parsed = JSON.parse(contents);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid settings file');
+    return { contents, settings: parsed };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') configReadFailed = true;
+    throw error;
+  }
+}
+
+export function readConfigFile(): Record<string, unknown> { return readConfigSnapshot().settings; }
+
 export function readConfig(failClosedForVpn = false): ArgusConfig {
   try {
     migrateConfig();
     const mtime = fs.statSync(CONFIG_PATH).mtimeMs;
-    if (!failClosedForVpn && cachedConfig && mtime === cachedMtime) return cachedConfig;
-    const raw = fs.readFileSync(CONFIG_PATH, 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid settings file');
-    const { codexCapacityRetries, codexCapacityRetryDelay, ...stored } = parsed;
+    if (!failClosedForVpn && !configReadFailed && cachedConfig && mtime === cachedMtime) return cachedConfig;
+    const { codexCapacityRetries, codexCapacityRetryDelay, ...stored } = readConfigFile() as
+      Partial<ArgusConfig> & { codexCapacityRetries?: number; codexCapacityRetryDelay?: number };
+    configReadFailed = false;
     const config = { ...DEFAULT_CONFIG, ...stored,
       errorRetryMaxRetries: stored.errorRetryMaxRetries ?? codexCapacityRetries ?? DEFAULT_CONFIG.errorRetryMaxRetries,
       errorRetryDelay: stored.errorRetryDelay ?? codexCapacityRetryDelay ?? DEFAULT_CONFIG.errorRetryDelay,
@@ -231,9 +246,13 @@ export function readConfig(failClosedForVpn = false): ArgusConfig {
     latchHubShadowSwitch(config);
     return config;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') latchHubShadowSwitch(cachedConfig);
-    else console.warn('[hub-shadow] shadow_config_read_failed', (error as NodeJS.ErrnoException).code ?? 'invalid_config');
-    if (failClosedForVpn && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') latchHubShadowSwitch(cachedConfig);
+    else {
+      configReadFailed = true;
+      console.warn('[hub-shadow] shadow_config_read_failed', code ?? 'invalid_config');
+    }
+    if (failClosedForVpn && configReadFailed) {
       return { ...(cachedConfig || DEFAULT_CONFIG), claudeVpnMode: 'unavailable', codexVpnMode: 'unavailable' };
     }
     if (cachedConfig) return cachedConfig;
@@ -241,15 +260,71 @@ export function readConfig(failClosedForVpn = false): ArgusConfig {
   }
 }
 
+export function readVerifiedConfig(): ArgusConfig | undefined {
+  const config = readConfig(true);
+  return configReadFailed ? undefined : config;
+}
+
+/** Retry once before committing to the process-wide startup settings. */
+export function readStartupConfig(): ArgusConfig | undefined {
+  return readVerifiedConfig() ?? readVerifiedConfig();
+}
+
+function writableSnapshot(): ReturnType<typeof readConfigSnapshot> | undefined {
+  try { return readConfigSnapshot(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+function retryConfigFileOperation(operation: () => void, revalidate?: () => void): void {
+  for (let attempt = 0; ; attempt++) {
+    try { operation(); return; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== 'win32' || attempt === 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '')) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * 2 ** attempt);
+    }
+    revalidate?.();
+  }
+}
+
 export function writeConfig(config: ArgusConfig): boolean {
+  if (configReadFailed) return false;
+  let temporary: string | undefined;
   try {
     migrateConfig();
+    const original = writableSnapshot();
+    // Settings writers own the known keys. Keep the current file's private options.
+    const known = Object.fromEntries(Object.entries(config).filter(([key]) =>
+      Object.prototype.hasOwnProperty.call(DEFAULT_CONFIG, key)));
+    const settings = original ? { ...original.settings, ...known } : config;
     fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n');
-    cachedConfig = config;
+    const tempFile = CONFIG_PATH + '.' + randomUUID() + '.tmp';
+    const fd = fs.openSync(tempFile, 'wx', 0o600);
+    temporary = tempFile;
+    try {
+      fs.writeFileSync(fd, JSON.stringify(settings, null, 2) + '\n');
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    retryConfigFileOperation(() => fs.renameSync(tempFile, CONFIG_PATH), () => {
+      if (writableSnapshot()?.contents !== original?.contents) throw Error('Settings changed during replacement');
+    });
+    temporary = undefined;
+    cachedConfig = { ...DEFAULT_CONFIG, ...settings };
+    cachedMtime = -1;
     return true;
   } catch (err) {
     console.error(`[argus] Failed to write config to ${CONFIG_PATH}:`, (err as Error).message);
     return false;
+  } finally {
+    if (temporary) {
+      const owned = temporary;
+      try { retryConfigFileOperation(() => fs.unlinkSync(owned)); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+          console.error(`[argus] Failed to remove temporary config ${owned}:`, (error as Error).message);
+      }
+    }
   }
 }
