@@ -313,6 +313,32 @@ export class HubInterlockStore {
       { storeId: string; version: number; mode: CompanyMode; generation: number } | undefined;
   }
 
+  /**
+   * One read of everything the ordinary proof needs from the authority, valid only for the current store: the marker
+   * and the durable store ID must still be this store's and the durable lost-state flag clear (as unboundAuthority checks).
+   */
+  ordinarySnapshot(identityKey: string, company: string): { record?: IdentityRecord; mode: CompanyMode; inFlight: string[];
+    bindings: { identityKey: string; company: string; team: string }[] } | undefined {
+    if (this.readMarker() !== this.storeId) return undefined;
+    // Metadata, identity and bindings come from one read transaction, so no peer commit can slip between them.
+    // Read-only: a missing file (marker retained) fails to open instead of being created empty.
+    return withDurableLedger(this.file, db => {
+      db.exec('BEGIN');
+      try {
+        const meta = db.prepare('SELECT store_id AS storeId, lost_state AS lost FROM hub_meta WHERE id=1').get() as { storeId: string; lost: number } | undefined;
+        if (!meta || meta.storeId !== this.storeId || meta.lost !== 0) return undefined;
+        const mode = (db.prepare('SELECT mode FROM hub_company_authority WHERE company=?').get(key(company, 'company')) as { mode: CompanyMode } | undefined)?.mode ?? 'legacy';
+        // Identities of the company whose binding is in flight (adopt or import pending) or missing (managed, no row).
+        const inFlight = (db.prepare(`SELECT key FROM hub_identity WHERE company=? AND key<>? AND key NOT LIKE 'launch:%' AND (state='pending' AND transition_kind IN ('adopt','import')
+          OR state='managed' AND key NOT IN (SELECT identity_key FROM hub_binding))`).all(key(company, 'company'), key(identityKey, 'identity')) as { key: string }[])
+          .map(row => row.key);
+        return { record: selectIdentity(db, identityKey), mode, inFlight, bindings: db.prepare(
+          'SELECT identity_key AS identityKey, company, team FROM hub_binding WHERE company=? OR identity_key=?')
+          .all(key(company, 'company'), key(identityKey, 'identity')) as { identityKey: string; company: string; team: string }[] };
+      } finally { db.exec('ROLLBACK'); }
+    }, { readOnly: true });
+  }
+
   hiddenKeys(): Set<string> {
     const rows = this.database(db => db.prepare("SELECT key FROM hub_identity WHERE hidden=1 AND key NOT LIKE 'launch:%'").all());
     return new Set((rows as { key: string }[]).map(row => row.key));

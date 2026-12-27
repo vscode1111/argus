@@ -53,7 +53,28 @@ export interface HubGrantStore {
   holderGrant(agentToken: unknown, targetKey: string, action: 'stop' | 'inject'): { grantId: string } | undefined;
 }
 /** What the agent graph says about a session's company. `ambiguous` covers several companies or archived membership. */
-export type GraphEvidence = { kind: 'none' } | { kind: 'company'; company: string; multipleScopes?: true } | { kind: 'ambiguous' };
+export type GraphEvidence = { kind: 'none' } | { kind: 'company'; company: string; multipleScopes?: true;
+  /** Goal-exact membership; absent when the source cannot say, which never proves a session ordinary. */
+  goals?: { company: string; goal: string; archived: boolean }[] } | { kind: 'ambiguous' };
+
+/** One test for "this goal is a bound team", shared by the command gate and the ordinary proof. */
+const teamBound = (bindings: { team: string }[], goal: unknown) => bindings.some(binding => binding.team && binding.team === goal);
+/** The pilot's own goals (a team of any binding, pending ones included) and sessions (a binding or a managed record). */
+export function pilotScope(store: HubInterlockStore, company: string) {
+  const bindings = store.companyBindings(company);
+  return {
+    goal: (value: unknown, goal: unknown) => value === company && teamBound(bindings, goal),
+    session: (value: unknown) => {
+      const id = canonicalSessionId(value);
+      if (typeof id !== 'string' || !/^(codex|claude):[\w-]+$/.test(id)) return false;
+      if (bindings.some(binding => binding.identityKey === id)) return true;
+      try {
+        const identity = store.identity(id);
+        return identity?.company === company && identity.state === 'managed';
+      } catch { throw Error('hub_identity_unavailable'); }
+    },
+  };
+}
 
 /** A definite non-delivery: the request never reached a Hub, so nothing can have committed. */
 export class HubUnavailable extends Error { constructor() { super('hub_unavailable'); } }
@@ -125,6 +146,8 @@ export interface HubInterlockOptions {
   hub?: HubClient;
   grants?: HubGrantStore;
   evidenceOf?: (sessionId: string) => GraphEvidence;
+  /** Everything the graph records about a session, for the ordinary proof. Defaults to the live graph. */
+  membershipOf?: (sessionId: string) => ReturnType<import('./agentGraph').AgentGraph['sessionMembership']>;
   admitTimeoutMs?: number;
   now?: () => number;
   alive?: (pid: number) => boolean;
@@ -160,10 +183,15 @@ function processAlive(pid: number): boolean {
 // Required at call time: agentGraphRequests pulls in the providers that import this module.
 export function graphEvidence(sessionId: string): GraphEvidence {
   const { agentGraphService } = require('./agentGraphRequests') as typeof import('./agentGraphRequests');
-  const membership = agentGraphService().store.sessionMembership(sessionId);
+  return evidenceFromMembership(agentGraphService().store.sessionMembership(sessionId));
+}
+export function evidenceFromMembership(membership: ReturnType<import('./agentGraph').AgentGraph['sessionMembership']>): GraphEvidence {
   const [company, ...others] = membership.companies;
   if (others.length) return { kind: 'ambiguous' };
-  if (company) return { kind: 'company', company, ...(membership.multipleScopes && { multipleScopes: true }) };
+  if (company) {
+    return { kind: 'company', company, ...(membership.multipleScopes && { multipleScopes: true }),
+      goals: membership.goals.map(each => ({ ...each })) };
+  }
   return membership.archived || membership.providerOwned ? { kind: 'ambiguous' } : { kind: 'none' };
 }
 
@@ -215,6 +243,7 @@ export class HubInterlock {
   private readonly hub: HubClient;
   private readonly grants: HubGrantStore;
   private readonly evidenceOf: (sessionId: string) => GraphEvidence;
+  private readonly membershipOf: NonNullable<HubInterlockOptions['membershipOf']>;
   private readonly admitTimeoutMs: number;
   private readonly now: () => number;
   private readonly pilotCompany?: string;
@@ -239,6 +268,12 @@ export class HubInterlock {
       const node = this.store.managedNode(sessionId);
       return node ? { kind: 'company', company: node.company } : graph(sessionId);
     };
+    // Read-only for the proof: a graph not yet opened by this process throws (refusal) instead of being created.
+    this.membershipOf = options.membershipOf ?? (sessionId => {
+      const graph = (require('./agentGraphRequests') as typeof import('./agentGraphRequests')).initializedAgentGraphService();
+      if (!graph) throw Error('graph_not_initialized');
+      return graph.store.sessionMembership(sessionId);
+    });
     this.admitTimeoutMs = options.admitTimeoutMs ?? ADMIT_TIMEOUT_MS;
     this.now = options.now ?? (() => performance.now());
     this.pilotCompany = options.pilotCompany;
@@ -319,6 +354,41 @@ export class HubInterlock {
       return this.store.reclassify(sessionId, record.version, 'plain');
     }
     return record;
+  }
+  /**
+   * Positive proof that a session of the pilot company is ordinary work, disjoint from the pilot. One canonical key
+   * throughout. Graph: the pilot company only, no archived or provider-owned membership, live goals only, none bound.
+   * Authority: one read of the current store (marker, store ID and durable lost-state flag), whose identity is absent
+   * or a plain or unknown record with no launch, hidden flag, binding or retained management flag. Policy after a
+   * committed owner release: the record is clean plain and its binding is retired, so the session is ordinary again
+   * when its goals are live and unbound (the release is the owner's explicit return to local control); an aborted
+   * release keeps the managed prior state and stays refused. Anything unreadable, ambiguous or changed is not ordinary.
+   * Until the import idle proof exists (slice A8-a) it is also false unless the pilot company is in hub mode: in frozen
+   * the Hub may already hold sessions Argus has not bound (supervisor decision 2026-12-27, Q1 (b)); revisit when A8-a
+   * lands. Read-only: it never retries a launch bind or writes an identity, so a memory-only quarantine is refused as is.
+   */
+  ordinary(sessionId: string): boolean {
+    const company = this.pilotCompany;
+    if (!company) return false;
+    try {
+      const id = canonicalSessionId(sessionId);
+      // Not isHidden: it may retry the bind and write. The snapshot below checks the durable hidden flag.
+      if (this.unboundSessions.has(id)) return false;
+      const membership = this.membershipOf(id);
+      if (membership.companies.length !== 1 || membership.companies[0] !== company || membership.archived || membership.providerOwned
+        || !membership.goals.length || membership.goals.some(each => each.archived || each.company !== company)) return false;
+      const snapshot = this.store.ordinarySnapshot(id, company);
+      // A binding of this session in any company disqualifies it; a team binding counts only in the pilot company.
+      if (!snapshot || snapshot.mode !== 'hub' || snapshot.bindings.some(binding => binding.identityKey === id
+        || binding.company === company && membership.goals.some(each => teamBound([binding], each.goal)))) return false;
+      // A co-member whose binding is still in flight (pending adopt or import) or missing makes the goal bound already.
+      for (const other of snapshot.inFlight) {
+        if (this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal))) return false;
+      }
+      const record = snapshot.record;
+      return !record || (record.state === 'plain' || record.state === 'unknown') && !record.hidden && !record.launchId
+        && !record.transitionId && record.bindingGeneration === undefined && record.priorState !== 'managed';
+    } catch { return false; }
   }
   /** The caller's own managed node, or undefined: what a delegated action needs to prove, read from the identity record. */
   callerNode(sessionId: string): ManagedNode | undefined {
@@ -628,6 +698,17 @@ export class HubInterlock {
     return this.grants.holderGrant(target.token, approved.key, 'inject') ? undefined : 'hub_grant_required';
   }
   /**
+   * SP-A7: an inject into a running pilot turn needs `hub` mode with the generation seen at admission,
+   * as a start does. Returns that generation, or the refusal; other companies have no pilot authority.
+   */
+  pilotInjectAuthority(approved: IdentityRecord, generation?: number): { generation?: number; code?: string } {
+    if (!this.pilotCompany || approved.company !== this.pilotCompany) return {};
+    let authority: { mode: CompanyMode; generation: number };
+    try { authority = this.store.companyMode(this.pilotCompany); } catch { return { code: 'hub_identity_unavailable' }; }
+    if (authority.mode !== 'hub' || (generation !== undefined && authority.generation !== generation)) return { code: 'hub_company_frozen' };
+    return { generation: authority.generation };
+  }
+  /**
    * Runs inside the intent transaction (see HubInterlockStore.claimIntent). The selection and
    * mode frozen at admission must equal the current authority, the live session and what the
    * provider actually put in the native request; an A/B/A change in between fails one of them.
@@ -773,13 +854,19 @@ function refuseRepeated(record: JournalRecord): never {
 /** Injection into a running managed turn: local, by the owner or a holder with a still-valid grant. */
 class ManagedInjectGate implements HubWriteGate {
   readonly kind: HubWriteKind = 'inject';
+  private readonly pilotGeneration?: number;
   constructor(private readonly interlock: HubInterlock, private readonly target: AdmittedTarget, private readonly approved: IdentityRecord) {
     if (target.principal !== 'owner-ui' && interlock.stillManaged(target, approved)) {
       refuse('hub_grant_required', 'A valid delegated grant is required to write into this running turn');
     }
+    const { generation, code } = interlock.pilotInjectAuthority(approved);
+    if (code === 'hub_identity_unavailable') refuse(code, 'Managed identity uncertain: the identity store or graph is unavailable');
+    if (code) refuse('hub_company_frozen', 'Pilot authority is not active');
+    this.pilotGeneration = generation;
   }
   check(kind: HubWriteKind): void {
-    const code = this.interlock.checkTarget(this.target, kind) ?? this.interlock.stillManaged(this.target, this.approved);
+    const code = this.interlock.checkTarget(this.target, kind) ?? this.interlock.stillManaged(this.target, this.approved)
+      ?? (this.pilotGeneration === undefined ? undefined : this.interlock.pilotInjectAuthority(this.approved, this.pilotGeneration).code);
     if (code) throw new HubWriteRefused(code, code === 'hub_cancelled');
   }
   commit(kind: HubWriteKind, consume?: () => void): void { this.check(kind); consume?.(); }
