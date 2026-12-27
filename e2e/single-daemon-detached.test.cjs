@@ -745,6 +745,25 @@ test('tsx daemon launcher loads the explicitly configured Vault', async t => {
   await until(async () => (await f.health(serving.pid)).hubVaultLib?.keyLoaded === true, 5000);
 });
 
+test('tsx launcher reads the service key through the worker (SP-A3)', async t => {
+  const f = await fixture(t);
+  f.settings({ hubVaultLib: fixtureVault(f) });
+  const source = path.resolve(process.env.ARGUS_TEST_SOURCE_ROOT || path.join(__dirname, '..'));
+  const launcher = path.join(source, 'node_modules/tsx/dist/cli.mjs');
+  const probe = path.join(f.root, 'tsx-key.cjs');
+  fs.writeFileSync(probe, `
+    require(${JSON.stringify(path.join(source, 'src/backend/config.ts'))}).selectHubVaultLib(
+      require(${JSON.stringify(path.join(source, 'src/backend/config.ts'))}).readConfig());
+    require(${JSON.stringify(path.join(source, 'src/backend/hubPeerKeys.ts'))}).vaultServiceKey().then(key => {
+      process.exitCode = key.toString('hex') === process.env.ARGUS_TEST_HUB_KEY ? 0 : 2;
+      key.fill(0);
+    }, error => { console.error(error.message); process.exitCode = 1; });
+  `);
+  const child = f.launch({}, launcher, [probe]);
+  await until(() => child.exitCode !== null, 10000);
+  assert.equal(child.exitCode, 0, child.diagnostics);
+});
+
 test('authenticated fresh vault proof rejects a stale successful startup read', async t => {
   const f = await fixture(t);
   const marker = path.join(f.root, 'reject-vault');
@@ -1190,14 +1209,12 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   f.env[ENV_KEY_NAME] = sealingKey.toString('hex');
   f.env.ARGUS_TEST_SEALED_PEERS = sealContent('HUB_ARGUS_SERVICE_KEY=' + key.toString('hex'), sealingKey);
   sealingKey.fill(0);
-  const vaultFixture = path.join(f.root, 'vault-fixture-preload.cjs');
-  fs.writeFileSync(vaultFixture, `
-    const fs = require('node:fs');
-    const peerPath = require('node:path').join(process.env.ARGUS_TEST_RUNTIME_HOME, '.agents', 'companies', 'scub111g', 'credentials', '.hub-peers');
-    const sealedPeers = process.env.ARGUS_TEST_SEALED_PEERS;
-    const readFile = fs.readFileSync;
-    fs.readFileSync = (file, ...args) => file === peerPath ? sealedPeers : readFile(file, ...args);
-  `);
+  // The sealed file sits at the default peer path of the fixture home, so the daemon thread, the probe child and
+  // the key-read worker all read it from disk; a main-thread patch of fs would not reach the worker (SP-A3).
+  const peerPath = path.join(f.env.ARGUS_TEST_RUNTIME_HOME, '.agents', 'companies', 'scub111g', 'credentials', '.hub-peers');
+  fs.mkdirSync(path.dirname(peerPath), { recursive: true });
+  fs.writeFileSync(peerPath, f.env.ARGUS_TEST_SEALED_PEERS);
+  delete f.env.ARGUS_TEST_SEALED_PEERS;
   const bridge = net.createServer(socket => {
     streams.add(socket);
     socket.on('error', error => { if (error.code !== 'ECONNRESET') throw error; });
@@ -1231,8 +1248,6 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
   const entry = path.join(installed, 'daemon.js');
   fs.writeFileSync(entry, `
     require(${JSON.stringify(privateHome)});
-    require(${JSON.stringify(vaultFixture)});
-    process.execArgv.push('--require', ${JSON.stringify(vaultFixture)});
     for (const name of ['ARGUS_HUB_DATA', 'ARGUS_VAULT_LIB', 'ARGUS_HUB_PEERS_FILE']) {
       if (process.env[name] !== undefined) throw Error('Private launch unexpectedly inherited ' + name);
     }
