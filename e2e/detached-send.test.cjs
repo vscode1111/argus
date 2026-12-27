@@ -416,6 +416,64 @@ for (const provider of ['codex', 'claude']) test('SP-F2 unlisted supervised ' + 
     assert.equal((await command('release', { sessionId: provider === 'claude' ? owner : operation.sessionId })).code, 'hub_transition_outstanding');
   });
 
+for (const stage of ['admission', 'completion', 'close']) test('SP-F3 correction real Codex ' + stage + ' with a journal write error',
+  supervisedPilotBuild, async t => {
+    const pilot = await providerEndPilot(t);
+    const { server, store, control, operation, operations, company } = pilot;
+    const { DatabaseSync } = require('node:sqlite');
+    const sql = (file, action) => {
+      const db = new DatabaseSync(file);
+      try { db.exec('PRAGMA busy_timeout=5000'); return action(db); } finally { db.close(); }
+    };
+    const execute = statement => sql(store.file, db => db.exec(statement));
+    const state = stage === 'completion' ? 'terminal' : 'admitted';
+    execute("CREATE TRIGGER f3_write_failure BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state='" + state
+      + "' BEGIN SELECT RAISE(ABORT,'fixture write error'); END");
+    const receipt = () => sql(path.join(server.dir, 'graph.sqlite.detached.sqlite'), db =>
+      db.prepare('SELECT status,native,outcome FROM detached_send_v1 WHERE session=?').get(operation.sessionId));
+    const offset = server.spawns.length;
+    const initial = await control('send', 'worker', 'f3-held', stage === 'completion' ? 'Complete stocktake' : 'Hold inventory');
+    assert.ok(initial.receipt, JSON.stringify(initial));
+    const key = await providerAdmission(pilot, offset);
+    const native = await providerStart(server, offset, false, operation.sessionId);
+    if (stage === 'admission') {
+      assert.equal(store.journal(key).state, 'intent');
+      assert.equal(receipt().status, 'admitted');
+      const turn = receipt().native;
+      assert.equal(providerExited(native.pid), false);
+      execute('DROP TRIGGER f3_write_failure');
+      await until(() => store.journal(key).state === 'admitted');
+      assert.equal(store.journal(key).nativeTurn, turn);
+      return;
+    }
+    if (stage === 'close') {
+      assert.equal(receipt().status, 'admitted');
+      process.kill(native.pid);
+      await until(() => store.journal(key).outcome === 'owner_lost');
+      assert.equal(store.journal(key).nativeTurn, receipt().native);
+    } else {
+      await until(() => receipt()?.status === 'terminal');
+      assert.equal(store.journal(key).state, 'admitted');
+      assert.equal(providerExited(native.pid), false);
+      assert.notEqual((await control('send', 'review', 'f3-pending')).exit, 0);
+    }
+    execute('DROP TRIGGER f3_write_failure');
+    if (stage === 'completion') await until(() => ['terminal', 'acknowledged'].includes(store.journal(key)?.state));
+    const next = await control('send', 'review', 'f3-recovered');
+    assert.equal(next.receipt?.status, 'admitted', JSON.stringify(next));
+    await until(() => receipt()?.status === 'terminal');
+    const finished = receipt();
+    assert.equal(finished.outcome, stage === 'close' ? 'interrupted' : 'success');
+    assert.equal(finished.native, store.journal(key).nativeTurn);
+    await until(() => operations.lookup(company, key).nativeTurn === finished.native);
+    if (stage === 'completion') assert.equal(providerExited(native.pid), false);
+    else {
+      const mark = server.spawns.length;
+      assert.equal((await control('send', 'worker', 'f3-same-worker')).receipt?.status, 'admitted');
+      assert.equal(server.spawns.slice(mark).filter(event => event.type === 'nativeStart' && event.sessionId === operation.sessionId).length, 1);
+    }
+  });
+
 for (const receivedResult of [false, true]) test(
   `SP-F2 correction retries terminal persistence after ${receivedResult ? 'result then close' : 'observed close'}`, supervisedPilotBuild, async t => {
     const pilot = await providerEndPilot(t, 'claude');

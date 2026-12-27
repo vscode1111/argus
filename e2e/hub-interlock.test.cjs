@@ -323,6 +323,38 @@ test('journal: an operation ID whose admission came back unknown is refused on r
   assert.equal(turnStarts(), 0);
 });
 
+for (const [failure, reply] of [['markRefused', () => ({ result: 'refused', code: 'capacity' })],
+  ['markAbandoned', request => ({ ...authorized(request), bindingGeneration: -1 })],
+  ['markUnknown', () => { throw new HubOutcomeUnknown(); }]]) test(`SP-F3 authorize: a failed ${failure} write is unknown to the caller and settles after recovery`, async t => {
+  const store = new HubInterlockStore(storeFile());
+  makeManaged(store, 'codex:managed-f3', SELECTION);
+  store.setCompanyMode('acme', 'hub', 1);
+  const { HubAdapter } = require(path.join(out, 'backend/hubAdapter'));
+  const admits = [];
+  let reconciliations = 0;
+  const client = { admit: async request => { admits.push(request); return admits.length === 1 ? reply(request) : authorized(request); },
+    decide: () => Promise.reject(new HubUnavailable()), report: async () => {},
+    lookup: async operationKey => ({ operationKey, state: 'unknown-key' }) };
+  interlock(store, client, { pilotCompany: 'acme', reconcilePilot: () => {
+    ++reconciliations;
+    return HubAdapter.reconcile(store, client, 'acme');
+  } });
+  const { runtime, turnStarts } = codexSession({ sessionId: 'codex:managed-f3' });
+  const db = new (require('node:sqlite').DatabaseSync)(store.file);
+  t.after(() => db.close());
+  db.exec("CREATE TRIGGER reject_settle BEFORE UPDATE ON hub_dispatch_journal WHEN NEW.state<>'reserved' BEGIN SELECT RAISE(ABORT,'fixture disk error'); END");
+  const admission = { operationKey: 'scheduler-op-f3-' + failure, automatic: true, valid: () => true, admitted() {} };
+  await assert.rejects(runtime.send({ text: 'managed', mode: 'edit' }, admission), error => error.code === 'hub_admission_unknown');
+  assert.equal(journalOf(store, admits).state, 'reserved');
+  await until(() => store.pendingTransitions.get(admits[0].operationKey)?.retry, 4000);
+  db.exec('DROP TRIGGER reject_settle');
+  assert.equal(turnStarts(), 0);
+  await runtime.send({ text: 'next managed input', mode: 'edit' }, { ...admission, operationKey: admission.operationKey + '-next' });
+  assert.equal(turnStarts(), 1);
+  assert.equal(reconciliations, 2);
+  assert.equal(journalOf(store, admits).state, 'acknowledged');
+});
+
 test('journal: a request that never reached a Hub may ask for the same right again', async () => {
   const store = new HubInterlockStore(storeFile());
   makeManaged(store, 'codex:managed-down', SELECTION);

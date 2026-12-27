@@ -99,7 +99,7 @@ export interface HubWriteGate {
   /** Correlated evidence that the native turn exists (a reply naming it). */
   admitted(nativeTurn?: string, liveProof?: () => boolean): void;
   /** Correlated evidence that the native turn ended. UI completion is not evidence. */
-  ended(outcome: string, nativeTurn?: string): void;
+  ended(outcome: string, nativeTurn?: string, persisted?: () => void): void;
   /** Every exit. Before commit: one durable abandoned fact and one report. After commit: no change. */
   close(): void;
 }
@@ -251,7 +251,9 @@ export class HubInterlock {
 
   tagPrincipal(input: object, principal: HubPrincipal, token?: unknown): void { this.principals.set(input, { principal, token }); }
   async recoverPilotAtStartup(): Promise<void> {
-    if (this.pilotCompany && this.store.companyMode(this.pilotCompany).mode !== 'legacy') await this.reconcilePilot?.();
+    if (!this.pilotCompany || this.store.companyMode(this.pilotCompany).mode === 'legacy') return;
+    if (this.reconcilePilot) await this.reconcilePilot();
+    else this.store.retryTransitions();
   }
   // A send nobody tagged and no scheduler names is `derived` (an error retry, a continuation):
   // managed work refuses it rather than guessing which request it repeats.
@@ -553,36 +555,42 @@ export class HubInterlock {
     }
     catch (error) {
       if (sentAt === undefined || error instanceof HubUnavailable) {
-        this.store.markRefused(operationKey, 'hub_unavailable');
+        this.settle(operationKey, () => this.store.markRefused(operationKey, 'hub_unavailable'));
         refuse('hub_unavailable', 'Hub unavailable: managed work cannot start');
       }
       // A timeout or a lost reply is unknown; nothing is written and nothing is retried (row 13).
-      this.store.markUnknown(operationKey);
+      this.settle(operationKey, () => this.store.markUnknown(operationKey));
       refuse('hub_admission_unknown', 'Hub admission outcome unknown; nothing was written');
     }
     // A reply that lands after the timeout is as uncertain as no reply, whatever the timer did.
     if (this.now() - sentAt > this.admitTimeoutMs) {
-      this.store.markUnknown(operationKey);
+      this.settle(operationKey, () => this.store.markUnknown(operationKey));
       refuse('hub_admission_unknown', 'Hub admission reply arrived too late; nothing was written');
     }
     if (reply.result === 'refused') {
-      this.store.markRefused(operationKey, reply.code);
+      const { code } = reply;
+      this.settle(operationKey, () => this.store.markRefused(operationKey, code));
       refuse(reply.code, `Hub refused the start: ${reply.code}`);
     }
     if (reply.result === 'existing') {
       // The Hub already holds this key (its journal outlived ours): that is its answer, never an authorization.
-      this.store.markRefused(operationKey, 'hub_operation_existing');
+      this.settle(operationKey, () => this.store.markRefused(operationKey, 'hub_operation_existing'));
       refuse('hub_operation_existing', `The Hub already holds this operation (${reply.state}); nothing was written`);
     }
     if (reply.operationKey !== operationKey || reply.bindingGeneration !== record.bindingGeneration) {
-      this.abandon(operationKey, 'hub_binding_changed');
+      if (!this.abandon(operationKey, 'hub_binding_changed')) this.settle(operationKey);
       refuse('hub_binding_changed', 'The Hub authorized a different binding');
     }
     if (!Number.isFinite(reply.windowMs) || reply.windowMs <= WINDOW_MARGIN_MS) {
-      this.abandon(operationKey, 'hub_window_passed');
+      if (!this.abandon(operationKey, 'hub_window_passed')) this.settle(operationKey);
       refuse('hub_window_passed', 'Hub authorization window is invalid or too short');
     }
     return sentAt + reply.windowMs - WINDOW_MARGIN_MS;
+  }
+  /** A failed state write keeps retrying in the background and the caller is told the outcome is unknown. */
+  private settle(operationKey: string, write?: () => unknown): void {
+    if (write && this.store.persistTransition(operationKey, write)) return;
+    refuse('hub_admission_unknown', 'Hub admission outcome unknown: the journal write is still pending');
   }
   private admissionRequest(operationKey: string, target: AdmittedTarget, record: IdentityRecord): HubAdmissionRequest {
     return { operationKey, digest: digestOf(record.key, target.input), identityKey: record.key, company: record.company,
@@ -645,11 +653,12 @@ export class HubInterlock {
     };
   }
   report(fact: HubFact): void { void this.hub.report(fact).catch(() => { /* the journal keeps the fact for later delivery */ }); }
-  abandon(operationKey: string, code: string): void {
+  abandon(operationKey: string, code: string): boolean {
     try {
-      const entry = this.store.markAbandoned(operationKey, code);
-      this.report({ operationKey, state: 'abandoned', version: entry.version, outcome: code });
-    } catch { /* the reservation stays until recovery; it never authorizes a second write */ }
+      return !!this.store.persistTransition(operationKey, () => this.store.markAbandoned(operationKey, code), entry => {
+        this.report({ operationKey, state: 'abandoned', version: entry.version, outcome: code });
+      });
+    } catch { return false; /* the reservation stays until recovery; it never authorizes a second write */ }
   }
 
   // --- launch and visibility ----------------------------------------------------------
@@ -820,10 +829,11 @@ class ManagedStartGate implements HubWriteGate {
       this.interlock.report({ operationKey: this.operationKey, state: 'admitted', version: entry.version, ...(nativeTurn && { nativeTurn }) });
     } catch { /* journal keeps `intent`: dispatch-uncertain until a fact or recovery */ }
   }
-  ended(outcome: string, nativeTurn?: string): void {
+  ended(outcome: string, nativeTurn?: string, persisted?: () => void): void {
     if (this.phase !== 'claimed' && this.phase !== 'admitted') return;
     this.phase = 'closed';
     this.interlock.store.recordProviderResult(this.operationKey, outcome, nativeTurn, entry => {
+      persisted?.();
       const turn = entry.nativeTurn ?? nativeTurn;
       this.interlock.report({ operationKey: this.operationKey, state: 'terminal', version: entry.version, outcome, ...(turn && { nativeTurn: turn }) });
     });

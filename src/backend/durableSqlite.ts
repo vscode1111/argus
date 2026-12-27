@@ -21,5 +21,5 @@ export function withDurableLedger<T>(file: string, action: (db: Database) => T, 
 /** BEGIN IMMEDIATE takes the write lock up front: every read in `action` is current. */
 export function inImmediateTransaction<T>(db: Database, action: (db: Database) => T): T {
   db.exec('BEGIN IMMEDIATE');
-  try { const result = action(db); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+  try { const result = action(db); db.exec('COMMIT'); return result; } catch (error) { try { db.exec('ROLLBACK'); } catch { /* Preserve the primary error. */ } throw error; }
 }
