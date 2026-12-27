@@ -421,6 +421,134 @@ test('scheduler: a report refused while the Hub was unavailable is not replayed 
   assert.deepEqual([admits.length, parent.turnStarts(), delivery.stats().reports], [1, 0, 0], 'recovery replayed the refused report');
 });
 
+// SP-A6 slice A6-1, Q5 (supervisor decisions of 2026-12-27, correction 4): a local refusal at entry keeps the report
+// when an owner action clears it: a frozen pilot company (thaw) or a pending transition (import or abort). It is retried
+// at the interval with no time limit and delivered once when the refusal clears. An unknown identity keeps it only with
+// the interlock's mark, set when the unbound exception's proof holds at the admission, whatever the company mode
+// (corrections 4 and 5; the session tests). The three unknown variants here have no such proof: their membership
+// evidence is ambiguous, so they drop whatever the pilot mode (none, `hub` or frozen). They and an unreadable identity
+// drop the report at the first refusal with a log line naming the edge and the code. A Hub decision still settles it.
+for (const [variant, kept] of [['hub_company_frozen', true], ['hub_identity_pending', true], ['hub_identity_unknown with ambiguous evidence while frozen', false],
+  ['hub_identity_unknown with ambiguous evidence', false], ['hub_identity_unknown with ambiguous evidence and the pilot in hub mode', false], ['hub_identity_unavailable', false]]) {
+  test(`scheduler: a managed report refused at entry with ${variant} is ${kept ? 'kept and delivered once' : 'dropped'}`, async t => {
+    const refusal = variant.split(' ')[0], pilot = variant === 'hub_company_frozen' || variant.includes(' while frozen') || variant.includes(' in hub mode');
+    const double = hubDouble();
+    // An unknown record with membership evidence stays unknown; with none the interlock would reclassify it.
+    const env = parentDelivery(t, double.client, { ...(pilot && { pilotCompany: 'acme' }),
+      ...(refusal === 'hub_identity_unknown' && { evidenceOf: () => ({ kind: 'ambiguous' }) }) });
+    const { store, graph, parent, child, delivery } = env;
+    const parentId = parent.state.sessionId;
+    const clears = [];
+    if (pilot) {
+      store.setCompanyMode('acme', variant.includes(' in hub mode') ? 'hub' : 'frozen', 1);
+      if (!variant.includes(' in hub mode')) clears.push(() => store.setCompanyMode('acme', 'hub', 2));
+    }
+    if (refusal === 'hub_identity_pending') {
+      store.beginTransition(parentId, 'release', 'release-a6', 'acme');
+      clears.push(() => store.resolveTransition(parentId, 'release-a6', 'abort'));
+    } else if (refusal === 'hub_identity_unknown' || refusal === 'hub_identity_unavailable') {
+      const identity = store.identity;
+      store.identity = refusal === 'hub_identity_unknown'
+        ? key => { const record = identity.call(store, key); return record && key === parentId ? { ...record, state: 'unknown' } : record; }
+        : () => { throw Error('Fixture identity store unreadable'); };
+      clears.unshift(() => { store.identity = identity; });
+    }
+    const codes = [], runtime = parent.state.runtime, send = runtime.send;
+    runtime.send = async (...args) => {
+      try { return await send.apply(runtime, args); } catch (error) { codes.push(error.code); throw error; }
+    };
+    const warnings = [], warn = console.warn;
+    console.warn = (...args) => { warnings.push(args.join(' ')); };
+    t.after(() => { console.warn = warn; });
+    delivery.observe(child, { type: 'done' });
+    // The third attempt is more than ten minutes after the first refusal: no time limit applies.
+    for (const step of [0, 6000, 700_000]) {
+      env.now += step;
+      await delivery.flush();
+      assert.deepEqual([double.admits.length, parent.turnStarts(), delivery.stats().reports], [0, 0, kept ? 1 : 0], `refused at ${env.now} ms`);
+    }
+    assert.deepEqual(codes, kept ? [refusal, refusal, refusal] : [refusal], 'the refusal codes that reached the scheduler');
+    console.warn = warn;
+    const edge = graph.snapshot().edges[0].id;
+    if (kept) assert.deepEqual(warnings, [], 'a kept report logged a drop');
+    else assert.ok(warnings.length === 1 && warnings[0].includes(edge) && warnings[0].includes(refusal), warnings.join('\n'));
+    for (const clear of clears) clear();
+    env.now += 6000;
+    await delivery.flush();
+    assert.deepEqual([double.admits.length, parent.turnStarts()], kept ? [1, 1] : [0, 0], 'after the refusal cleared');
+    parent.complete();
+    env.now += 6000;
+    await delivery.flush();
+    assert.deepEqual([double.admits.length, parent.turnStarts(), delivery.stats().reports], kept ? [1, 1, 0] : [0, 0, 0], 'delivered at most once');
+  });
+}
+
+// SP-A6 correction 4 (Fable round 4, M1): the code changes under one kept report. A pending transition on a parent of a
+// frozen pilot company keeps it (`hub_identity_pending`); the transition resolves while the company is still frozen
+// (`hub_company_frozen`), which keeps the same report; the thaw delivers it once. Retention follows each refusal alone.
+test('scheduler: one report kept through a pending transition and then a freeze is delivered once after the thaw', async t => {
+  const double = hubDouble();
+  const env = parentDelivery(t, double.client, { pilotCompany: 'acme' }), { store, parent, child, delivery } = env;
+  const parentId = parent.state.sessionId;
+  store.setCompanyMode('acme', 'frozen', 1);
+  store.beginTransition(parentId, 'release', 'release-a6', 'acme');
+  const codes = [], runtime = parent.state.runtime, send = runtime.send;
+  runtime.send = async (...args) => {
+    try { return await send.apply(runtime, args); } catch (error) { codes.push(error.code); throw error; }
+  };
+  delivery.observe(child, { type: 'done' });
+  for (const round of [1, 2, 3, 4]) {
+    if (round === 3) store.resolveTransition(parentId, 'release-a6', 'abort');
+    await delivery.flush();
+    env.now += 6000;
+    assert.deepEqual([double.admits.length, parent.turnStarts(), delivery.stats().reports], [0, 0, 1], `kept at attempt ${round}`);
+  }
+  assert.deepEqual(codes, ['hub_identity_pending', 'hub_identity_pending', 'hub_company_frozen', 'hub_company_frozen']);
+  store.setCompanyMode('acme', 'hub', 2);
+  await delivery.flush();
+  parent.complete();
+  env.now += 6000;
+  await delivery.flush();
+  assert.deepEqual([double.admits.length, parent.turnStarts(), delivery.stats().reports], [1, 1, 0], 'delivered once after the thaw');
+});
+
+// SP-A6: the owner's Stop of the parent is the way out of a kept report. It drops the queued report at once, and the
+// thaw that follows delivers nothing.
+test('scheduler: an owner Stop of the parent drops a report kept by a frozen pilot company', async t => {
+  const double = hubDouble();
+  const env = parentDelivery(t, double.client, { pilotCompany: 'acme' }), { store, parent, child, delivery } = env;
+  store.setCompanyMode('acme', 'frozen', 1);
+  delivery.observe(child, { type: 'done' });
+  await delivery.flush();
+  assert.deepEqual([double.admits.length, parent.turnStarts(), delivery.stats().reports], [0, 0, 1], 'kept while frozen');
+  delivery.stop(parent.state);
+  assert.equal(delivery.stats().reports, 0, 'the Stop left the kept report queued');
+  store.setCompanyMode('acme', 'hub', 2);
+  env.now += 6000;
+  await delivery.flush();
+  assert.deepEqual([double.admits.length, parent.turnStarts(), delivery.stats().reports], [0, 0, 0], 'delivered after the Stop');
+});
+
+// SP-A6 correction 1: the same code on the other side of the reservation. A Hub refusal settles the reserved operation,
+// so the report is dropped as before this slice, though the local entry refusal above keeps a report with this code.
+test('scheduler: a managed report the Hub refuses with hub_company_frozen after reservation is dropped', async t => {
+  const admits = [];
+  const client = { admit: async request => { admits.push(request); return { result: 'refused', code: 'hub_company_frozen' }; },
+    decide: () => Promise.reject(new HubUnavailable()), report: async () => {} };
+  const env = parentDelivery(t, client), { parent, child, delivery } = env;
+  const codes = [], runtime = parent.state.runtime, send = runtime.send;
+  runtime.send = async (...args) => {
+    try { return await send.apply(runtime, args); } catch (error) { codes.push(error.code); throw error; }
+  };
+  delivery.observe(child, { type: 'done' });
+  await delivery.flush();
+  assert.deepEqual([codes, admits.length, parent.turnStarts(), delivery.stats().reports], [['hub_company_frozen'], 1, 0, 0],
+    'the settled refusal kept the report');
+  env.now += 6000;
+  await delivery.flush();
+  assert.deepEqual([admits.length, parent.turnStarts(), delivery.stats().reports], [1, 0, 0], 'the settled report was retried');
+});
+
 // M2b: an `existing` admission reply is the Hub's answer for a key it already holds; it never authorizes the start.
 test('scheduler: an existing admission reply refuses the report and is not replayed as authorized', async t => {
   const admits = [];

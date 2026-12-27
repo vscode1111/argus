@@ -11,7 +11,7 @@ import { sameWorkspace } from './providers/store';
 import { managedApprovalWakeups } from './managedApproval';
 import { randomUUID } from 'crypto';
 import { graphDraining } from './graphDrain';
-import { hubApprovedMode, hubInterlockEnabled, HubStartRefused, HubWriteRefused } from './hubInterlock';
+import { hubApprovedMode, hubInterlockEnabled, HubStartRefused, HubWriteRefused, markedAsFreeze } from './hubInterlock';
 
 interface Dependencies {
   states(): SessionState[];
@@ -35,12 +35,23 @@ type ApprovalTarget = ReturnType<typeof managedApprovalWakeups>[number];
 interface ApprovalHead { id: string; due: number; targets: ApprovalTarget[]; attempted: Set<string> }
 const origins = new WeakMap<SessionState, boolean>();
 export const DELIVERY_LIMITS = { coalesce: 2000, interval: 5000, reports: 4000, concurrent: 4 };
+/**
+ * Local entry refusals that an owner action clears (thaw, import or abort of a transition): a report refused with one
+ * waits, with no time limit, until it is delivered or the owner stops the parent (SP-A6, supervisor decision 2026-12-27).
+ * `hub_identity_unknown` is kept only with the interlock's own mark (`markedAsFreeze`, corrections 4 and 5).
+ */
+const KEPT_ENTRY_REFUSALS = new Set(['hub_company_frozen', 'hub_identity_pending']);
+const keptEntryRefusal = (error: HubStartRefused) => KEPT_ENTRY_REFUSALS.has(error.code) || error.code === 'hub_identity_unknown' && markedAsFreeze(error);
+/** The interlock's own vetoes at the frame (SP-A6); a provider's target check is not one of them. */
+const FRAME_VETOES = new Set(['hub_company_frozen', 'hub_identity_changed', 'hub_identity_unavailable']);
 let active: AgentDelivery | undefined;
 export function installAgentDelivery(value: AgentDelivery | undefined) { active = value; }
 export function deliveryMetadata(state: SessionState, event: Record<string, unknown>) { return active?.metadata(state, event) ?? event; }
 export function stopAgentDelivery(state: SessionState) { active?.stop(state); }
 export function hasQueuedAgentPush(ids: ReadonlySet<string>) { return active?.hasQueuedPush(ids) ?? false; }
 export function pendingGraphDelivery() { return active?.pendingCount() ?? 0; }
+/** A queued report, kept, due or not yet attempted, holds the daemon past its idle timeout, interlock on or off (SP-A6). */
+export function hasQueuedGraphReports() { return active?.hasReports() ?? false; }
 export function resumeGraphDelivery() { if (active) void active.flush(); }
 export function hasAgentDeliveryFor(store: AgentGraph) { return !!active && active.store === store && !active.isClosed(); }
 export function manualAgentInput(state: SessionState) { origins.delete(state); active?.manual(state); }
@@ -76,6 +87,7 @@ export class AgentDelivery {
   private readonly limits;
   isClosed() { return this.closed; }
   pendingCount() { return this.superPushes.length + this.reports.size + this.approvals.size + this.busy.size; }
+  hasReports() { return !this.closed && this.reports.size > 0; }
   constructor(readonly store: AgentGraph, private deps: Dependencies, limits: Partial<typeof DELIVERY_LIMITS> = {},
     private readonly dispatchSuper = false, intakeSuper = false) {
     this.limits = { ...DELIVERY_LIMITS, ...limits }; this.now = deps.now ?? Date.now;
@@ -398,10 +410,11 @@ export class AgentDelivery {
       for (const { edge, report } of selected) if (this.localInFlight.get(edge.id)?.report === report) this.localInFlight.delete(edge.id);
     };
     this.busy.set(parent, selected[0].edge.to); let owned: ReturnType<Dependencies['acquire']> | undefined, operationKey: string | undefined;
+    let locallyConsumed = false, retireRetry: (() => void) | undefined;
     try {
       owned = this.acquireTarget(node, live); const state = owned.state;
       const wasActive = !!(state.runtime?.active || state.currentProc && !state.cliDone);
-      let admitted = false, locallyConsumed = false;
+      let admitted = false;
       const valid = () => {
         try {
           const durable = this.store.snapshot();
@@ -422,7 +435,6 @@ export class AgentDelivery {
       const text = withAutomaticMarker(`${facts.join(', ')}. Details: watch --session ${child}`.slice(0, 1500));
       const message = { text, images: undefined, mode: automaticMode(state) };
       const input = { type: 'send' as const, ...message };
-      let retireRetry: (() => void) | undefined;
       const replace = (source: SessionState) => {
         const current = selected.filter(({ edge, report }) => this.valid(edge, report));
         if (this.reports.size + current.length > this.limits.reports) return false;
@@ -464,14 +476,22 @@ export class AgentDelivery {
         this.store.recordReverse(ids, selected.some(i => i.report.error) ? 'Child error report' : question ? 'Child question report' : 'Child turn report', question);
       }
     } catch (error) {
+      // A veto at the frame after local consumption (SP-A6): the report is a queue entry again, not a Retry candidate.
+      if (locallyConsumed && error instanceof HubWriteRefused && FRAME_VETOES.has(error.code)) this.requeueVetoed(selected, retireRetry);
       // No blind retry of an ambiguously submitted native input. A proven non-write still owes its facts, and those
       // received during the send: they go out together as a new operation, as they would with the switch off.
       if (operationKey && provenUnwritten(error)) this.keepUnwritten(selected, true);
+      // A local refusal at entry reserved nothing: the report waits for the refusal to clear, under the same key. A
+      // refusal that settled a reserved operation is the Hub's answer and drops it below, whatever its code. So is a
+      // recorded disposition (a repeated key, refused in reserveOperation before the settled wrap); no retry reaches one
+      // today, since a settled report is dropped, and the check keeps it that way if one appears.
+      else if (error instanceof HubStartRefused && !error.disposition && !error.settled && keptEntryRefusal(error)) this.keepUnwritten(selected, false);
       // An interlock refusal drops these reports too: recovery of the Hub is not a reason to replay them; the next
       // event reports afresh.
       else if (error instanceof HubStartRefused || error instanceof HubWriteRefused) {
         for (const { edge, report } of selected) {
           if (this.reports.get(edge.id) !== report) continue;
+          console.warn(`[argus] Dropped a report on edge ${edge.id}: ${error.code}`);
           if (report.next) this.reports.set(edge.id, report.next);
           else this.reports.delete(edge.id);
         }
@@ -494,6 +514,15 @@ export class AgentDelivery {
       if (next) { report.question = next.question ?? report.question; report.error ||= next.error; report.end ||= next.end; report.milestone ||= next.milestone; }
       if (settled) report.version++;
     }
+  }
+  // All or nothing: each report must still be the consumed entry of its edge with no successor queued (valid() accepts
+  // only the queued or the consumed entry, and no entry may be queued) and the queue must have room. The Retry
+  // candidate is retired in the same synchronous step, so the report has one owner.
+  private requeueVetoed(selected: { edge: GraphEdge; report: Report }[], retireRetry?: () => void) {
+    if (this.reports.size + selected.length > this.limits.reports || !selected.every(({ edge, report }) =>
+      !this.reports.has(edge.id) && this.valid(edge, report))) return;
+    for (const { edge, report } of selected) this.reports.set(edge.id, report);
+    retireRetry?.();
   }
   stats() { return { reports: this.reports.size, bytes: [...this.reports.values()].reduce((n, r) => n + 256 + Buffer.byteLength(r.question ?? ''), 0), timers: this.timer ? 1 : 0, active: this.busy.size }; }
   dispose() {

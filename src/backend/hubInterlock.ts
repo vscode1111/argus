@@ -64,10 +64,17 @@ export const unavailableHub: HubClient = {
 };
 export const noGrants: HubGrantStore = { holderGrant: () => undefined };
 
-/** Refused before any native effect; nothing was written. `disposition` is the stored record of a repeated operation. */
+/**
+ * Refused before any native effect; nothing was written. `disposition` is the stored record of a repeated operation.
+ * `settled` marks a refusal after this input's operation was reserved: the Hub's answer, never a local entry refusal.
+ */
 export class HubStartRefused extends Error {
-  constructor(readonly code: string, message: string, readonly disposition?: JournalRecord) { super(message); }
+  constructor(readonly code: string, message: string, readonly disposition?: JournalRecord, readonly settled = false) { super(message); }
 }
+// Unknown refusals raised while the unbound exception's proof held (SP-A6): only this module can add one.
+const freezeMarks = new WeakSet<HubStartRefused>();
+/** The interlock's own mark: the next attempt routes afresh, so a report refused with it is kept. */
+export function markedAsFreeze(error: HubStartRefused): boolean { return freezeMarks.has(error); }
 /** Refused at the last pre-write check. `cancelled` means a Stop won the race. */
 export class HubWriteRefused extends Error {
   constructor(readonly code: string, readonly cancelled: boolean) {
@@ -350,7 +357,13 @@ export class HubInterlock {
     if (current.state === 'pending') {
       refuse('hub_identity_pending', 'This conversation has a pending ownership transition; input is blocked until it resolves');
     }
-    if (current.state === 'unknown') refuse('hub_identity_unknown', 'Managed identity uncertain');
+    if (current.state === 'unknown') {
+      // The unbound exception declining during a freeze is the freeze. Whatever mode this reread sees, a candidate
+      // routes afresh at the next attempt (a thaw since the route's read included); any other cause stands.
+      const error = new HubStartRefused('hub_identity_unknown', 'Managed identity uncertain');
+      if (this.unboundCandidate(state, current, principal)) freezeMarks.add(error);
+      throw error;
+    }
     if (principal === 'tokenless') refuse('hub_principal_refused', 'Only the owner or its supervisor can start managed work');
     return { kind: 'managed', record: current };
   }
@@ -415,6 +428,25 @@ export class HubInterlock {
    * state, where the conversation may still be bound, and while a transition holds the company frozen.
    */
   private unboundLocal(state: SessionState, record: IdentityRecord, principal: HubPrincipal): (() => void) | undefined {
+    const candidate = this.unboundCandidate(state, record, principal);
+    if (!candidate || candidate.original.mode !== 'hub') return;
+    const { sessionId, company, version, member, original: { storeId, generation } } = candidate;
+    return () => {
+      let current: ReturnType<HubInterlockStore['unboundAuthority']>;
+      try {
+        if (state.sessionId === sessionId && member()) current = this.store.unboundAuthority(sessionId, company);
+      } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
+      if (!current || current.storeId !== storeId || current.version !== version) {
+        throw new HubWriteRefused('hub_identity_changed', false);
+      }
+      if (current.mode === 'frozen') throw new HubWriteRefused('hub_company_frozen', false);
+      if (current.mode !== 'hub' || current.generation !== generation) {
+        throw new HubWriteRefused('hub_identity_changed', false);
+      }
+    };
+  }
+  /** The unbound exception's proof up to its company mode: an unbound member record of a current store. */
+  private unboundCandidate(state: SessionState, record: IdentityRecord, principal: HubPrincipal) {
     if (principal !== 'owner-ui' && principal !== 'system') return;
     const { sessionId } = state;
     const { company, version } = record;
@@ -430,21 +462,7 @@ export class HubInterlock {
       original = this.store.unboundAuthority(sessionId, company);
     } catch { return; }
     if (!original || original.version !== version) return;
-    if (original.mode !== 'hub') return;
-    const { storeId, generation } = original;
-    return () => {
-      let current: ReturnType<HubInterlockStore['unboundAuthority']>;
-      try {
-        if (state.sessionId === sessionId && member()) current = this.store.unboundAuthority(sessionId, company);
-      } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
-      if (!current || current.storeId !== storeId || current.version !== version) {
-        throw new HubWriteRefused('hub_identity_changed', false);
-      }
-      if (current.mode === 'frozen') throw new HubWriteRefused('hub_company_frozen', false);
-      if (current.mode !== 'hub' || current.generation !== generation) {
-        throw new HubWriteRefused('hub_identity_changed', false);
-      }
-    };
+    return { sessionId, company, version, member, original };
   }
   /**
    * The local path's one check at the frame: the conversation must still be plain, legacy or
@@ -503,7 +521,9 @@ export class HubInterlock {
       catch (error) { refuse((error as { code?: string }).code ?? 'hub_dispatch_pending', 'Pilot operations could not be reconciled'); }
     }
     const operationKey = this.reserveOperation(target, identity.record, options.admission?.operationKey);
-    const deadline = await this.authorize(operationKey, target, identity.record);
+    const deadline = await this.authorize(operationKey, target, identity.record).catch((error: unknown) => {
+      throw error instanceof HubStartRefused ? new HubStartRefused(error.code, error.message, error.disposition, true) : error;
+    });
     return new ManagedStartGate(this, target, identity.record, operationKey, deadline, identity.kind === 'launch');
   }
   private describe(state: SessionState, input: TurnInput, options: HubAdmitOptions,
