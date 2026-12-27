@@ -227,6 +227,8 @@ export function bindAgentGraphPath(file: string): void {
   if (graphBinding && (graphBinding.path !== canonical || graphBinding.dev !== stat.dev || graphBinding.ino !== stat.ino)) throw Error('graph_runtime_store_mismatch');
   graphBinding ??= { path: canonical, dev: stat.dev, ino: stat.ino };
 }
+/** The service only if this process already opened it: never creates, opens or initializes the store. */
+export function initializedAgentGraphService(): AgentGraphService | undefined { return service; }
 export function agentGraphService(): AgentGraphService {
   const file = agentGraphPath();
   if (service) { bindAgentGraphPath(file); return service; }

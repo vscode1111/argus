@@ -79,3 +79,73 @@ test('socketless dispatch ownership inhibits existing server idle shutdown until
     await new Promise(r => setTimeout(r, 80)); assert.equal(stopped, 1);
   } finally { owned.release(true); server.close(); destroyChannel(dir); }
 });
+// SP-A6 correction 4: a report kept by an interlock refusal lives only in memory, so the daemon must not exit on idle
+// while one is queued, whatever the idle timeout. Here the timeout (40 ms) is far shorter than the 5-second retry
+// interval, so no retry takes dispatch ownership in time. The report leaves by delivery after the thaw or by the
+// owner's Stop of the parent; then idle shutdown proceeds.
+for (const way of ['thaw', 'owner Stop']) test(`a kept report inhibits server idle shutdown until ${way === 'thaw' ? 'it is delivered' : 'the owner stops the parent'}`, async t => {
+  const { startServer } = require('../out/backend/index'), { AgentDelivery, installAgentDelivery } = require('../out/backend/agentDelivery');
+  const { AgentGraph } = require('../out/backend/agentGraph'), { HubStartRefused } = require('../out/backend/hubInterlock');
+  let stopped = 0; const server = await startServer({ port: 0, idleTimeoutMs: 40, onIdleShutdown: () => { stopped++; } });
+  const suffix = way === 'thaw' ? 'thaw' : 'stop', parentId = `codex:idle-parent-${suffix}`, childId = `codex:idle-child-${suffix}`;
+  const graph = new AgentGraph(path.join(dir, `idle-${suffix}.sqlite`));
+  const node = id => ({ id, providerId: 'codex', role: 'work', workspace: dir, company: 'inventory', goal: 'stock', title: id, createdAt: 1, updatedAt: 1 });
+  graph.link(parentId, childId, 'delegates', [node(parentId), node(childId)]);
+  const parent = createSessionState(dir), child = createSessionState(dir);
+  parent.sessionId = parentId; parent.selection.providerId = 'codex'; child.sessionId = childId; child.selection.providerId = 'codex'; child.cliDone = true;
+  let frozen = true, sends = 0, clock = 1000;
+  const delivery = new AgentDelivery(graph, { states: () => [parent, child], now: () => clock, acquire: () => ({ state: parent, release() {} }),
+    send: async (state, input, admission) => {
+      if (frozen) throw new HubStartRefused('hub_company_frozen', 'Pilot authority is not active');
+      sends++; admission.admitted();
+    } }, { coalesce: 0 });
+  installAgentDelivery(delivery);
+  t.after(() => { installAgentDelivery(undefined); delivery.dispose(); server.close(); });
+  delivery.observe(child, { type: 'done' });
+  await delivery.flush();
+  assert.deepEqual([sends, delivery.stats().reports], [0, 1], 'kept by the refusal');
+  await new Promise(r => setTimeout(r, 160));
+  assert.equal(stopped, 0, 'the daemon exited on idle with a kept report');
+  if (way === 'thaw') {
+    frozen = false; clock += 6000;
+    await delivery.flush();
+    assert.deepEqual([sends, delivery.stats().reports], [1, 0], 'delivered once after the thaw');
+  } else {
+    delivery.stop(parent);
+    assert.equal(delivery.stats().reports, 0, 'the Stop left the kept report queued');
+  }
+  await new Promise(r => setTimeout(r, 160));
+  assert.equal(stopped, 1, 'idle shutdown did not proceed once nothing was kept');
+});
+// SP-A6 correction 5 (Fable round 5, M1): the idle gate counts every queued report, with the interlock off as well. A
+// report on an edge whose parent has an open question is never attempted, so no dispatch ownership holds the daemon;
+// before the gate it exited at the idle timeout and lost the report. Now it waits until the question resolves, the
+// report is delivered once, and the next idle period ends it.
+test('with the interlock off, a queued report never attempted behind an open question inhibits idle shutdown until it is delivered', async t => {
+  const { startServer } = require('../out/backend/index'), { AgentDelivery, installAgentDelivery } = require('../out/backend/agentDelivery');
+  const { AgentGraph } = require('../out/backend/agentGraph'), { hubInterlockEnabled } = require('../out/backend/hubInterlock');
+  assert.equal(hubInterlockEnabled(), false, 'the interlock is on in this suite');
+  let stopped = 0; const server = await startServer({ port: 0, idleTimeoutMs: 40, onIdleShutdown: () => { stopped++; } });
+  const parentId = 'codex:idle-parent-question', childId = 'codex:idle-child-question';
+  const graph = new AgentGraph(path.join(dir, 'idle-question.sqlite'));
+  const node = id => ({ id, providerId: 'codex', role: 'work', workspace: dir, company: 'inventory', goal: 'stock', title: id, createdAt: 1, updatedAt: 1 });
+  graph.link(parentId, childId, 'delegates', [node(parentId), node(childId)]);
+  const parent = createSessionState(dir), child = createSessionState(dir);
+  parent.sessionId = parentId; parent.selection.providerId = 'codex'; child.sessionId = childId; child.selection.providerId = 'codex'; child.cliDone = true;
+  parent.interaction = { id: 'human', kind: 'question', title: 'Choose' };
+  let attempts = 0, clock = 1000;
+  const delivery = new AgentDelivery(graph, { states: () => [parent, child], now: () => clock, acquire: () => ({ state: parent, release() {} }),
+    send: async (state, input, admission) => { attempts++; admission.admitted(); } }, { coalesce: 0 });
+  installAgentDelivery(delivery);
+  t.after(() => { installAgentDelivery(undefined); delivery.dispose(); server.close(); });
+  delivery.observe(child, { type: 'done' });
+  await delivery.flush();
+  assert.deepEqual([attempts, delivery.stats().reports], [0, 1], 'queued and not attempted behind the question');
+  await new Promise(r => setTimeout(r, 160));
+  assert.equal(stopped, 0, 'the daemon exited on idle with a queued report');
+  parent.interaction = null; clock += 6000;
+  await delivery.flush();
+  assert.deepEqual([attempts, delivery.stats().reports], [1, 0], 'delivered once after the question resolved');
+  await new Promise(r => setTimeout(r, 160));
+  assert.equal(stopped, 1, 'idle shutdown did not proceed once nothing was queued');
+});
