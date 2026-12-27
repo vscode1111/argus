@@ -20,7 +20,18 @@ export type ImportProof = 'codex-thread-idle' | 'local-idle';
  * the owner's exit row that applies when it is. Every identity write of that import requires the same authority.
  */
 export type ImportAuthority = { storeId: string; lost: boolean; exitId?: number };
+/** One authority: the same store and the same owner exit row. `lost` is implied, since only a lost authority has an exit. */
+export function sameImportAuthority(a: ImportAuthority, b: ImportAuthority): boolean {
+  return a.storeId === b.storeId && a.exitId === b.exitId;
+}
 const LOST_WITHOUT_EXIT = 'The ledger records a store loss with no owner exit for this company: run exit-lost-state, then import';
+const LOST_IN_HANDLE_ONLY = 'This daemon opened the store as lost, but the ledger at its path records no loss, so exit-lost-state '
+  + 'cannot apply: restart the daemon, then read status and the ledger before importing';
+const NOT_THIS_STORE = 'The ledger at this path is not the store this daemon opened: restart the daemon, then read status and the '
+  + 'ledger before importing; the import then needs a fresh idle proof';
+const AUTHORITY_CHANGED = 'The store\'s loss or owner exit changed while the import ran: read status and the ledger, then import again '
+  + 'with a fresh idle proof';
+const refusal = (code: string, cause: string) => Object.assign(Error(code), { details: { cause } });
 export type CompanyMode = 'legacy' | 'frozen' | 'hub';
 export interface ApprovedSelection { providerId: string; model: string; effort: string; thinking: boolean }
 export type NodeRole = 'super' | 'orchestrator' | 'work' | 'review';
@@ -112,12 +123,25 @@ function selectIdentity(db: Database, identityKey: string): IdentityRecord | und
   return row && identityFromRow(row);
 }
 // Created on first use, like hub_owner_settlement: an import proof never changes the schema version.
-function insertImportProof(db: Database, identityKey: string, transitionId: string, proof: ImportProof): void {
+const PROOF_AUTHORITY_COLUMNS = [['store_id', 'TEXT'], ['lost', 'INTEGER'], ['exit_id', 'INTEGER']] as const;
+function proofAuthorityColumns(db: Database): Set<string> {
+  return new Set((db.prepare('PRAGMA table_info(hub_import_proof)').all() as { name: string }[]).map(column => column.name));
+}
+/**
+ * The proof row of an import and the authority it was taken under. A fresh proof for the same pending transition
+ * replaces the row. A table from a build before the authority columns gains them; its rows carry no authority.
+ */
+function insertImportProof(db: Database, identityKey: string, transitionId: string, proof: ImportProof, authority: ImportAuthority): void {
   db.exec(`CREATE TABLE IF NOT EXISTS hub_import_proof (
     identity_key TEXT NOT NULL, transition_id TEXT NOT NULL, proof TEXT NOT NULL CHECK (proof IN ('codex-thread-idle','local-idle')),
-    recorded_at INTEGER NOT NULL, PRIMARY KEY (identity_key, transition_id)
+    recorded_at INTEGER NOT NULL, store_id TEXT, lost INTEGER, exit_id INTEGER, PRIMARY KEY (identity_key, transition_id)
   )`);
-  db.prepare('INSERT INTO hub_import_proof VALUES (?,?,?,?)').run(identityKey, transitionId, proof, Date.now());
+  const columns = proofAuthorityColumns(db);
+  for (const [name, type] of PROOF_AUTHORITY_COLUMNS) if (!columns.has(name)) db.exec(`ALTER TABLE hub_import_proof ADD COLUMN ${name} ${type}`);
+  db.prepare(`INSERT INTO hub_import_proof (identity_key, transition_id, proof, recorded_at, store_id, lost, exit_id) VALUES (?,?,?,?,?,?,?)
+    ON CONFLICT (identity_key, transition_id) DO UPDATE SET proof=excluded.proof, recorded_at=excluded.recorded_at,
+      store_id=excluded.store_id, lost=excluded.lost, exit_id=excluded.exit_id`)
+    .run(identityKey, transitionId, proof, Date.now(), authority.storeId, authority.lost ? 1 : 0, authority.exitId ?? null);
 }
 function selectJournal(db: Database, opKey: string): JournalRecord | undefined {
   const row = db.prepare('SELECT * FROM hub_dispatch_journal WHERE op_key=?').get(key(opKey, 'operation')) as JournalRow | undefined;
@@ -341,20 +365,32 @@ export class HubInterlockStore {
    */
   private importAuthorityNow(db: Database, company: string): ImportAuthority {
     const meta = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
-    if (meta?.store_id !== this.storeId || readStoreMarker(this.file) !== this.storeId) throw Error('hub_store_authority_changed');
+    if (meta?.store_id !== this.storeId || readStoreMarker(this.file) !== this.storeId) throw refusal('hub_store_authority_changed', NOT_THIS_STORE);
     const lost = this.lostState || meta.lost_state === 1;
     const exitId = lost ? liveLostStateExit(db, company) : undefined;
-    if (lost && exitId === undefined) throw Object.assign(Error('hub_identity_unavailable'), { details: { cause: LOST_WITHOUT_EXIT } });
+    // Only a ledger that records the loss can take an owner exit; a loss known to this handle alone needs a restart.
+    if (lost && exitId === undefined) throw refusal('hub_identity_unavailable', meta.lost_state === 1 ? LOST_WITHOUT_EXIT : LOST_IN_HANDLE_ONLY);
     return { storeId: meta.store_id, lost, ...(exitId !== undefined && { exitId }) };
   }
   /**
    * Inside every transaction that writes identity state for an owner import: the authority it was read under still
-   * holds. The same store, the same lost state and the same exit row; a loss and a new exit in between is another
-   * authority. A byte-identical copy of this ledger restored in place cannot be told apart (an operator recovery step).
+   * holds. The same store and the same exit row; a loss and a new exit in between is another authority. Declared
+   * residual: restoring any copy of this ledger with the same store ID, lost flag and exit, including an older copy,
+   * while imports can be in flight is an operator recovery boundary; such a copy cannot be told apart here.
    */
   private requireImportAuthority(db: Database, company: string, authority: ImportAuthority): void {
-    const now = this.importAuthorityNow(db, company);
-    if (now.lost !== authority.lost || now.exitId !== authority.exitId) throw Error('hub_store_authority_changed');
+    if (!sameImportAuthority(this.importAuthorityNow(db, company), authority)) throw refusal('hub_store_authority_changed', AUTHORITY_CHANGED);
+  }
+  /**
+   * Immediately before reconcile asks the Hub: the authority the import was read under still holds and the pending
+   * transition is the one this command proved. Read-only; the apply checks the authority again in its transaction.
+   */
+  checkImportBeforeHub(identityKey: string, transitionId: string, company: string, authority: ImportAuthority): void {
+    this.database(db => {
+      this.requireImportAuthority(db, company, authority);
+      const current = selectIdentity(db, identityKey);
+      if (current?.state !== 'pending' || current.transitionId !== transitionId) throw Error('hub_identity_changed');
+    });
   }
 
   /** The local exception requires a current store, an unbound identity and its recorded company authority. */
@@ -997,7 +1033,7 @@ export class HubInterlockStore {
       if ((current?.version ?? 0) !== expectedVersion) throw Error('hub_identity_changed');
       if (!current) this.writeIdentity(db, authority.lost ? { key: identityKey, state: 'unknown', hidden: false, company } : { key: identityKey, state: 'plain', hidden: false });
       const pending = this.begin(db, identityKey, 'import', transitionId, company);
-      insertImportProof(db, identityKey, transitionId, proof);
+      insertImportProof(db, identityKey, transitionId, proof, authority);
       return pending;
     });
   }
@@ -1011,14 +1047,19 @@ export class HubInterlockStore {
       const current = selectIdentity(db, identityKey);
       if (current?.state !== 'pending' || current.transitionKind !== 'import' || current.transitionId !== transitionId
         || current.version !== expectedVersion) throw Error('hub_identity_changed');
-      insertImportProof(db, identityKey, transitionId, proof);
+      insertImportProof(db, identityKey, transitionId, proof, authority);
     });
   }
-  importProof(identityKey: string, transitionId: string): ImportProof | undefined {
+  /** The proof row of a pending import and the authority it was taken under (none for a row from before the columns). */
+  importProof(identityKey: string, transitionId: string): { proof: ImportProof; authority?: ImportAuthority } | undefined {
     return this.database(db => {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_import_proof'").get()) return undefined;
-      return (db.prepare('SELECT proof FROM hub_import_proof WHERE identity_key=? AND transition_id=?')
-        .get(identityKey, transitionId) as { proof: ImportProof } | undefined)?.proof;
+      const withAuthority = PROOF_AUTHORITY_COLUMNS.every(([name]) => proofAuthorityColumns(db).has(name));
+      const row = db.prepare(`SELECT proof${withAuthority ? ', store_id, lost, exit_id' : ''} FROM hub_import_proof WHERE identity_key=? AND transition_id=?`)
+        .get(identityKey, transitionId) as { proof: ImportProof; store_id?: string | null; lost?: number | null; exit_id?: number | null } | undefined;
+      if (!row) return undefined;
+      return { proof: row.proof, ...(typeof row.store_id === 'string' && { authority: {
+        storeId: row.store_id, lost: row.lost === 1, ...(typeof row.exit_id === 'number' && { exitId: row.exit_id }) } }) };
     });
   }
 

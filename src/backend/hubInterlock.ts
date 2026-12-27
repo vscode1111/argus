@@ -860,9 +860,10 @@ export class HubInterlock {
   }
   /** `bound`: an owner import's retry, bound to the pending transition it proved and the authority it was read under. */
   async reconcile(identityKey: string, bound?: { transitionId: string; company: string; authority: ImportAuthority }): Promise<IdentityRecord> {
+    // The last check before the Hub is asked: nothing written since the proof may have changed the authority or the row.
+    if (bound) this.store.checkImportBeforeHub(identityKey, bound.transitionId, bound.company, bound.authority);
     const record = this.store.identity(identityKey);
     if (record?.state !== 'pending' || !record.transitionId) throw Error('hub_transition_not_pending');
-    if (bound && record.transitionId !== bound.transitionId) throw Error('hub_identity_changed');
     let decision: HubDecision;
     // An inspection that finds nothing is never an abort; only decide() resolves (design "Transition decisions").
     try { decision = await this.hub.decide(record.transitionId, 'abort', undefined,

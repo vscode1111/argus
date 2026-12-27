@@ -4,7 +4,7 @@ import { broadcastToAllChannels, listAgentStates } from './channel';
 import { detachedReceipts } from './detachedOwner';
 import { graphEvidence, hubInterlock, hubInterlockEnabled, hubPilotService } from './hubInterlock';
 import { hubShadowEnabled } from './hubShadowSwitch';
-import { OWNER_LOST, type HubInterlockStore, type ImportProof } from './hubInterlockStore';
+import { OWNER_LOST, sameImportAuthority, type HubInterlockStore, type ImportProof } from './hubInterlockStore';
 import type { ProjectedBinding } from './hubService';
 import type { SessionState } from './sessionState';
 import { admissionsInFlight, fenceGraph, graphDraining, resumeGraph } from './graphDrain';
@@ -316,15 +316,27 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
               return commit('codex-thread-idle');
             }, { busy: 'hub_import_target_busy', unproven: 'hub_import_idle_unproven' });
           };
+          // A refusal once the pending identity exists names it: `status` lists it, and the Hub may hold its decision.
+          const naming = async <T>(step: () => Promise<T>): Promise<T> => {
+            try { return await step(); } catch (error) {
+              const details = (error as { details?: object }).details;
+              throw Object.assign(error as object, { details: { ...details, status: status(store) } });
+            }
+          };
           let result;
           if (identity?.state === 'pending' && identity.transitionKind === 'import') {
             // A pending import from a build without proofs is proven before reconciliation can receive a prior commit.
+            // A recorded proof counts only under the authority it was taken under: after a loss, an owner exit or a
+            // restart on another store the session is proved idle again (supervisor decision 2026-12-28).
             const pendingId = identity.transitionId!;
-            if (!store.importProof(id, pendingId)) await prove(proof => store.recordImportProof(id, pendingId, identity.version, proof, company, snapshot.authority));
-            result = await hubInterlock().reconcile(id, { transitionId: pendingId, company, authority: snapshot.authority });
+            const recorded = store.importProof(id, pendingId);
+            if (!recorded?.authority || !sameImportAuthority(recorded.authority, snapshot.authority)) {
+              await prove(proof => store.recordImportProof(id, pendingId, identity.version, proof, company, snapshot.authority));
+            }
+            result = await naming(() => hubInterlock().reconcile(id, { transitionId: pendingId, company, authority: snapshot.authority }));
           } else {
             const started = await prove(proof => hubInterlock().startImport(id, company, identity?.version ?? 0, proof, snapshot.authority));
-            result = await hubInterlock().decideTransition(started, binding.bindingGeneration, snapshot.authority);
+            result = await naming(() => hubInterlock().decideTransition(started, binding.bindingGeneration, snapshot.authority));
           }
           return { ok: result.state === 'managed', ...(result.state !== 'managed' && { code: `hub_import_${result.state}` }),
             identity: result, status: status(store) };
@@ -376,7 +388,7 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
       const code = (error as { code?: string })?.code ?? (error as Error)?.message;
       // A refusal may carry what the owner does next (a loss recorded through another handle names the exit).
       const details = (error as { details?: object })?.details;
-      return typeof code === 'string' && /^[a-z][a-z_]{1,64}$/.test(code) ? fail(code, details) : fail('hub_pilot_unavailable');
+      return typeof code === 'string' && /^[a-z][a-z_]{1,64}$/.test(code) ? { ...details, ok: false, code } : fail('hub_pilot_unavailable');
     } finally { if (action !== 'status') mutating = false; }
   };
 }
