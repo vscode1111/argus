@@ -6,7 +6,8 @@ const { createInterface } = require('node:readline');
 async function main() {
   const [action, sessionId, generation, ...rest] = process.argv.slice(2);
   const bindingGeneration = action === 'import' && /^\d+$/.test(generation ?? '') ? Number(generation) : undefined;
-  const settle = action === 'settle-detached' && /^[A-Za-z0-9_-]{1,128}$/.test(sessionId ?? '')
+  const settle = (action === 'settle-detached' && /^[A-Za-z0-9_-]{1,128}$/.test(sessionId ?? '')
+    || action === 'settle-journal' && /^[A-Za-z0-9_:.-]{1,200}$/.test(sessionId ?? ''))
     && ['--quote', '--quote-base64'].includes(generation) && rest.length === 3 && rest[1] === '--quote-date';
   let quote = rest[0];
   if (settle && generation === '--quote-base64') {
@@ -19,7 +20,7 @@ async function main() {
     || action === 'abort-graph' && /^[\w-]{1,128}$/.test(sessionId ?? '') && generation === undefined
     || action === 'release' && sessionId && generation === undefined
     || action === 'import' && sessionId && Number.isSafeInteger(bindingGeneration) && bindingGeneration > 0;
-  if (!settle && (!valid || rest.length)) throw Error('Usage: node scripts/hub-pilot.js status|vault-proof|freeze|hub|legacy|drain|resume-graph|graph-window-status|abort-graph <store-id>|import <session> <generation>|release <session>|settle-detached <operationId> (--quote <text>|--quote-base64 <UTF-8 Base64>) --quote-date YYYY-MM-DD');
+  if (!settle && (!valid || rest.length)) throw Error('Usage: node scripts/hub-pilot.js status|vault-proof|freeze|hub|legacy|drain|resume-graph|graph-window-status|abort-graph <store-id>|import <session> <generation>|release <session>|settle-detached <operationId>|settle-journal <operationKey> (settlement requires --quote <text> or --quote-base64 <UTF-8 Base64> and --quote-date YYYY-MM-DD)');
   if (process.stdin.isTTY) throw Error('Pass the owner key on stdin using a masked prompt');
   if (process.env.ARGUS_AGENT_TOKEN || process.env.ARGUS_AGENT_SCOPE_TOKEN) throw Error('hub_pilot_owner_required');
   const input = createInterface({ input: process.stdin, terminal: false });

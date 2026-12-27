@@ -16,6 +16,7 @@ import { providerCommand, providerNetworkEnvironment, vpnMode } from '../provide
 import { windowsBatchCommand } from './windowsBatchCommand';
 import type { CodexOwnershipBinding } from './rpc';
 import { DurableSupervisorEvidence } from '../durableSupervisorEvidence';
+import { providerEndProven, recordTrustedProviderLaunch, SupervisorEvidence } from '../supervisorEvidence';
 import { awaitClaudeTurnEnd, commitHubWrite, HubWriteRefused, type HubWriteGate } from '../hubInterlock';
 export { getCliLaunchCount, resetCliLaunchCount } from '../cliLaunchCount';
 const ALLOWED_TOOLS = ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'AskUserQuestion'];
@@ -242,7 +243,13 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
         windowsVerbatimArguments: supervisor !== undefined && command.shell, windowsHide: true, env: providerNetworkEnvironment(route, agentEnvironment(s)) };
       checkOwnership(s, ownership);
       proc = ownership ? ownership.evidence.spawn(supervisor!, supervisedArgs[0], supervisedArgs.slice(1), options)
-        : spawn(supervisor ?? command.binary, supervisor !== undefined ? supervisedArgs : command.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] });
+        : supervisor !== undefined
+          ? SupervisorEvidence.spawnOrdinary(supervisor, supervisedArgs, options)
+          : spawn(command.binary, command.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] });
+      const systemShell = path.win32.join(process.env.SystemRoot || 'C:\Windows', 'System32', 'cmd.exe');
+      if (supervisor !== undefined && (!command.shell || process.env.ComSpec?.toLowerCase() === systemShell.toLowerCase())) {
+        recordTrustedProviderLaunch(proc, command.shell ? claudeBin : command.binary);
+      }
       if (ownership) ownedProcesses.set(proc, ownership);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -334,6 +341,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
       if (local) abandonUnwrittenTurn(s, false);
       throw error;
     }
+    hub?.gate.observeProviderEnd?.(proc, () => providerEndProven(proc, ownedProcesses.get(proc)?.evidence));
     input.write(frame);
     publish();
   } else {
@@ -344,6 +352,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
         throw error;
       }
     }
+    hub?.gate.observeProviderEnd?.(proc, () => providerEndProven(proc, ownedProcesses.get(proc)?.evidence));
     (localInput ?? proc.stdin!).write(frame);
     if (retryMessage && unpublishedReportRetries.delete(retryMessage)) publishMessage();
     if (local?.consume && !msg._askResume) publishThinking();

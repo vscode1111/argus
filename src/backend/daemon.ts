@@ -7,7 +7,7 @@ import { startServer } from './index';
 import { verifyPasswordAsync } from './auth';
 import type { TransferOperatorOptions } from './agentTransferHttp';
 import { broadcastToAllChannels } from './channel';
-import { DEFAULT_CONFIG, readStartupConfig, readVerifiedConfig, selectHubData, selectHubVaultLib, type ArgusConfig } from './config';
+import { DEFAULT_CONFIG, readStartupConfig, readVerifiedConfig, selectHubData, selectHubVaultLib, startHubVaultProbe, type ArgusConfig } from './config';
 import { stopHubVaultProbes } from './hubVaultProbe';
 import { hubInterlock, HubStartRefused, initializeHubInterlock, recoverHubWhenVerified } from './hubInterlock';
 import { loadTlsSettings } from './tls';
@@ -55,6 +55,7 @@ const recoverHub = initializeHubInterlock(startupConfig, () => {
   if ((Object.keys(recovered) as (keyof typeof recovered)[]).some(key => recovered[key] !== runningSettings[key]))
     throw new HubStartRefused('hub_startup_restart_required', 'Restart the daemon to apply the recovered startup settings.');
   selectHubSettings(config);
+  startHubVaultProbe();
   return config;
 });
 const MODEL = process.env.ARGUS_MODEL ?? '';
@@ -248,10 +249,9 @@ async function listen(attempt = 0): Promise<void> {
     };
     writeDaemonInfo(registration);
     if (recoverHub) {
-      recoverHubWhenVerified(() => {
-        void Promise.resolve().then(() => hubInterlock().recoverPilotAtStartup()).catch(error => {
-          console.warn('[argus-daemon] Pilot recovery pending:', (error as Error).message);
-        });
+      recoverHubWhenVerified(async () => {
+        try { await hubInterlock().recoverPilotAtStartup(); }
+        catch (error) { console.warn('[argus-daemon] Pilot recovery pending:', (error as Error).message); }
       });
     }
     // unref: re-asserting our registration is housekeeping, never a reason to keep the

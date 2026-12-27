@@ -72,6 +72,8 @@ test('owned Codex RPC binds its actual supervisor launch to one reservation', { 
     await assert.rejects(rpc.request('probe'), /ownership unavailable/);
     db.prepare('UPDATE super_session_ownership SET generation=? WHERE sessionId=?').run(owner.generation, owner.sessionId);
     const closed = once(rpc.proc, 'close'); rpc.proc.stdin.end(); await closed;
+    assert.equal(evidence.provesProcessEnd(rpc.proc), true);
+    assert.equal(evidence.provesProcessEnd(retryRpc.proc), false);
     assert.equal(evidence.verify(owner.sessionId, owner), false, 'second launch still owns a writer');
     const retryClosed = once(retryRpc.proc, 'close'); retryRpc.proc.stdin.end(); await retryClosed;
     assert.equal(evidence.verify(owner.sessionId, owner), true);
@@ -82,6 +84,7 @@ test('owned Codex RPC binds its actual supervisor launch to one reservation', { 
     await nextRpc.start();
     const closedAfterDispose = once(nextRpc.proc, 'close');
     nextEvidence.seal(); nextRpc.dispose(); await closedAfterDispose;
+    assert.equal(nextEvidence.provesProcessEnd(nextRpc.proc), false);
     assert.equal(nextEvidence.verify(next.sessionId, next), false);
     assert.equal(successor.isActive(next), true, 'forced disposal cannot release without job-empty evidence');
   } finally { rpc.dispose(); retryRpc?.dispose(); db.close(); }

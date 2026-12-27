@@ -690,8 +690,8 @@ export class CodexSession implements AgentSession {
     return result => {
       const tracked = this.hubTurn;
       const turnId = string(object(result.turn).id) || undefined;
-      // A reply that names no usable turn proves nothing: the operation stays dispatch-uncertain.
-      if (tracked?.gate === gate && (!turnId || turnId.length > 160)) this.hubTurn = undefined;
+      // A reply without a usable ID cannot prove completion. Retire the process.
+      if (tracked?.gate === gate && (!turnId || turnId.length > 160)) throw Error('receipt_native_proof_missing');
       else if (tracked?.gate === gate && turnId) {
         tracked.turnId = turnId;
         gate.admitted(turnId);
@@ -839,7 +839,10 @@ export class CodexSession implements AgentSession {
     const beforeWrite = () => {
       this.checkTurnStart();
       if (!fencedWrite) {
-        if (hubGate) commitStart(consume);
+        if (hubGate) {
+          commitStart(consume);
+          this.rpc.observeProviderEnd?.(hubGate);
+        }
         // Revalidate the captured report at the frame before checking its authority.
         if (automaticUnbound) checkAdmission(admission, true);
         localVeto?.();
@@ -859,7 +862,10 @@ export class CodexSession implements AgentSession {
       commitStart(consume);
       if (admission?.relaySessionId) this.relayObservation = true;
       if (detached) this.detached = { hooks: detached, earlyEnds: new Map(), earlyInteractions: [], overflowed: false };
-      try { hubGate?.beforeNativeWrite?.(); }
+      try {
+        hubGate?.beforeNativeWrite?.();
+        if (hubGate) this.rpc.observeProviderEnd?.(hubGate);
+      }
       catch (error) {
         this.hubTurn = undefined;
         this.detached = undefined;

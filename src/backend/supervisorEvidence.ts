@@ -1,15 +1,39 @@
-import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { statSync } from 'node:fs';
 import * as path from 'node:path';
 import type { Readable } from 'node:stream';
+import { readConfigFile } from './config';
 import type { SuperOwner } from './superOwnership';
 
 const FRAME = Buffer.from('ARGUS_JOB_EMPTY_V1\n', 'ascii');
+type LaunchEvidence = { valid: boolean; finished: boolean };
+const ordinaryLaunches = new WeakMap<ChildProcess, LaunchEvidence>();
+const trustedProviderLaunches = new WeakSet<ChildProcess>();
+
+export function recordTrustedProviderLaunch(child: ChildProcess, executable: string): void {
+  // Only an owner entry grants trust: resolver discovery shows how a binary was found, not where it runs a turn.
+  if (!/^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(executable)) return;
+  try {
+    const allowed = readConfigFile().trustedProviderBinaries;
+    if (!Array.isArray(allowed) || !allowed.includes(executable)) return;
+  } catch { return; }
+  // Trust assumes this provider binary does not hand an admitted turn to a process outside its job.
+  trustedProviderLaunches.add(child);
+}
+
+
+export function providerEndProven(child: ChildProcess, evidence?: SupervisorEvidence): boolean {
+  if (!trustedProviderLaunches.has(child)) return false;
+  if (evidence) return evidence.provesProcessEnd(child);
+  const state = ordinaryLaunches.get(child);
+  return state?.finished === true && state.valid;
+}
 
 /** A single generation's launches. The caller must keep exactly one group per generation. */
 export class SupervisorEvidence {
   private readonly owner: Readonly<SuperOwner>;
-  private readonly launches: { valid: boolean; finished: boolean }[] = [];
+  private readonly launches: LaunchEvidence[] = [];
+  private readonly children = new WeakMap<ChildProcess, LaunchEvidence>();
   private sealed = false;
   private readonly listeners = new Set<() => void>();
 
@@ -25,6 +49,10 @@ export class SupervisorEvidence {
   quiescent(): boolean { return this.launches.length > 0 && this.launches.every(launch => launch.finished && launch.valid); }
   // A launch is recorded before spawn is attempted, including an uncertain failure.
   sealedWithoutLaunch(): boolean { return this.sealed && this.launches.length === 0; }
+  provesProcessEnd(child: ChildProcess): boolean {
+    const state = this.children.get(child);
+    return state?.finished === true && state.valid;
+  }
 
   onChange(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   private changed(): void { for (const listener of this.listeners) listener(); }
@@ -36,7 +64,22 @@ export class SupervisorEvidence {
     const state = { valid: false, finished: false };
     // A failed or thrown launch must prevent the group from proving quiescence.
     this.launches.push(state);
-    const child = spawn(helper, [command, ...args], {
+    const child = SupervisorEvidence.spawnWithEvidence(helper, [command, ...args], options, state, () => this.changed());
+    this.children.set(child, state);
+    return child;
+  }
+
+  // The caller has validated the configured Windows supervisor.
+  static spawnOrdinary(helper: string, args: readonly string[], options: SpawnOptionsWithoutStdio): ChildProcessWithoutNullStreams {
+    const state = { valid: false, finished: false };
+    const child = this.spawnWithEvidence(helper, args, options, state);
+    ordinaryLaunches.set(child, state);
+    return child;
+  }
+
+  private static spawnWithEvidence(helper: string, args: readonly string[], options: SpawnOptionsWithoutStdio,
+    state: LaunchEvidence, changed: () => void = () => {}): ChildProcessWithoutNullStreams {
+    const child = spawn(helper, args, {
       ...options, shell: false, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
       env: { ...(options.env ?? process.env), ARGUS_SUPERVISOR_EVIDENCE_FD: '3' },
     }) as ChildProcessWithoutNullStreams;
@@ -52,9 +95,9 @@ export class SupervisorEvidence {
       ended = true;
       state.finished = true;
       state.valid = !invalid && bytes.equals(FRAME);
-      this.changed();
+      changed();
     });
-    pipe.on('error', () => { invalid = true; state.valid = false; this.changed(); });
+    pipe.on('error', () => { invalid = true; state.valid = false; changed(); });
     pipe.on('close', () => { if (!ended) { invalid = true; state.valid = false; } });
     child.on('error', () => { invalid = true; state.valid = false; });
     child.on('close', () => { if (!ended) { invalid = true; state.valid = false; } });

@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import type { SuperOwner } from './superOwnership';
 import { sessionId } from './agentGraphValidation';
 
-const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string) => any };
+const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string, options?: { readOnly: boolean }) => any };
 const FRAME = Buffer.from('ARGUS_JOB_EMPTY_V1\n', 'ascii');
 const LOST_FRAME = Buffer.from('ARGUS_OWNER_LOST_V1\nARGUS_JOB_EMPTY_V1\n', 'ascii');
 
@@ -200,7 +200,7 @@ export function reserveDurableLaunch(file: string, owner: SuperOwner, launchId: 
 /** This checks one launch only. It does not prove a generation's launch inventory is sealed. */
 export function verifyDurableLaunch(file: string, launch: DurableLaunch): boolean {
   if (!validIdentity(launch)) return false;
-  const db = database(file);
+  const db = new DatabaseSync(file, { readOnly: true });
   try {
     const row = db.prepare(`SELECT state, evidence FROM supervisor_durable_launch
       WHERE launchId=? AND sessionId=? AND generation=? AND owner=?

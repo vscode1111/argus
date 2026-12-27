@@ -4,7 +4,7 @@ import { listAgentStates } from './channel';
 import { detachedReceipts } from './detachedOwner';
 import { graphEvidence, hubInterlock, hubInterlockEnabled, hubPilotService } from './hubInterlock';
 import { hubShadowEnabled } from './hubShadowSwitch';
-import type { HubInterlockStore } from './hubInterlockStore';
+import { OWNER_LOST, type HubInterlockStore } from './hubInterlockStore';
 import type { ProjectedBinding } from './hubService';
 import { admissionsInFlight, fenceGraph, graphDraining, resumeGraph } from './graphDrain';
 import { graphFamilyOutstanding } from './graphFamily';
@@ -107,7 +107,8 @@ export function createHubPilotOperator() {
       } catch { return fail('graph_window_marker_unavailable'); }
     }
     if (action !== 'status' && action !== 'freeze' && action !== 'hub' && action !== 'legacy'
-      && action !== 'import' && action !== 'release' && action !== 'settle-detached') return fail('hub_pilot_invalid_request');
+      && action !== 'import' && action !== 'release' && action !== 'settle-detached' && action !== 'settle-journal')
+      return fail('hub_pilot_invalid_request');
     if ((action === 'import' || action === 'release')
       && (typeof sessionId !== 'string' || !/^(codex|claude):[\w-]{1,128}$/.test(sessionId))) return fail('hub_pilot_invalid_request');
     if (action === 'import' && (!Number.isSafeInteger(bindingGeneration) || (bindingGeneration as number) < 1)) {
@@ -157,6 +158,14 @@ export function createHubPilotOperator() {
       if (!store) return fail('hub_interlock_disabled');
       const current = store.companyMode(company);
       if (store.lostState) return fail('hub_identity_unavailable');
+      if (action === 'settle-journal') {
+        const { operationId, quote, quoteDate } = request;
+        if (typeof operationId !== 'string' || !/^[A-Za-z0-9_:.-]{1,200}$/.test(operationId)) return fail('hub_pilot_invalid_request');
+        if (typeof quote !== 'string' || !quote.trim()) return fail('detached_settle_quote_required');
+        if (/["\p{Cc}]/u.test(quote)) return fail('detached_settle_quote_invalid');
+        if (!calendarDate(quoteDate)) return fail('detached_settle_bad_date');
+        return { ok: true, journal: store.settleJournal(company, operationId, quote, quoteDate) };
+      }
       if ((action === 'import' || action === 'hub') && !detachedReceipts(agentGraphPath())) return fail('detached_owner_unavailable');
       if (action === 'freeze') {
         if (current.mode === 'frozen') return { ok: true, status: status(store) };
@@ -185,6 +194,10 @@ export function createHubPilotOperator() {
             : await hubInterlock().requestTransition(id, 'import', company, binding.bindingGeneration);
           return { ok: result.state === 'managed', ...(result.state !== 'managed' && { code: `hub_import_${result.state}` }),
             identity: result, status: status(store) };
+        }
+        if (store.unsettled(company).some(row => store.hasProviderEnd(row.opKey) || row.state === 'terminal' && row.outcome === OWNER_LOST)) {
+          // A frozen company cannot use a fresh send to reconcile locally finished rows.
+          await hubInterlock().recoverPilotAtStartup().catch(() => { /* Keep the outstanding-operation fence. */ });
         }
         if (action === 'release') {
           const id = sessionId as string;
