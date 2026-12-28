@@ -112,6 +112,9 @@ export class AgentGraph {
         CREATE TABLE IF NOT EXISTS graph_super_registration (
           company TEXT PRIMARY KEY, sessionId TEXT NOT NULL UNIQUE
         );
+        CREATE TABLE IF NOT EXISTS graph_super_registration_ordinary (
+          company TEXT PRIMARY KEY, sessionId TEXT NOT NULL UNIQUE
+        );
         CREATE TABLE IF NOT EXISTS graph_transfer_enrollment (
           sessionId TEXT PRIMARY KEY
         );`);
@@ -153,6 +156,13 @@ export class AgentGraph {
   }
   private superRegistrations(db: Database) {
     return db.prepare('SELECT company, sessionId FROM graph_super_registration').all() as SuperRegistration[];
+  }
+  /**
+   * A pilot company's second slot, for an ordinary super beside the pilot super (SP-S7.1a). The Hub reads only
+   * `graph_super_registration`, so this slot never changes its super; a binary without it sees no ordinary super.
+   */
+  private ordinaryRegistrations(db: Database) {
+    return db.prepare('SELECT company, sessionId FROM graph_super_registration_ordinary').all() as SuperRegistration[];
   }
   private projectRegistration(db: Database, graph: StoredGraph, role: 'super' | 'orchestrator'): StoredGraph {
     const registrations = new Map(this.superRegistrations(db).map(row => [row.company, row.sessionId]));
@@ -302,11 +312,19 @@ export class AgentGraph {
     }
   }
   putNodes(nodes: unknown[]): void { this.write(graph => this.nodes(graph, nodes)); }
-  registerSuper(company: string, id: string, providerId: string, workspace: string, checkIncumbent?: (id: string | undefined) => void): void {
+  /**
+   * `ordinarySlot`, read inside the write with the candidate's node, sends a candidate that does not hold the company
+   * slot to the ordinary slot, or throws to refuse it. The ordinary slot leaves every node's role as it is: its role
+   * projection belongs to S7.1b.
+   */
+  registerSuper(company: string, id: string, providerId: string, workspace: string, checkIncumbent?: (id: string | undefined) => void,
+    ordinarySlot?: (node: GraphNode | undefined) => boolean): void {
     name(company); id = sessionId(id);
     this.write((graph, db) => {
       const node = graph.nodes.find(candidate => candidate.id === id);
-      const registration = this.superRegistrations(db).find(row => row.company === company);
+      const companySlot = this.superRegistrations(db).find(row => row.company === company);
+      const ordinary = companySlot?.sessionId !== id && !!ordinarySlot?.(node);
+      const registration = ordinary ? this.ordinaryRegistrations(db).find(row => row.company === company) : companySlot;
       checkIncumbent?.(registration?.sessionId);
       const registered = registration?.sessionId === id;
       if (!node || (!registered && !!db.prepare('SELECT 1 FROM graph_transfer_enrollment WHERE sessionId=?').get(id)) ||
@@ -315,22 +333,28 @@ export class AgentGraph {
         node.providerId !== providerId || workspaceIdentity(node.workspace) !== workspaceIdentity(workspace)) {
         throw Error('graph_super_registration_forbidden');
       }
-      if (registered && node.role === 'super') return;
-      const previous = graph.nodes.find(candidate => candidate.id === registration?.sessionId);
-      if (previous && previous !== node && previous.role === 'super') previous.role = 'orchestrator';
-      node.role = 'super';
-      node.updatedAt = Math.max(Date.now(), node.updatedAt + 1);
-      db.prepare('INSERT INTO graph_super_registration VALUES (?, ?) ON CONFLICT(company) DO UPDATE SET sessionId=excluded.sessionId').run(company, id);
+      if (registered && (ordinary || node.role === 'super')) return;
+      if (!ordinary) {
+        const previous = graph.nodes.find(candidate => candidate.id === registration?.sessionId);
+        if (previous && previous !== node && previous.role === 'super') previous.role = 'orchestrator';
+        node.role = 'super';
+        node.updatedAt = Math.max(Date.now(), node.updatedAt + 1);
+      }
+      db.prepare(`INSERT INTO ${ordinary ? 'graph_super_registration_ordinary' : 'graph_super_registration'} VALUES (?, ?)
+        ON CONFLICT(company) DO UPDATE SET sessionId=excluded.sessionId`).run(company, id);
     });
   }
-  private checkTaskLaunch(graph: StoredGraph, db: Database, scope: GraphScope | undefined, company: string, caller: AgentGraphIdentity, expected?: number): GraphNode {
+  /** `pilotGoal` must be given for a caller registered only in the ordinary slot, or that caller launches nothing. */
+  private checkTaskLaunch(graph: StoredGraph, db: Database, scope: GraphScope | undefined, company: string, caller: AgentGraphIdentity,
+    expected?: number, pilotGoal?: (company: string, goal: string) => boolean): GraphNode {
     const parent = graph.nodes.find(node => node.id === caller.id);
     if (graph.scopes.some(candidate => Object.values(candidate.data?.workers ?? {}).some(binding =>
       binding.role === 'orchestrator' && binding.sessionId === caller.id)) ||
       parent?.role === 'orchestrator' && graph.edges.some(edge => edge.to === parent.id && edge.kind === 'delegates')) {
       throw Error('graph_task_nesting_forbidden');
     }
-    const registration = this.superRegistrations(db).find(row => row.sessionId === caller.id);
+    const ordinary = !this.superRegistrations(db).some(row => row.sessionId === caller.id);
+    const registration = (ordinary ? this.ordinaryRegistrations(db) : this.superRegistrations(db)).find(row => row.sessionId === caller.id);
     if (!registration) throw Error('graph_task_super_required');
     if (registration.company !== company) throw Error('graph_task_company_mismatch');
     if (!parent || !isCompanyCoordinator(graph, parent, company) || this.archivedWorkerIds(db).has(parent.id) ||
@@ -338,6 +362,8 @@ export class AgentGraph {
       throw Error('graph_task_super_required');
     }
     if (!scope?.data) throw Error('graph_scope_missing');
+    // Checked in the launch's own transaction, so a goal bound after the command gate is still refused.
+    if (ordinary && (!pilotGoal || pilotGoal(company, scope.goal))) throw Error('hub_s3b_only');
     if (Object.values(scope.data.workers).some(binding => binding.role === 'orchestrator') ||
       graph.nodes.some(node => node.company === company && node.goal === scope.goal && node.role === 'orchestrator' &&
         graph.edges.some(edge => edge.to === node.id && edge.kind === 'delegates' &&
@@ -348,19 +374,21 @@ export class AgentGraph {
     if (expected !== undefined && scope.revision !== expected) throw Error('graph_revision_conflict');
     return parent;
   }
-  requireTaskLaunch(company: string, goal: string, caller: AgentGraphIdentity, expected?: number): void {
+  requireTaskLaunch(company: string, goal: string, caller: AgentGraphIdentity, expected?: number,
+    pilotGoal?: (company: string, goal: string) => boolean): void {
     this.database(db => {
       db.exec('BEGIN');
       try {
         const graph = this.read(db);
-        this.checkTaskLaunch(graph, db, graph.scopes.find(scope => scope.company === company && scope.goal === goal), company, caller, expected);
+        this.checkTaskLaunch(graph, db, graph.scopes.find(scope => scope.company === company && scope.goal === goal), company, caller, expected, pilotGoal);
       } finally { db.exec('ROLLBACK'); }
     });
   }
-  bindTaskOrchestrator(company: string, goal: string, key: string, caller: AgentGraphIdentity, child: GraphNode, binding: WorkerBinding, expected: number): GraphScope {
+  bindTaskOrchestrator(company: string, goal: string, key: string, caller: AgentGraphIdentity, child: GraphNode, binding: WorkerBinding, expected: number,
+    pilotGoal?: (company: string, goal: string) => boolean): GraphScope {
     return this.write((graph, db) => {
       const scope = graph.scopes.find(candidate => candidate.company === company && candidate.goal === goal);
-      const parent = this.checkTaskLaunch(graph, db, scope, company, caller, expected);
+      const parent = this.checkTaskLaunch(graph, db, scope, company, caller, expected, pilotGoal);
       if (child.role !== 'orchestrator' || binding.role !== child.role || child.company !== company || child.goal !== goal ||
         binding.sessionId !== null || child.providerId !== binding.providerId ||
         workspaceIdentity(child.workspace) !== workspaceIdentity(binding.workspace) ||
@@ -373,7 +401,8 @@ export class AgentGraph {
   }
   isRegisteredSuper(id: string): boolean {
     id = sessionId(id);
-    return this.database(db => !!db.prepare('SELECT 1 FROM graph_super_registration WHERE sessionId=?').get(id), true);
+    return this.database(db => !!db.prepare(`SELECT 1 FROM graph_super_registration WHERE sessionId=?
+      UNION ALL SELECT 1 FROM graph_super_registration_ordinary WHERE sessionId=?`).get(id, id), true);
   }
   isTransferEnrolled(id: string): boolean {
     id = sessionId(id);
@@ -455,6 +484,7 @@ export class AgentGraph {
     id = sessionId(id); this.write((graph, db) => {
       if (graph.scopes.some(s => s.data && (Object.values(s.data.workers).some(w => w.sessionId === id) || s.data.orchestratorConfiguration?.sessionId === id))) throw Error('graph_node_referenced');
       db.prepare('DELETE FROM graph_super_registration WHERE sessionId=?').run(id);
+      db.prepare('DELETE FROM graph_super_registration_ordinary WHERE sessionId=?').run(id);
       graph.nodes = graph.nodes.filter(n => n.id !== id); graph.edges = graph.edges.filter(e => e.from !== id && e.to !== id);
     });
   }

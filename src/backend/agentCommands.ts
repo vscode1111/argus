@@ -33,6 +33,27 @@ function pilotAuthority() {
   if (authority.companyMode(PILOT_COMPANY).mode === 'legacy') return;
   return pilotScope(authority, PILOT_COMPANY);
 }
+/**
+ * Only a coordinator disjoint from the pilot takes the ordinary slot (SP-S7.1a): no binding, no managed record and no
+ * record in flight, so a pending import before its binding row exists is refused as well. Read inside the registration write.
+ */
+function disjointFromPilot(pilot: NonNullable<ReturnType<typeof pilotAuthority>>, id: string): boolean {
+  if (pilot.session(id)) return false;
+  let record: ReturnType<ReturnType<typeof hubInterlock>['store']['identity']>;
+  try { record = hubInterlock().store.identity(id); } catch { throw Error('hub_identity_unavailable'); }
+  return !record || (record.state === 'plain' || record.state === 'unknown') && !record.hidden && !record.launchId
+    && !record.transitionId && record.bindingGeneration === undefined && record.priorState !== 'managed';
+}
+/** Q1 (b) until A8-a: while the pilot company is not in hub mode, ordinary sessions do not write (SP-S7.1a). */
+const pilotNotHub = () => hubInterlock().store.companyMode(PILOT_COMPANY).mode !== 'hub';
+/**
+ * Read at the launch's own write: true refuses an ordinary-only caller. It may launch only outside the pilot's goals,
+ * and only while the pilot company is in hub mode, so a super registered before a freeze launches nothing during it.
+ */
+const pilotGoal = (company: string, goal: string) => {
+  const pilot = pilotAuthority();
+  return !!pilot && (pilotNotHub() || pilot.goal(company, goal));
+};
 
 interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; parentId?: string; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; slotClaimId?: string; checkSlot?: () => void; checkPilot(graph?: StoredGraph): void; slotBinding?: WorkerBinding; inputRequested?: boolean; revision?: number; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
 function legacyScope(scope: GraphScope | null | undefined) {
@@ -115,7 +136,7 @@ export function authorizeAgent(store: AgentGraph, token: unknown, state: Session
     if (claim.binding?.role === 'orchestrator') {
       if (claim.binding.providerId !== state.selection.providerId || claim.binding.model !== state.selection.model ||
         claim.binding.effort !== state.selection.effort) throw Error('graph_worker_conflict');
-      store.requireTaskLaunch(claim.company, claim.goal, callerIdentity(taskCaller(caller, claim.scopeToken)), claim.revision);
+      store.requireTaskLaunch(claim.company, claim.goal, callerIdentity(taskCaller(caller, claim.scopeToken)), claim.revision, pilotGoal);
     } else {
       requireTaskGoal(store, caller, claim.company, claim.goal);
     }
@@ -331,7 +352,19 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
       const caller = findScopeCaller(msg.agentToken);
       if (!caller?.sessionId) throw Error('agent_forbidden');
       const sessionId = canonicalSessionId(caller.sessionId);
-      store.registerSuper(name(msg.company), sessionId, caller.selection.providerId, caller.workspaceDir, checkSessions);
+      const company = name(msg.company);
+      // While scub111g is not legacy, a session that does not hold the company slot never takes the company slot, also
+      // when it is empty, since the pilot super is registered before the freeze. It takes the ordinary slot in hub mode
+      // only (Q1 (b)), and only when it and its own goal are disjoint from the pilot. Each refusal throws: answering
+      // false would write the company slot.
+      store.registerSuper(company, sessionId, caller.selection.providerId, caller.workspaceDir, checkSessions, node => {
+        const pilot = company === PILOT_COMPANY ? pilotAuthority() : undefined;
+        if (!pilot) return false;
+        if (pilotNotHub()) throw Error('hub_s3b_only');
+        if (!disjointFromPilot(pilot, sessionId)) throw Error('hub_s3b_only');
+        if (node && pilot.goal(node.company, node.goal)) throw Error('hub_s3b_only');
+        return true;
+      });
       reply({ ok: true, sessionId });
       return true;
     }
@@ -480,7 +513,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         if (caller && scope.data.orchestratorConfiguration?.sessionId && scope.data.orchestratorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
         if (binding.role === 'orchestrator') {
           if (strictTarget) throw Error('agent_forbidden');
-          store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, msg.scopeToken)));
+          store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, msg.scopeToken)), undefined, pilotGoal);
           if ([...reservations.values()].some(r => r.company === company && r.goal === goal && r.binding?.role === 'orchestrator')) {
             throw Error('graph_task_orchestrator_exists');
           }
@@ -545,7 +578,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     const expected = integer(msg.expectedRevision);
     const task = binding.role === 'orchestrator';
     if (task) {
-      store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, r.scopeToken)), expected);
+      store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, r.scopeToken)), expected, pilotGoal);
     } else if (caller || Object.values(scope.data.workers).some(worker => worker.role === 'orchestrator')) {
       requireTaskGoal(store, caller, company, goal);
     }
@@ -589,7 +622,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         const parent: GraphNode = previous ?? { id: parentId, providerId: parentProviderId, role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? recorded ?? state.workspaceDir, createdAt: now, updatedAt: now };
         const child: GraphNode = { id: state.sessionId, providerId: binding.providerId, role: binding.role, title: binding.title, company, goal, workspace: binding.workspace, createdAt: now, updatedAt: now };
         const bound = task
-          ? store.bindTaskOrchestrator(company, goal, key, callerIdentity(taskCaller(r.caller, r.scopeToken)), child, binding, r.revision!)
+          ? store.bindTaskOrchestrator(company, goal, key, callerIdentity(taskCaller(r.caller, r.scopeToken)), child, binding, r.revision!, pilotGoal)
           : store.bindWorker(company, goal, key, parent, child, r.revision!, slotBinding
             ? { binding: slotBinding, admit: (scope, graph, archived) => admitSlots(scope, graph, archived, r) } : undefined);
         ownWorker(r);

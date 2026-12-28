@@ -519,25 +519,332 @@ test('SP-S6 scoped reads expose legacy goals and archives and fail closed on unr
   assert.equal(graph.readScope(pilotCompany, 'receiving'), undefined);
 });
 
-for (const metadata of [true, false]) test(`SP-S6 an ordinary registration cannot replace the pilot super (node metadata ${metadata})`, async t => {
-  const parent = await panel('ordinary-super-replacement');
+// SP-S7.1a: in a pilot company an ordinary super registers in its own slot. The company slot, the one table the Hub
+// reads for supers, keeps the pilot super; the schema version does not change.
+function registrationRows(file) {
+  const db = new (require('node:sqlite').DatabaseSync)(file, { readOnly: true });
+  try {
+    const rows = table => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)
+      ? db.prepare(`SELECT company, sessionId FROM ${table} ORDER BY company`).all().map(row => ({ ...row })) : [];
+    return { pilot: rows('graph_super_registration'), ordinary: rows('graph_super_registration_ordinary'),
+      schema: db.prepare('SELECT schema_version FROM graph_meta').get().schema_version };
+  } finally { db.close(); }
+}
+async function ordinaryRegistration(t, label, metadata = true) {
+  const parent = await panel(label);
   const runtime = await firstTurn(parent, 'Prepare receiving');
   await complete(runtime);
-  isolatedPilot(t, metadata);
+  const authority = isolatedPilot(t, metadata);
   const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
   const { handleAgentCommand } = require(path.join(out, 'backend/agentCommands'));
-  const graph = new AgentGraph(path.join(dir, `pilot-registration-${metadata}.sqlite`));
+  const file = path.join(dir, `${label}-${metadata}.sqlite`);
+  const graph = new AgentGraph(file);
   const id = runtime.state.sessionId;
   graph.putNodes([pilotSuper, id].map(sessionId => ({ id: sessionId, company: pilotCompany, providerId: 'codex',
     workspace: dir, role: 'orchestrator', goal: 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 })));
   graph.registerSuper(pilotCompany, pilotSuper, 'codex', dir);
+  const before = registrationRows(file);
   const frames = [];
   const ws = { readyState: 1, send: raw => frames.push(JSON.parse(raw)) };
   await handleAgentCommand(ws, { getClientState: () => runtime.state }, { type: 'registerAgentSuper',
     requestId: 'ordinary-super', company: pilotCompany, goal: 'receiving', agentToken: runtime.state.agentScopeToken }, graph, () => {});
-  assert.equal(frames[0].error?.code, 'hub_s3b_only');
-  assert.equal(graph.isRegisteredSuper(pilotSuper), true);
-  assert.equal(graph.isRegisteredSuper(id), false);
+  assert.deepEqual([frames[0].ok, frames[0].sessionId], [true, id], JSON.stringify(frames[0]));
+  const caller = { id, providerId: 'codex', workspace: runtime.state.workspaceDir };
+  return { authority, graph, file, id, runtime, before, caller, handleAgentCommand };
+}
+
+for (const metadata of [true, false]) test(`SP-S7.1a an ordinary registration takes its own slot and never replaces the pilot super (node metadata ${metadata})`, {
+  skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build',
+}, async t => {
+  const { graph, file, id, before } = await ordinaryRegistration(t, 'ordinary-super-slot', metadata);
+  const after = registrationRows(file);
+  assert.deepEqual(before.pilot, [{ company: pilotCompany, sessionId: pilotSuper }]);
+  assert.deepEqual(after.pilot, before.pilot);
+  assert.deepEqual(after.ordinary, [{ company: pilotCompany, sessionId: id }]);
+  assert.equal(after.schema, before.schema);
+  // The Hub's own reader still sees exactly one super for the company: the pilot super.
+  const { readArgusGraph } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'argus-graph.js'));
+  assert.deepEqual([...readArgusGraph(file).supers], [[pilotCompany, pilotSuper]]);
+  assert.deepEqual([graph.isRegisteredSuper(pilotSuper), graph.isRegisteredSuper(id)], [true, true]);
+  assert.equal(graph.snapshot().nodes.find(node => node.id === pilotSuper).role, 'super');
+});
+
+test('SP-S7.1a an ordinary super launches an ordinary goal and never a pilot goal', async t => {
+  const { authority, graph, runtime, caller, handleAgentCommand } = await ordinaryRegistration(t, 'ordinary-super-launch');
+  graph.updateScope(pilotCompany, 'receiving', scopeData, 0);
+  const frames = [];
+  const ws = { readyState: 1, send: raw => frames.push(JSON.parse(raw)) };
+  let moves = 0;
+  const channel = { getClientState: () => runtime.state, moveToNewSession: () => { moves++; throw Error('synthetic_new_entry_boundary'); } };
+  const worker = { role: 'orchestrator', providerId: 'codex', workspace: dir, title: 'Receiving', profile: 'normal', model: '', effort: '', sessionId: null };
+  await handleAgentCommand(ws, channel, { type: 'reserveAgentTurn', requestId: 'launch', company: pilotCompany, goal: 'receiving',
+    key: 'task', fresh: true, worker, agentToken: runtime.state.agentToken, scopeToken: runtime.state.agentScopeToken }, graph, () => {});
+  assert.deepEqual([moves, frames.at(-1).error?.code], [1, 'synthetic_new_entry_boundary'], 'the launch check passed');
+  // A pilot goal is refused inside the launch check itself, so a goal bound after the command gate is still refused.
+  const { pilotScope } = require(path.join(out, 'backend/hubInterlock'));
+  const pilotGoalOf = pilotScope(authority, pilotCompany).goal;
+  graph.updateScope(pilotCompany, pilotGoal, scopeData, 0);
+  assert.throws(() => graph.requireTaskLaunch(pilotCompany, pilotGoal, caller, undefined, pilotGoalOf), /hub_s3b_only/);
+  const revision = graph.snapshot().storeRevision;
+  const child = { id: 'codex:pilot-goal-task', company: pilotCompany, goal: pilotGoal, providerId: 'codex', workspace: dir,
+    role: 'orchestrator', title: 'Task', createdAt: 1, updatedAt: 1 };
+  assert.throws(() => graph.bindTaskOrchestrator(pilotCompany, pilotGoal, 'task', caller, child, worker,
+    graph.readScope(pilotCompany, pilotGoal).revision, pilotGoalOf), /hub_s3b_only/);
+  assert.equal(graph.snapshot().storeRevision, revision);
+  // Without a pilot reading an ordinary super launches nothing; with it the ordinary goal passes.
+  assert.throws(() => graph.requireTaskLaunch(pilotCompany, 'receiving', caller), /hub_s3b_only/);
+  assert.doesNotThrow(() => graph.requireTaskLaunch(pilotCompany, 'receiving', caller, undefined, pilotGoalOf));
+});
+
+test('SP-S7.1a an old binary sees no ordinary super; replacement and removal keep the pilot slot', {
+  skip: !process.env.ARGUS_OLD_INTERLOCK_OUT && 'Set ARGUS_OLD_INTERLOCK_OUT to the 1bbb427 build',
+}, async t => {
+  const { graph, file, id, caller } = await ordinaryRegistration(t, 'ordinary-super-lifecycle');
+  graph.updateScope(pilotCompany, 'receiving', scopeData, 0);
+  // A binary that predates the ordinary slot treats the ordinary super as unregistered: fail closed.
+  const { AgentGraph: OldGraph } = require(path.join(process.env.ARGUS_OLD_INTERLOCK_OUT, 'backend/agentGraph'));
+  const old = new OldGraph(file);
+  assert.deepEqual([old.isRegisteredSuper(id), old.isRegisteredSuper(pilotSuper)], [false, true]);
+  assert.throws(() => old.requireTaskLaunch(pilotCompany, 'receiving', caller), /graph_task_super_required/);
+  // A second ordinary candidate replaces the first by today's rules; the pilot super stays put even when it asks.
+  const second = 'codex:ordinary-second';
+  graph.putNodes([{ id: second, company: pilotCompany, providerId: 'codex', workspace: dir, role: 'orchestrator',
+    goal: 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 }]);
+  graph.registerSuper(pilotCompany, second, 'codex', dir, undefined, () => true);
+  graph.registerSuper(pilotCompany, pilotSuper, 'codex', dir, undefined, () => true);
+  assert.deepEqual(registrationRows(file).pilot, [{ company: pilotCompany, sessionId: pilotSuper }]);
+  assert.deepEqual(registrationRows(file).ordinary, [{ company: pilotCompany, sessionId: second }]);
+  assert.deepEqual(graph.snapshot().nodes.filter(node => [id, second, pilotSuper].includes(node.id)).map(node => [node.id, node.role]).sort(),
+    [[pilotSuper, 'super'], [second, 'orchestrator'], [id, 'orchestrator']].sort());
+  graph.removeNode(second);
+  assert.deepEqual(registrationRows(file).ordinary, []);
+  assert.equal(graph.isRegisteredSuper(second), false);
+  assert.deepEqual(registrationRows(file).pilot, [{ company: pilotCompany, sessionId: pilotSuper }]);
+});
+
+// SP-S7.1a correction 1: the slot choice in every cell where its answer differs from e056092 or a neighbor. One
+// standalone registration through the real handler; the graph, the company and the authority state vary per row.
+async function slotRegistration(t, label, { mode, holder, company = pilotCompany, goal = 'inventory', prepare } = {}) {
+  const ws = await panel(label);
+  const runtime = await firstTurn(ws, 'Prepare receiving');
+  await complete(runtime);
+  const authority = isolatedPilot(t);
+  if (mode) authority.setCompanyMode(pilotCompany, mode, 2);
+  const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
+  const { handleAgentCommand } = require(path.join(out, 'backend/agentCommands'));
+  const file = path.join(dir, `${label}-${randomUUID()}.sqlite`);
+  const graph = new AgentGraph(file);
+  const id = runtime.state.sessionId;
+  graph.putNodes([id, ...(holder ? [holder] : [])].map(sessionId => ({ id: sessionId, company, providerId: 'codex', workspace: dir,
+    role: 'orchestrator', goal: sessionId === id ? goal : 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 })));
+  if (holder) graph.registerSuper(company, holder, 'codex', dir);
+  prepare?.(authority, id);
+  const before = registrationRows(file), revision = graph.snapshot().storeRevision;
+  const frames = [];
+  await handleAgentCommand({ readyState: 1, send: raw => frames.push(JSON.parse(raw)) }, { getClientState: () => runtime.state },
+    { type: 'registerAgentSuper', requestId: label, company, agentToken: runtime.state.agentScopeToken }, graph, () => {});
+  return { id, graph, file, before, revision, rows: registrationRows(file), reply: frames[0].ok ? 'ok' : frames[0].error?.code };
+}
+const hubSupers = file => [...require(path.join(process.env.HUB_S3A_BUILD_DIR, 'argus-graph.js')).readArgusGraph(file).supers];
+const hubReader = { skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build' };
+
+test('SP-S7.1a a coordinator the pilot is importing cannot take the ordinary slot', hubReader, async t => {
+  // A pending import before its binding row exists: pilotScope().session misses it, the candidate check does not.
+  for (const mode of ['frozen', 'hub']) {
+    const { reply, before, rows, file } = await slotRegistration(t, `ordinary-pending-import-${mode}`, { mode: mode === 'hub' ? undefined : mode,
+      holder: pilotSuper, prepare: (authority, id) => {
+        authority.recordFirst(id, 'plain');
+        authority.beginTransition(id, 'import', `ordinary-pending-import-${mode}`, pilotCompany);
+        assert.equal(authority.identity(id).state, 'pending');
+        assert.equal(authority.companyBindings(pilotCompany).some(binding => binding.identityKey === id), false);
+      } });
+    assert.deepEqual({ reply, rows, hub: hubSupers(file) }, { reply: 'hub_s3b_only', rows: before, hub: [[pilotCompany, pilotSuper]] }, mode);
+  }
+});
+
+// Every candidate state between a pending identity and a bound one, against an empty company slot in hub and frozen
+// mode, where no incumbent refusal can hide a candidate routed to the company slot.
+const launchBound = (authority, id) => {
+  const launch = randomUUID();
+  authority.beginTransition(`launch:${launch}`, 'launch', launch, pilotCompany);
+  authority.bindLaunchSession(`launch:${launch}`, id);
+  return launch;
+};
+const launchAborted = (authority, id) => { const launch = launchBound(authority, id); authority.resolveTransition(`launch:${launch}`, launch, 'abort'); };
+const managedElsewhere = (authority, id) => {
+  const adopt = `adopt-${randomUUID()}`;
+  authority.recordFirst(id, 'plain');
+  authority.beginTransition(id, 'adopt', adopt, 'inventory');
+  authority.resolveTransition(id, adopt, 'commit', { bindingGeneration: 1,
+    node: { role: 'work', nodeKey: `node-${randomUUID().slice(0, 8)}`, workspace: dir, team: 'stock' } });
+};
+const protectedCandidates = {
+  'pending import': (authority, id) => { authority.recordFirst(id, 'plain'); authority.beginTransition(id, 'import', `import-${randomUUID()}`, pilotCompany); },
+  'pending adopt (transition)': (authority, id) => { authority.recordFirst(id, 'plain'); authority.beginTransition(id, 'adopt', `adopt-${randomUUID()}`, pilotCompany); },
+  'launch bound, pending': (authority, id) => { launchBound(authority, id); },
+  'launch quarantined (hidden)': (authority, id) => { authority.quarantineLaunchSession(`launch:${randomUUID()}`, id); },
+  'launch committed, then released (launch ID)': (authority, id) => {
+    const launch = launchBound(authority, id), release = `release-${randomUUID()}`;
+    authority.resolveTransition(`launch:${launch}`, launch, 'commit', { bindingGeneration: 1 });
+    authority.beginTransition(id, 'release', release, pilotCompany);
+    authority.resolveTransition(id, release, 'commit');
+  },
+  'launch aborted, owner revealed (launch ID)': (authority, id) => { launchAborted(authority, id); authority.ownerRevealLaunch(id, authority.identity(id).version); },
+  'managed in another company (binding generation)': managedElsewhere,
+  'pending release in another company (managed prior state)': (authority, id) => {
+    managedElsewhere(authority, id);
+    authority.beginTransition(id, 'release', `release-${randomUUID()}`, 'inventory');
+  },
+};
+for (const [state, prepare] of Object.entries(protectedCandidates)) test(`SP-S7.1a a candidate not disjoint from the pilot takes neither slot: ${state}`, hubReader, async t => {
+  for (const mode of ['hub', 'frozen']) {
+    const { id, graph, file, before, rows, reply } = await slotRegistration(t, `protected-${mode}`, { mode: mode === 'hub' ? undefined : mode, prepare });
+    assert.deepEqual([reply, rows, hubSupers(file), graph.snapshot().nodes.find(node => node.id === id).role],
+      ['hub_s3b_only', before, [], 'orchestrator'], `${state}, ${mode}`);
+  }
+});
+
+// A failed identity read inside the registration write refuses and writes nothing. The command gate reads the
+// candidate's identity once; the write reads it twice (pilot.session, then the record).
+for (const failAt of [2, 3]) test(`SP-S7.1a a failed identity read inside the registration write refuses (read ${failAt})`, async t => {
+  let reads = 0;
+  const { before, rows, reply } = await slotRegistration(t, `ordinary-readfail-${failAt}`, { prepare: (authority, id) => {
+    const original = authority.identity.bind(authority);
+    t.mock.method(authority, 'identity', key => { if (key === id && ++reads === failAt) throw Error('fixture identity read failure'); return original(key); });
+  } });
+  assert.deepEqual([reply, rows, reads], ['hub_identity_unavailable', before, failAt]);
+});
+
+test('SP-S7.1a a coordinator whose own goal is a pilot goal never takes the ordinary slot', hubReader, async t => {
+  const { file, before, rows, reply } = await slotRegistration(t, 'ordinary-pilot-goal', { goal: pilotGoal });
+  assert.deepEqual([reply, rows, hubSupers(file)], ['hub_s3b_only', before, []]);
+});
+
+test('SP-S7.1a in hub mode a registration never takes an empty company slot', hubReader, async t => {
+  const { id, graph, file, rows, reply } = await slotRegistration(t, 'ordinary-empty-slot');
+  assert.deepEqual([reply, rows.pilot, rows.ordinary, hubSupers(file), graph.superTargets().size],
+    ['ok', [], [{ company: pilotCompany, sessionId: id }], [], 0]);
+});
+
+test('SP-S7.1a in frozen mode a registration is refused and the company slot keeps a holder that is not imported yet', hubReader, async t => {
+  // Q1 (b) until A8-a: ordinary sessions do not write while the pilot company is not in hub mode.
+  const holder = 'codex:frozen-slot-holder';
+  const { file, before, rows, reply } = await slotRegistration(t, 'ordinary-frozen-slot', { mode: 'frozen', holder });
+  assert.deepEqual([reply, rows, hubSupers(file)], ['hub_s3b_only', before, [[pilotCompany, holder]]]);
+});
+
+test('SP-S7.1a another company registers in the company slot while the pilot runs', async t => {
+  const { id, rows, reply } = await slotRegistration(t, 'ordinary-other-company', { company: 'inventory' });
+  assert.deepEqual([reply, rows.pilot, rows.ordinary], ['ok', [{ company: 'inventory', sessionId: id }], []]);
+});
+
+const pilotSuperNode = () => ({ id: pilotSuper, company: pilotCompany, role: 'orchestrator', providerId: 'codex', workspace: dir,
+  goal: 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 });
+function serviceGraphWithPilotSuper() {
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+  if (!graph.snapshot().nodes.some(node => node.id === pilotSuper)) graph.putNodes([pilotSuperNode()]);
+  graph.registerSuper(pilotCompany, pilotSuper, 'codex', dir);
+  return graph;
+}
+
+test('SP-S7.1a an ordinary registration keeps the session a coordinator of its own scopes', async t => {
+  const parent = await panel('ordinary-keeps-role');
+  const runtime = await firstTurn(parent, 'Prepare receiving');
+  await complete(runtime);
+  isolatedPilot(t);
+  const graph = serviceGraphWithPilotSuper();
+  const id = runtime.state.sessionId, token = runtime.state.agentScopeToken, goal = 'ordinary-keeps-role';
+  const workerId = 'codex:ordinary-keeps-role-worker';
+  graph.putNodes([{ id, company: pilotCompany, goal, role: 'orchestrator', providerId: 'codex', workspace: dir, title: 'Coordinator', createdAt: 1, updatedAt: 1 },
+    { id: workerId, company: pilotCompany, goal, role: 'work', providerId: 'codex', workspace: dir, title: 'Worker', createdAt: 1, updatedAt: 1 }]);
+  graph.updateScope(pilotCompany, goal, { ...scopeData, orchestratorConfiguration: { sessionId: id },
+    workers: { worker: { role: 'work', providerId: 'codex', model: '', effort: '', workspace: dir, title: 'Worker', profile: 'normal', sessionId: workerId } } }, 0);
+  graph.link(id, workerId, 'delegates');
+  t.after(() => graph.unlink(id, workerId, 'delegates'));
+  const scopeOf = async () => {
+    const response = await fetch(`http://127.0.0.1:${server.port}/agent/scope`, { headers: { Authorization: `Bearer ${token}` } });
+    const body = await response.json();
+    return [response.status, body.status, body.role, body.goal];
+  };
+  const lifecycle = async type => { const result = await request(parent, { type, company: pilotCompany, goal, agentToken: token }, 'agentGraph'); return result.ok ? 'ok' : result.error?.code; };
+  const view = async () => ({ scope: await scopeOf(), archive: await lifecycle('archiveAgentScope'), unarchive: await lifecycle('unarchiveAgentScope'),
+    role: graph.snapshot().nodes.find(node => node.id === id).role, projected: graph.snapshot({ projectSuper: true }).nodes.find(node => node.id === id).role });
+  const coordinator = { scope: [200, 'verified', 'orchestrator', goal], archive: 'ok', unarchive: 'ok', role: 'orchestrator', projected: 'orchestrator' };
+  assert.deepEqual(await view(), coordinator);
+  const registered = await request(parent, { type: 'registerAgentSuper', company: pilotCompany, agentToken: token }, 'agentGraph');
+  assert.equal(registered.ok, true, JSON.stringify(registered));
+  assert.equal(registrationRows(graph.file).ordinary.some(row => row.sessionId === id), true);
+  // The role projection for the ordinary super belongs to S7.1b; until then the session keeps its coordinator view.
+  assert.deepEqual(await view(), coordinator);
+});
+
+async function ordinarySuperOnServer(t, label) {
+  const parent = await panel(`${label}-parent`);
+  const runtime = await firstTurn(parent, 'Prepare receiving');
+  await complete(runtime);
+  const authority = isolatedPilot(t);
+  const graph = serviceGraphWithPilotSuper();
+  const id = runtime.state.sessionId;
+  graph.putNodes([{ id, company: pilotCompany, goal: `${label}-coordination`, role: 'orchestrator', providerId: 'codex', workspace: dir,
+    title: 'Coordination', createdAt: 1, updatedAt: 1 }]);
+  const registered = await request(parent, { type: 'registerAgentSuper', company: pilotCompany, agentToken: runtime.state.agentScopeToken }, 'agentGraph');
+  assert.equal(registered.ok, true, JSON.stringify(registered));
+  const rows = registrationRows(graph.file);
+  assert.deepEqual([rows.pilot.map(row => row.sessionId), rows.ordinary.map(row => row.sessionId)], [[pilotSuper], [id]]);
+  return { authority, runtime, graph, id };
+}
+// Reserve, link, first input, native ID and graph binding of a Claude task orchestrator under the ordinary super `id`.
+// Answers the reservation's refusal code, or 'ok' once the task is bound.
+async function launchTask(t, label, runtime, graph, id, goal) {
+  const fields = { company: pilotCompany, goal };
+  const taskWs = await panel(label);
+  const worker = { role: 'orchestrator', providerId: 'claude', model: '', effort: '', workspace: dir, title: 'Task', profile: 'normal', sessionId: null };
+  const credentials = { agentToken: runtime.state.agentToken, scopeToken: runtime.state.agentScopeToken };
+  const reserved = await request(taskWs, { ...fields, key: 'task', worker, ...credentials, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+  if (!reserved.ok) return reserved.error?.code;
+  const { selection } = await request(taskWs, { type: 'getSessionControl' }, 'sessionControl');
+  if (selection.providerId !== 'claude' || selection.model !== '' || selection.effort !== '') {
+    const configured = await request(taskWs, { type: 'configureSession', ...credentials, providerId: 'claude', model: '', effort: '' }, 'sessionConfigured');
+    assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
+  }
+  const linked = await request(taskWs, { ...fields, key: 'task', worker, ...credentials, type: 'linkAgents', child: null, parent: id,
+    expectedRevision: graph.readScope(pilotCompany, goal).revision }, 'agentGraph');
+  assert.equal(linked.pending, true, JSON.stringify(linked));
+  const fake = fakeClaudeSpawn(t);
+  send(taskWs, { type: 'send', agentToken: runtime.state.agentToken, mode: 'edit', text: 'Plan the receiving task' });
+  await until(() => fake.writes.length === 1, 'task input');
+  fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+  const registration = await reply(taskWs, f => f.type === 'agentRegistration', 'task registration');
+  assert.equal(registration.ok, true, JSON.stringify(registration));
+  const snapshot = graph.snapshot();
+  assert.deepEqual([graph.readScope(pilotCompany, goal).data.workers.task?.sessionId,
+    snapshot.edges.some(edge => edge.from === id && edge.to === registration.sessionId && edge.kind === 'delegates'),
+    snapshot.nodes.find(node => node.id === registration.sessionId)?.role], [registration.sessionId, true, 'orchestrator']);
+  graph.unlink(id, registration.sessionId, 'delegates');
+  fake.finish();
+  await reply(taskWs, f => f.type === 'done', 'task completion');
+  return 'ok';
+}
+
+test('SP-S7.1a an ordinary super launches a task orchestrator into an ordinary goal through the server', async t => {
+  const { runtime, graph, id } = await ordinarySuperOnServer(t, 'ordinary-launch');
+  graph.updateScope(pilotCompany, 'ordinary-launch-task', scopeData, 0);
+  assert.equal(await launchTask(t, 'ordinary-launch-task', runtime, graph, id, 'ordinary-launch-task'), 'ok');
+});
+
+test('SP-S7.1a a super registered before a freeze launches nothing during it and launches again after the thaw', async t => {
+  // Q1 (b) until A8-a: the launch predicate refuses an ordinary-only caller while the pilot company is not in hub mode.
+  const { authority, runtime, graph, id } = await ordinarySuperOnServer(t, 'ordinary-freeze');
+  const goal = 'ordinary-freeze-task';
+  graph.updateScope(pilotCompany, goal, scopeData, 0);
+  authority.setCompanyMode(pilotCompany, 'frozen', 2);
+  const before = graph.snapshot();
+  assert.equal(await launchTask(t, 'ordinary-freeze-frozen', runtime, graph, id, goal), 'hub_s3b_only');
+  const after = graph.snapshot();
+  assert.deepEqual([after.storeRevision, after.nodes.length, after.edges.length, graph.readScope(pilotCompany, goal).data.workers],
+    [before.storeRevision, before.nodes.length, before.edges.length, {}]);
+  authority.setCompanyMode(pilotCompany, 'hub', 3);
+  assert.equal(await launchTask(t, 'ordinary-freeze-thawed', runtime, graph, id, goal), 'ok');
 });
 
 test('SP-S6 an unrelated scope cannot name a pilot orchestrator or worker', async t => {
