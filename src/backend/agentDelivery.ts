@@ -38,10 +38,11 @@ export const DELIVERY_LIMITS = { coalesce: 2000, interval: 5000, reports: 4000, 
 /**
  * Local entry refusals that an owner action clears (thaw, import or abort of a transition): a report refused with one
  * waits, with no time limit, until it is delivered or the owner stops the parent (SP-A6, supervisor decision 2026-12-27).
- * `hub_identity_unknown` is kept only with the interlock's own mark (`markedAsFreeze`, corrections 4 and 5).
+ * A refusal with the interlock's own mark (`markedAsFreeze`: the unbound proof held, or a rollback to legacy since the
+ * route's read, SP-A6d) is kept too: the next attempt routes afresh.
  */
 const KEPT_ENTRY_REFUSALS = new Set(['hub_company_frozen', 'hub_identity_pending']);
-const keptEntryRefusal = (error: HubStartRefused) => KEPT_ENTRY_REFUSALS.has(error.code) || error.code === 'hub_identity_unknown' && markedAsFreeze(error);
+const keptEntryRefusal = (error: HubStartRefused) => KEPT_ENTRY_REFUSALS.has(error.code) || markedAsFreeze(error);
 /** The interlock's own vetoes at the frame (SP-A6); a provider's target check is not one of them. */
 const FRAME_VETOES = new Set(['hub_company_frozen', 'hub_identity_changed', 'hub_identity_unavailable']);
 let active: AgentDelivery | undefined;
@@ -386,7 +387,7 @@ export class AgentDelivery {
       };
       if (!valid()) return;
       const text = withAutomaticMarker(`Managed worker approval pending. Next action: inspect --company ${company} --goal ${goal} --key ${key} --approval-id ${head.id}`);
-      await this.deps.send(state, { type: 'send', text, mode: state.lastInputMode ?? state.lastMessage?.mode }, {
+      await this.deps.send(state, { type: 'send', text, mode: recordedMode(state) }, {
         automatic: true, approvalNotice: true, ...(hubInterlockEnabled() && { operationKey: `approval:${head.id}:${node.id}` }), valid,
         admitted: () => { if (!wasActive || state.autonomousTurn) origins.set(state, true); },
       });
@@ -537,9 +538,13 @@ export class AgentDelivery {
   }
 }
 
+/** The mode of the last input, which automatic deliveries reuse; an Antigravity session keeps its default mode, as before. */
+function recordedMode(state: SessionState): TurnInput['mode'] {
+  return state.selection.providerId === 'antigravity' ? undefined : state.lastInputMode ?? state.lastMessage?.mode;
+}
 /** The session's last mode; a cold managed session with none takes its approved mode from current authority. */
 function automaticMode(state: SessionState): TurnInput['mode'] {
-  const mode = state.lastInputMode ?? state.lastMessage?.mode;
+  const mode = recordedMode(state);
   return mode !== undefined || !hubInterlockEnabled() ? mode : hubApprovedMode(state.sessionId) as TurnInput['mode'];
 }
 function superOperationKey(id: string, attempt?: number): string { return attempt ? `super:${id}:${attempt}` : `super:${id}`; }

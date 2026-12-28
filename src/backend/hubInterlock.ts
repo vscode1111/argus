@@ -92,7 +92,7 @@ export const noGrants: HubGrantStore = { holderGrant: () => undefined };
 export class HubStartRefused extends Error {
   constructor(readonly code: string, message: string, readonly disposition?: JournalRecord, readonly settled = false) { super(message); }
 }
-// Unknown refusals raised while the unbound exception's proof held (SP-A6): only this module can add one.
+// Refusals after which the next attempt routes afresh (SP-A6, SP-A6d): only this module can add one.
 const freezeMarks = new WeakSet<HubStartRefused>();
 /** The interlock's own mark: the next attempt routes afresh, so a report refused with it is kept. */
 export function markedAsFreeze(error: HubStartRefused): boolean { return freezeMarks.has(error); }
@@ -235,7 +235,7 @@ interface AdmittedTarget {
 /** What the provider actually put in the native request, compared at the last veto. */
 export interface PreparedWrite { selection: ApprovedSelection }
 type Classified = IdentityRecord | 'legacy' | 'fresh';
-type Identity = { kind: 'local'; fresh: boolean } | { kind: 'managed'; record: IdentityRecord } | { kind: 'launch'; record: IdentityRecord };
+type Identity = { kind: 'local'; fresh: boolean; legacy: boolean } | { kind: 'managed'; record: IdentityRecord } | { kind: 'launch'; record: IdentityRecord };
 /**
  * A plain, legacy or fresh conversation runs the provider's own path unchanged, with one
  * synchronous identity veto at its native frame. Everything else waits for admission.
@@ -350,7 +350,10 @@ export class HubInterlock {
     if (record?.state === 'unknown' && record.company && record.company === this.pilotCompany
       && (evidence.kind !== 'company' || evidence.company !== record.company)
       && this.store.companyMode(record.company).mode !== 'legacy') return record;
-    if (this.companyIsLegacy(evidence) && !record?.hidden) return 'legacy';
+    // SP-A6d: an unknown record takes the legacy route only when the frame would let it through (`legacyLeftover`);
+    // any other stays unknown and is refused at the entry, unmarked, before anything is consumed.
+    if (this.companyIsLegacy(evidence) && !record?.hidden
+      && (record?.state !== 'unknown' || this.legacyLeftover(record, evidence))) return 'legacy';
     const company = evidence.kind === 'company' ? evidence.company : undefined;
     if (record?.state === 'plain' && !record.hidden && company && company === this.pilotCompany
       && this.store.companyMode(company).mode === 'frozen') return record;
@@ -406,11 +409,23 @@ export class HubInterlock {
   /** Classification without writing: for Stop, which must not depend on recording anything. */
   private peek(sessionId: string): IdentityRecord | 'legacy' | undefined {
     const record = this.store.identity(sessionId);
+    if (record?.state === 'unknown' && this.legacyLeftover(record, this.evidenceOf(sessionId))) return 'legacy';
     if (record) return record;
     const evidence = this.evidenceOf(sessionId);
     if (evidence.kind === 'none' && !this.store.lostState) return undefined;
     if (this.companyIsLegacy(evidence)) return 'legacy';
     return { key: sessionId, state: 'unknown', version: 0, hidden: false };
+  }
+  /**
+   * SP-A6d: under legacy a visible unknown record with no launch, left by the pilot, a freeze, a lost store or an aborted
+   * import, counts as untouched while every live scope of the session is in one company (any number of scopes), the record
+   * names that company or none, and that company reads legacy now. One rule for the frame, the admission mark and Stop.
+   * A fenced record (A8-a: `priorState` kept on a settled import whose prior scope was not recorded) never counts: under
+   * legacy it gets the entry refusal before any local preparation.
+   */
+  private legacyLeftover(record: IdentityRecord, evidence: GraphEvidence): boolean {
+    return record.state === 'unknown' && !record.hidden && !record.launchId && !record.priorState && evidence.kind === 'company'
+      && (!record.company || record.company === evidence.company) && this.companyIsLegacy(evidence);
   }
   // A launch is addressed by its launch key until its native session is bound, then by the
   // session. A native session whose bind has not reached the store is refused, never treated as plain.
@@ -425,7 +440,7 @@ export class HubInterlock {
   }
   private resolveIdentity(state: SessionState, principal: HubPrincipal): Identity {
     const current = this.currentIdentity(state);
-    if (current === 'fresh' || current === 'legacy' || current.state === 'plain') return { kind: 'local', fresh: current === 'fresh' };
+    if (current === 'fresh' || current === 'legacy' || current.state === 'plain') return { kind: 'local', fresh: current === 'fresh', legacy: current === 'legacy' };
     const launch = this.launches.get(state);
     if (launch && current.key === launch) return { kind: 'launch', record: this.firstSendRight(current, principal) };
     if (current.state === 'pending') {
@@ -546,20 +561,27 @@ export class HubInterlock {
     if (!state.sessionId) return;
     let record: IdentityRecord | undefined;
     let mode: CompanyMode | undefined;
+    let leftover = false;
     try {
       record = this.store.identity(state.sessionId);
-      const evidence = requirePlainEvidence || this.pilotCompany && (!record || record.state === 'plain') ? this.evidenceOf(state.sessionId) : undefined;
+      // SP-A6d: a leftover unknown record passes under legacy like an untouched member (`legacyLeftover`).
+      const staleUnknown = legacy && record?.state === 'unknown';
+      const evidence = requirePlainEvidence || staleUnknown || this.pilotCompany && (!record || record.state === 'plain') ? this.evidenceOf(state.sessionId) : undefined;
       if (evidence?.kind === 'company' && evidence.company === this.pilotCompany) mode = this.store.companyMode(evidence.company).mode;
       if (requirePlainEvidence && mode !== 'frozen' && evidence?.kind !== 'none' &&
           !(legacy && evidence?.kind === 'company' && !evidence.multipleScopes && this.companyIsLegacy(evidence))) {
         throw new HubWriteRefused('hub_identity_changed', false);
       }
+      leftover = staleUnknown && !!evidence && this.legacyLeftover(record!, evidence);
     } catch (error) {
       if (error instanceof HubWriteRefused) throw error;
       throw new HubWriteRefused('hub_identity_unavailable', false);
     }
-    if (record && record.state !== 'plain') throw new HubWriteRefused('hub_identity_changed', false);
+    if (record && record.state !== 'plain' && !leftover) throw new HubWriteRefused('hub_identity_changed', false);
     if (mode !== undefined && mode !== 'legacy') throw new HubWriteRefused('hub_company_frozen', false);
+  }
+  private legacyWouldPass(state: SessionState, options: HubAdmitOptions): boolean {
+    try { this.localVeto(state, options.requirePlainEvidence, true); return true; } catch { return false; }
   }
   async admit(state: SessionState, input: TurnInput, options: HubAdmitOptions): Promise<HubWriteGate> {
     const { principal, token } = this.principalOf(input, options.admission);
@@ -575,7 +597,11 @@ export class HubInterlock {
     // Routing found managed work. A conversation that is plain by now was released in between: it is
     // refused rather than sent through a second, local gate (resend it to take the plain path).
     if (identity.kind === 'local') {
-      refuse('hub_identity_changed', 'Ownership changed while this input was being admitted; nothing was written');
+      const error = new HubStartRefused('hub_identity_changed', 'Ownership changed while this input was being admitted; nothing was written');
+      // SP-A6d: a rollback to legacy since the route's read. Marked only when the legacy frame check would let this
+      // write through now, so a kept report is one the next legacy route delivers; any other is dropped.
+      if (identity.legacy && this.legacyWouldPass(state, options)) freezeMarks.add(error);
+      throw error;
     }
     // Managed work names the request it serves; a retry or continuation that cannot is refused.
     if (principal === 'derived') refuse('hub_operation_unidentified', 'This input does not name the request it repeats');

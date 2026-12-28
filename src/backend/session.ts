@@ -49,7 +49,7 @@ import { listOrchestratorGoals } from './orchestratorGoals';
 import { readWorkdaySummaries } from './workdayHub';
 import type { WorkdayHubGoals } from './workdayHubGoals';
 import type { HubObligationsReply } from '../shared/workdayObligations';
-import { beginRequest, readRequestStats, readSessionTaskKey, readSessionTaskKeys, setSessionTaskKey } from './sessionStats';
+import { beginRequest, closeFailedRequest, discardRequest, pendingRequestId, readRequestStats, readSessionTaskKey, readSessionTaskKeys, setSessionTaskKey } from './sessionStats';
 import { loadVapid, saveSubscription, removeSubscription } from './webPush';
 import { sendInitialPage, sendEarlierPage, sendCachedEarlierPage, sendProviderEarlierPage } from './sessionPages';
 import { loadSessionHistory } from './sessionHistory';
@@ -141,12 +141,16 @@ function initChannelSession(s: SessionState, model: string): void {
   s.serverDefaultModel = model;
 
   const broadcast = s.broadcast;
-  const retry = (input: TurnInput) => {
+  const retry = (input: TurnInput, refused?: () => boolean) => {
     const sessionId = s.sessionId;
+    const request = pendingRequestId(s);
     void sendSession(s, input).catch(error => {
-      if (s.sessionId === sessionId && !s.errorRetry?.pending && !s.watchdog?.state.retrying && agentRetryPending(s)) {
-        observeAgentGraph(s, { type: 'retry_status' });
-      }
+      // Refused before its write: it may end only the failure it was retrying. Another operation of this session that
+      // is running (often the reason for the refusal), a changed session or a different pending request owns the rest.
+      // The released error ends the turn without a done, so the failed turn's request is closed by its own ID.
+      if (refused && releasesHeldFailure(s) && s.sessionId === sessionId && !turnRunning(s) && pendingRequestId(s) === request
+        && refused() && request) closeFailedRequest(s, request);
+      if (s.sessionId === sessionId) settleRetryFact(s);
       s.broadcast(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Provider failed' }));
     });
   };
@@ -155,6 +159,7 @@ function initChannelSession(s: SessionState, model: string): void {
     getLastMessage: () => s.runtime?.relayRetrySuppressed ? null : s.lastMessage,
     retry,
     log: message => s.sendLog('warn', message),
+    ownsHeldFailure: () => releasesHeldFailure(s),
   });
   s.broadcast = message => {
     if (s.stagedBroadcast) { s.stagedBroadcast.push(message); return; }
@@ -714,11 +719,26 @@ export function attachClientHandlers(
       if (s.lastMessage) {
         s.sendLog('info', 'Retrying last message');
         s.broadcast(JSON.stringify({ type: 'retry_clean' }));
-        beginRequest(s);
+        const sessionId = s.sessionId;
+        const failed = pendingRequestId(s);
+        const opened = beginRequest(s);
+        // Antigravity only: written, the Retry replaces the scheduled one; until then the countdown stays armed. Its send
+        // resolves at the prompt write and rejects before it. Codex and Claude leave the countdown untouched (SP-F5b).
+        const manual = s.errorRetry?.manual();
         const retryInput: TurnInput = { type: 'send', text: s.lastMessage.text, images: s.lastMessage.images, mode: s.lastMessage.mode, _silent: true };
         if (unpublishedReportRetries.has(s.lastMessage)) trackReportRetry(retryInput, s, s.lastMessage);
         if (hubInterlockEnabled()) tagHubPrincipal(retryInput, requestPrincipal(ws, msg.agentToken), msg.agentToken);
-        handleSend(s, retryInput, false, controlAdmission);
+        handleSend(s, retryInput, false, controlAdmission, () => {
+          if (opened) discardRequest(s, opened);
+          // Antigravity, only in the session it was clicked in: publish the held error, close the failed request and drop
+          // the countdown and the graph's retry fact. Codex and Claude keep the countdown armed, as before.
+          const current = s.sessionId === sessionId;
+          if (releasesHeldFailure(s) && current && !turnRunning(s) && s.errorRetry?.release() && failed) {
+            closeFailedRequest(s, failed);
+          }
+          manual?.refused();
+          if (releasesHeldFailure(s) && current) settleRetryFact(s);
+        }, () => manual?.written());
       }
     } else if (msg.type === 'forceError') {
       if (hubInterlockEnabled() && !hubControlAllowed(ws, s, msg, hostDenied(msg.agentToken))) return;
@@ -1004,16 +1024,27 @@ function visibleActiveSessions() {
   return hubInterlockEnabled() ? sessions.filter(session => !isHubHidden(session.id)) : sessions;
 }
 
-function handleSend(s: SessionState, msg: TurnInput, manual = false, admission?: SendAdmission): void {
+const turnRunning = (s: SessionState) => !!(s.runtime?.active || s.currentProc && !s.cliDone);
+/** Antigravity publishes the held error of a retry refused before its write; Codex and Claude keep it held, as before. */
+const releasesHeldFailure = (s: SessionState) => s.selection.providerId === 'antigravity';
+/** No retry is coming any more: clear the graph's retry fact, which a released error (unlike a done) leaves set. */
+function settleRetryFact(s: SessionState): void {
+  if (!s.errorRetry?.pending && !s.watchdog?.state.retrying && agentRetryPending(s)) observeAgentGraph(s, { type: 'retry_status' });
+}
+function handleSend(s: SessionState, msg: TurnInput, manual = false, admission?: SendAdmission, refused?: () => void,
+  written?: () => void): void {
   const inputAdmission = manual ? { ...admission, valid: () => admission?.valid() ?? true,
     admitted: () => { admission?.admitted(); manualAgentInput(s); } } : admission;
-  void sendSession(s, msg, inputAdmission).catch(error => s.broadcast(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Provider failed' })));
+  void sendSession(s, msg, inputAdmission).then(() => written?.(), error => {
+    refused?.();
+    s.broadcast(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Provider failed' }));
+  });
 }
 async function sendSession(s: SessionState, msg: TurnInput, admission?: SendAdmission): Promise<void> {
   const finish = beginPendingInput(s);
   try {
     if (admission && !admission.valid()) throw Error('Input is no longer eligible for this session');
-    if (!msg._silent) s.errorRetry?.cancel(true);
+    if (!msg._silent) s.errorRetry?.cancel(true, turnRunning(s));
     s.errorRetry?.beginTurn();
     await runtime(s).send(msg, admission);
   } finally { finish(); }

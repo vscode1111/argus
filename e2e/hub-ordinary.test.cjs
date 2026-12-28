@@ -162,6 +162,8 @@ const flags = {
   'hidden unknown record': (store, id) => raw(store.file, "UPDATE hub_identity SET state='unknown', hidden=1 WHERE key=?", id),
   'prior managed state on a plain record': (store, id) => raw(store.file, "UPDATE hub_identity SET state='plain', prior_state='managed' WHERE key=?", id),
   'binding generation on an unknown record': (store, id) => raw(store.file, "UPDATE hub_identity SET state='unknown', binding_generation=3 WHERE key=?", id),
+  // A8-a merge fix 5: the retained fence of a settled import whose prior scope was not recorded.
+  'retained fence on an unknown record': (store, id) => raw(store.file, "UPDATE hub_identity SET state='unknown', prior_state='unknown' WHERE key=?", id),
 };
 for (const [name, change] of Object.entries(flags)) {
   test(`S7.0 refusal: ${name}`, () => {

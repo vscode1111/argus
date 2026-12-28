@@ -1150,22 +1150,103 @@ for (const [label, prior, company] of [['unscoped unknown', 'unknown', undefined
       return;
     }
     assert.deepEqual([after.state, after.company, after.priorState], ['unknown', undefined, 'unknown'], 'scope unknown: unscoped and fenced');
-    assert.equal(JSON.parse(new DatabaseSync(store.file, { readOnly: true }).prepare('SELECT previous_state FROM hub_import_settlement').get().previous_state).priorScope, 'unrecorded');
+    const audit = new DatabaseSync(store.file, { readOnly: true });
+    try { assert.equal(JSON.parse(audit.prepare('SELECT previous_state FROM hub_import_settlement').get().previous_state).priorScope, 'unrecorded'); }
+    finally { audit.close(); }
     // No local route under any later evidence or mode: not reclassified to plain on positive plain evidence ...
     const none = evidenceLock(store, { current: { kind: 'none' } });
     assert.equal(none.lock.classify(WORK).state, 'unknown');
     assert.throws(() => store.reclassify(WORK, after.version, 'plain'), /hub_identity_owner_resolution_required/);
-    // ... no unbound owner route in hub mode, even if the record were scoped ...
+    // ... no unbound owner route in hub mode (the record names no company; the scoped case is the raw row below) ...
     store.setCompanyMode(COMPANY, 'hub', 9);
     assert.equal(evidenceLock(store, { current: { kind: 'company', company: COMPANY } }).route().local, false);
     assert.equal(store.unboundAuthority(WORK, COMPANY), undefined);
-    // ... and in legacy the frame refuses it.
+    // ... and under legacy no local route either: SP-A6d's `legacyLeftover` excludes the fence, so the entry refuses it
+    // before any local preparation (A8-a merge fix 6), not only the final veto.
     store.setCompanyMode(COMPANY, 'legacy', 10);
-    const legacy = evidenceLock(store, { current: { kind: 'company', company: COMPANY } }).route();
-    assert.equal(legacy.local, true);
-    assert.throws(() => legacy.veto(), error => error.code === 'hub_identity_changed');
+    const legacy = evidenceLock(store, { current: { kind: 'company', company: COMPANY } });
+    assert.equal(legacy.lock.classify(WORK).state, 'unknown', 'not the legacy route');
+    const route = legacy.route();
+    assert.equal(route.local, false);
+    await assert.rejects(route.admit(), error => error.code === 'hub_identity_unknown');
+    // The owner's own Stop stays available; a delegated Stop needs a grant.
+    assert.deepEqual(legacy.lock.stopDecision(legacy.state, { ui: true }), { allowed: true });
+    assert.deepEqual(legacy.lock.stopDecision(legacy.state, { ui: false, agentToken: 'agent-token' }), { allowed: false, code: 'hub_grant_required' });
   });
 }
+const FENCED = ['unknown', undefined, 'unknown'];
+const scopeOf = store => { const row = store.identity(WORK); return [row.state, row.company, row.priorState]; };
+// Fable M2 (a) of round 5: the fence is carried through every later import of the fenced record.
+test('O2 settlement scope: a fenced old row stays fenced through a Hub abort, a second import the Hub aborts and a third that is settled', async t => {
+  const ctx = setup(t, { seed: store => {
+    store.recordFirst(WORK, 'unknown');
+    store.beginTransition(WORK, 'import', crypto.randomUUID(), COMPANY);
+  } });
+  ctx.states.push(runtime(idle()).state);
+  const hub = interlockModule.hubInterlock().hub, decide = hub.decide;
+  hub.decide = async transitionId => ({ transitionId, decision: 'abort' });
+  assert.equal((await ctx.run()).code, 'hub_import_unknown', 'the old row is proven, then aborted by the Hub');
+  assert.deepEqual(scopeOf(ctx.store), FENCED);
+  assert.equal((await ctx.run()).code, 'hub_import_unknown', 'a second import of the fenced record, aborted');
+  assert.deepEqual(scopeOf(ctx.store), FENCED);
+  hub.decide = decide;
+  const restore = loseReply();
+  try { assert.equal((await ctx.run()).code, 'hub_import_pending'); } finally { restore(); }
+  ctx.mode.shadow = true;
+  assert.equal((await settle(ctx)).ok, true);
+  assert.deepEqual(scopeOf(ctx.store), FENCED);
+});
+// Fable M2 (b): `prior_state IS NULL` in unboundAuthority, shown on a fenced record that names the company.
+test('O2 settlement scope: a fenced record that names the company still gets no unbound owner route in hub mode', async t => {
+  const ctx = setup(t, { seed: store => {
+    store.recordFirst(WORK, 'unknown');
+    store.beginTransition(WORK, 'import', crypto.randomUUID(), COMPANY);
+  } });
+  ctx.mode.shadow = true;
+  assert.equal((await settle(ctx)).ok, true);
+  const { store } = ctx;
+  // No writer produces this; a raw write gives the fence alone the decision.
+  const db = new DatabaseSync(store.file);
+  try { db.prepare('UPDATE hub_identity SET company=? WHERE key=?').run(COMPANY, WORK); } finally { db.close(); }
+  assert.deepEqual(scopeOf(store), ['unknown', COMPANY, 'unknown']);
+  store.setCompanyMode(COMPANY, 'hub', 9);
+  assert.equal(store.unboundAuthority(WORK, COMPANY), undefined);
+  assert.equal(evidenceLock(store, { current: { kind: 'company', company: COMPANY } }).route().local, false);
+});
+// Codex blocker of round 6: under legacy the real Codex send refuses a fenced record before any provider preparation.
+test('O2 settlement scope: under legacy the real Codex send of a fenced record starts no provider, resumes no thread, announces nothing and keeps the metadata', async t => {
+  const ctx = setup(t, { seed: store => {
+    store.recordFirst(WORK, 'unknown');
+    store.beginTransition(WORK, 'import', crypto.randomUUID(), COMPANY);
+  } });
+  ctx.mode.shadow = true;
+  assert.equal((await settle(ctx)).ok, true);
+  assert.deepEqual(scopeOf(ctx.store), FENCED);
+  await walkToLegacy(ctx);
+  const providers = require(path.join(out, 'backend/providers/store'));
+  const target = coldRuntime();
+  target.state.selection = SELECTION;
+  providers.saveSession({ id: WORK, cwd: dir, title: 'Inspection', selection: SELECTION, updatedAt: 1 });
+  let starts = 0;
+  const methods = [], events = [];
+  target.state.broadcast = data => events.push(JSON.parse(data).type);
+  target.session.deltas = new Map();
+  target.session.armIdleTimer = () => {};
+  target.session.validate = async () => {};
+  target.session.fail = error => { throw error; };
+  target.session.rpc.start = async () => { starts++; };
+  target.session.rpc.request = async (method, params, beforeWrite) => {
+    beforeWrite?.();
+    methods.push(method);
+    if (method === 'thread/resume') return { thread: { id: params.threadId } };
+    throw Error(`fixture received unexpected write: ${method}`);
+  };
+  const input = { text: 'Review the document', mode: 'edit' };
+  interlockModule.hubInterlock().tagPrincipal(input, 'owner-ui');
+  const outcome = await target.session.send(input).then(() => 'sent', error => error.code ?? error.message);
+  assert.deepEqual({ starts, methods, events, metadataChanged: providers.sessionRecord(WORK).updatedAt !== 1, threadId: target.session.threadId, outcome },
+    { starts: 0, methods: [], events: [], metadataChanged: false, threadId: undefined, outcome: 'hub_identity_unknown' });
+});
 // Fable M1 of round 4: the settlement transaction requires the authority the command read.
 for (const [label, during, code] of laterWrites) {
   test(`O2 settlement scope: on an exited lost store, ${label} while settle-import asks the Hub settles nothing`, async t => {

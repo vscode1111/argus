@@ -11,6 +11,8 @@ import { hubInterlockEnabled, routeHubSend } from '../hubInterlock';
 import type { SessionState } from '../sessionState';
 import type { ReplayMessage, SessionSummary } from '../sessions';
 import { AcpRpc } from './acp';
+import { reportRetryMessage } from './nativeInput';
+import { noteCodexUsage } from '../sessionStats';
 import { resolveAntigravityBinary } from './executable';
 import { array, object, string, type JsonObject } from './rpc';
 import { forgetSession, records, saveSession, sessionRecord, sameWorkspace } from './store';
@@ -469,6 +471,10 @@ export class AntigravitySession implements AgentSession {
         this.emit({ type: 'contextUsage', percent, inputTokens, outputTokens, contextWindow: size });
       }
       if (inputTokens > 0 || outputTokens > 0) {
+        // Context occupancy stands in for the display only; statistics take per-turn usage.
+        if (typeof turnUsage.inputTokens === 'number' || typeof turnUsage.outputTokens === 'number') {
+          noteCodexUsage(this.state, typeof turnUsage.inputTokens === 'number' ? turnUsage.inputTokens : 0, outputTokens);
+        }
         this.emit({ type: 'token_update', inputTokens, outputTokens });
       }
       return;
@@ -519,9 +525,16 @@ export class AntigravitySession implements AgentSession {
     this.preparing = true;
     const generation = ++this.turnGeneration;
     this.stopRequested = false;
+    const candidate = this.state.lastMessage;
     try {
       await this.sendPrepared(input, admission, generation);
     } catch (error) {
+      // Nothing was written. An input that would have become the Retry candidate retires the earlier one, so Retry
+      // never replays completed work. A retry keeps its own. A vetoed relay, inbox-only, detached or approval notice
+      // input keeps it too: the provider suite pins the inbox-only and approval notice cases, and Codex restores the
+      // candidate for detached and approval notice inputs.
+      if (!input._silent && !admission?.relaySessionId && !admission?.inboxOnly && !admission?.detached
+        && !admission?.approvalNotice && this.state.lastMessage === candidate) this.state.lastMessage = null;
       if (this.turnGeneration !== generation) throw new AdmissionCancelled();
       this.retire();
       throw error;
@@ -616,6 +629,13 @@ export class AntigravitySession implements AgentSession {
         afterWrite: () => {
           wrote = true;
           this.preparing = false;
+          // The candidate Retry and automatic retry read. No lastInputMode: automatic reports and notices into an
+          // Antigravity session keep the default mode and never inherit a written input's mode (agentDelivery).
+          if (!admission?.relaySessionId) {
+            this.state.lastMessage = admission?.inboxOnly || admission?.approvalNotice ? null
+              : reportRetryMessage(input, { text: input.text || '', images: input.images, mode: input.mode });
+          }
+          if (!input._silent) this.state.broadcast(JSON.stringify({ type: 'message', message: { id: randomUUID(), role: 'user', content: input.text || '', images: input.images } }));
           if (!this.thinkingStarted) {
             this.thinkingStarted = true;
             this.emit({ type: 'thinking_start' });
@@ -663,12 +683,16 @@ export class AntigravitySession implements AgentSession {
     this.settleStop();
     if (error && !interrupted) {
       this.emit({ type: 'error', text: error instanceof Error ? error.message : 'Antigravity turn failed' });
+      this.emit({ type: 'done', interrupted: false });
       return;
     }
     const usage = object(result?.usage);
     const inputTokens = typeof usage.inputTokens === 'number' ? usage.inputTokens : 0;
     const outputTokens = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0;
-    if (inputTokens || outputTokens) this.emit({ type: 'token_update', inputTokens, outputTokens });
+    if (inputTokens || outputTokens) {
+      noteCodexUsage(this.state, inputTokens, outputTokens);
+      this.emit({ type: 'token_update', inputTokens, outputTokens });
+    }
     this.emit({ type: 'done', interrupted });
   }
 
@@ -712,11 +736,48 @@ export class AntigravitySession implements AgentSession {
       throw new Error('Antigravity approval has expired');
     }
     const answer = object(response);
-    const choice = string(answer.decision || answer.option || answer.answer);
     const options = pending.options ?? [];
-    const allow = answer.approved === true || ['accept', 'allow', 'approve'].includes(choice.toLowerCase());
-    const matched = options.find(option => option.optionId === choice)
-      ?? options.find(option => allow ? option.kind?.startsWith('allow') : option.kind?.startsWith('reject'));
+    const aliases = { allow_once: ['accept', 'allow', 'approve'], reject_once: ['decline', 'reject', 'deny'] } as const;
+    const aliasKind = (word: string) => (Object.keys(aliases) as Array<keyof typeof aliases>).find(kind => (aliases[kind] as readonly string[]).includes(word.toLowerCase()));
+    // A selector that is not an alias names one offered option, in `option` or in the legacy `decision` or `answer`:
+    // its exact id first and alone, then its kind, which must be unique. An alias word or the approved flag means this
+    // one request only: it picks the one-time option and never a standing one, even when an option's id is the alias.
+    // A native id shared by two offered options is never answered, since the agent may resolve it to either.
+    // What the plain fields say: alias words in any field and the approved flag. A selector must agree with all of it,
+    // and every non-alias value in the three fields must name the same offered option.
+    const option = string(answer.option);
+    const said = new Set<'allow' | 'reject'>();
+    for (const word of [option, string(answer.decision), string(answer.answer)]) {
+      const kind = aliasKind(word);
+      if (kind) said.add(kind === 'allow_once' ? 'allow' : 'reject');
+    }
+    if (answer.approved === true) said.add('allow');
+    else if (answer.approved === false) said.add('reject');
+    const selectors = [option, string(answer.decision), string(answer.answer)].filter(value => value && !aliasKind(value));
+    const unique = (each: typeof options[number]) => options.filter(other => other.optionId === each.optionId).length === 1;
+    const resolve = (selector: string) => {
+      const found = options.filter(each => each.optionId === selector);
+      const byKind = found.length ? found : options.filter(each => each.kind === selector);
+      if (byKind.length !== 1 || !unique(byKind[0])) throw new Error('Antigravity approval option is unknown or ambiguous');
+      return byKind[0];
+    };
+    let matched: typeof options[number] | undefined;
+    if (selectors.length) {
+      const named = selectors.map(resolve);
+      if (named.some(each => each !== named[0])) throw new Error('Antigravity approval answer names different options');
+      matched = named[0];
+      const side = matched.kind?.startsWith('allow_') ? 'allow' : matched.kind?.startsWith('reject_') ? 'reject' : undefined;
+      if (said.size && (said.size > 1 || !side || !said.has(side))) throw new Error('Antigravity approval answer contradicts the option it names');
+    } else {
+      const allow = said.has('allow');
+      const decline = said.has('reject');
+      if (allow === decline) throw new Error('Antigravity approval answer is not recognised');
+      const found = options.filter(each => each.kind === (allow ? 'allow_once' : 'reject_once') && unique(each));
+      // An accept needs a single one-time allow and is never escalated. A decline without a single one-time reject
+      // cancels only this request, so the card can always be finished from its buttons.
+      if (allow && found.length !== 1) throw new Error('Antigravity offered no single one-time option to allow');
+      matched = found.length === 1 ? found[0] : undefined;
+    }
     this.pendingInteractions.delete(id);
     pending.rpc.respond(pending.rpcId, { outcome: matched
       ? { outcome: 'selected', optionId: matched.optionId } : { outcome: 'cancelled' } });

@@ -1487,7 +1487,8 @@ test('identity: managed at routing and released before admission is refused with
   store.beginTransition('codex:released-between', 'release', 'R-between', 'acme');
   store.resolveTransition('codex:released-between', 'R-between', 'commit');
   assert.equal(store.identity('codex:released-between').state, 'plain');
-  await assert.rejects(route.admit(), error => error instanceof HubStartRefused && error.code === 'hub_identity_changed');
+  // SP-A6d: unmarked, so the scheduler drops a report refused here; only a rollback to legacy may mark this refusal.
+  await assert.rejects(route.admit(), error => error instanceof HubStartRefused && error.code === 'hub_identity_changed' && hub.markedAsFreeze(error) === false);
   assert.deepEqual([double.admits.length, turnStarts()], [0, 0]);
 });
 

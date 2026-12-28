@@ -839,6 +839,186 @@ test('approval IDs do not survive a native request ID being reused', async t => 
   await until(() => events.filter(event => event.type === 'done').length === 2);
 });
 
+const ALWAYS_FIRST = [
+  { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+  { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+  { optionId: 'never', name: 'Never allow', kind: 'reject_always' },
+  { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+];
+async function answerPermission(t, options, response) {
+  const origStart = AcpRpc.prototype.start;
+  const respond = AcpRpc.prototype.respond;
+  const replies = [];
+  AcpRpc.prototype.start = function () { this.args = [fixture]; return origStart.call(this); };
+  AcpRpc.prototype.respond = function (id, value) { replies.push(value); return respond.call(this, id, value); };
+  process.env.ARGUS_AGY_TEST_OPTIONS = JSON.stringify(options);
+  t.after(() => { AcpRpc.prototype.start = origStart; AcpRpc.prototype.respond = respond; delete process.env.ARGUS_AGY_TEST_OPTIONS; });
+  const { session, events } = makeSession();
+  await session.send({ text: 'ask-permission', mode: 'edit' });
+  await until(() => events.some(e => e.type === 'interaction' && e.request?.kind === 'approval'));
+  const card = events.find(e => e.type === 'interaction' && e.request?.kind === 'approval').request;
+  let thrown;
+  try { session.respond(card.id, response); } catch (error) { thrown = error; }
+  return { replies, thrown, session, events };
+}
+
+for (const [label, response, expected] of [
+  ['accept', { decision: 'accept' }, 'allow'],
+  ['approved flag', { approved: true }, 'allow'],
+  ['decline', { decision: 'decline' }, 'deny'],
+]) test(`a plain ${label} answer picks the one-time option even when an always option is listed first`, async t => {
+  const { replies, thrown } = await answerPermission(t, ALWAYS_FIRST, response);
+  assert.equal(thrown, undefined);
+  assert.deepEqual(replies, [{ outcome: { outcome: 'selected', optionId: expected } }]);
+});
+
+test('an explicit answer naming an always option selects it', async t => {
+  const { replies } = await answerPermission(t, ALWAYS_FIRST, { option: 'always' });
+  assert.deepEqual(replies, [{ outcome: { outcome: 'selected', optionId: 'always' } }]);
+});
+
+test('a plain accept with no one-time option is refused instead of escalating', async t => {
+  const { replies, thrown, session } = await answerPermission(t, [ALWAYS_FIRST[0], ALWAYS_FIRST[2]], { decision: 'accept' });
+  assert.match(String(thrown?.message), /one-time/i);
+  assert.deepEqual(replies, []);
+  assert.equal(session.pendingInteractions.size, 1, 'the card stays open so the owner can still answer');
+});
+
+test('a plain decline with only standing options cancels that one request, never a standing choice', async t => {
+  const { replies, thrown, session, events } = await answerPermission(t, [ALWAYS_FIRST[0], ALWAYS_FIRST[2]], { decision: 'decline' });
+  assert.equal(thrown, undefined);
+  assert.deepEqual(replies, [{ outcome: { outcome: 'cancelled' } }]);
+  assert.equal(session.pendingInteractions.size, 0);
+  assert.ok(events.some(e => e.type === 'interaction_resolved'));
+});
+
+// An exact option id is matched first and alone; kinds and plain aliases are a separate, second lookup.
+const COLLIDING = [
+  { optionId: 'standing', name: 'Always', kind: 'allow_always' },
+  { optionId: 'allow_always', name: 'Once', kind: 'allow_once' },
+];
+for (const [order, options] of [['standing first', COLLIDING], ['one-time first', [...COLLIDING].reverse()]]) {
+  test(`an exact id naming the one-time option wins over another option's kind (${order})`, async t => {
+    const { replies } = await answerPermission(t, options, { option: 'allow_always' });
+    assert.deepEqual(replies, [{ outcome: { outcome: 'selected', optionId: 'allow_always' } }]);
+  });
+}
+
+// Supervisor decision 2026-12-27: the aliases resolve only to one-time options, never to a standing one, even when an
+// offered option's id is literally the alias. Each case answers once, so each test patches the transport once.
+const ALIAS_IDS = [
+  { optionId: 'accept', name: 'Always', kind: 'allow_always' }, { optionId: 'allow', name: 'Once', kind: 'allow_once' },
+  { optionId: 'reject', name: 'Never', kind: 'reject_always' }, { optionId: 'deny', name: 'No', kind: 'reject_once' },
+];
+for (const [field, word, expected] of [['option', 'accept', 'allow'], ['option', 'reject', 'deny'], ['decision', 'accept', 'allow']]) {
+  test(`{${field}: '${word}'} picks the one-time option although a standing option's id is '${word}'`, async t => {
+    const { replies, thrown } = await answerPermission(t, ALIAS_IDS, { [field]: word });
+    assert.equal(thrown, undefined);
+    assert.deepEqual(replies, [{ outcome: { outcome: 'selected', optionId: expected } }]);
+  });
+}
+
+test(`{option: 'accept'} with only a standing option named 'accept' is refused, never escalated`, async t => {
+  const { replies, thrown, session } = await answerPermission(t, [ALIAS_IDS[0], ALIAS_IDS[2]], { option: 'accept' });
+  assert.ok(thrown, 'the answer must be refused');
+  assert.deepEqual(replies, []);
+  assert.equal(session.pendingInteractions.size, 1);
+});
+
+test('a plain accept is refused when the one-time option shares its native id with a standing option', async t => {
+  const options = [{ optionId: 'x', name: 'Always', kind: 'allow_always' }, { optionId: 'x', name: 'Once', kind: 'allow_once' }];
+  const { replies, thrown, session } = await answerPermission(t, options, { decision: 'accept' });
+  assert.ok(thrown, 'the answer must be refused');
+  assert.deepEqual(replies, []);
+  assert.equal(session.pendingInteractions.size, 1);
+});
+
+for (const field of ['decision', 'answer']) {
+  test(`a named option in the legacy ${field} field still selects it`, async t => {
+    const { replies, thrown } = await answerPermission(t, ALWAYS_FIRST, { [field]: 'always' });
+    assert.equal(thrown, undefined);
+    assert.deepEqual(replies, [{ outcome: { outcome: 'selected', optionId: 'always' } }]);
+  });
+}
+
+test('a plain decline with two one-time reject options cancels that one request', async t => {
+  const options = [{ optionId: 'r1', name: 'R1', kind: 'reject_once' }, { optionId: 'r2', name: 'R2', kind: 'reject_once' }, ALWAYS_FIRST[0]];
+  const { replies, thrown, session } = await answerPermission(t, options, { decision: 'decline' });
+  assert.equal(thrown, undefined);
+  assert.deepEqual(replies, [{ outcome: { outcome: 'cancelled' } }]);
+  assert.equal(session.pendingInteractions.size, 0);
+});
+
+for (const [label, options, selector] of [
+  ['an unknown selector', ALWAYS_FIRST, 'nonsense'],
+  ['an ambiguous kind', [{ optionId: 'a', name: 'A', kind: 'allow_always' }, { optionId: 'b', name: 'B', kind: 'allow_always' }, ALWAYS_FIRST[3]], 'allow_always'],
+]) test(`${label} is refused, sends nothing and leaves the card pending`, async t => {
+  const { replies, thrown, session } = await answerPermission(t, options, { option: selector });
+  assert.ok(thrown, 'the answer must be refused');
+  assert.deepEqual(replies, []);
+  assert.equal(session.pendingInteractions.size, 1);
+});
+
+test('a turn records the session bookkeeping that Retry, automatic retry and statistics rely on', async t => {
+  const origStart = AcpRpc.prototype.start;
+  AcpRpc.prototype.start = function () { this.args = [fixture]; return origStart.call(this); };
+  t.after(() => { AcpRpc.prototype.start = origStart; });
+  const { state, events, session } = makeSession();
+  const images = [{ data: 'AAAA', mediaType: 'image/png' }];
+  await session.send({ text: 'hello', mode: 'edit', images });
+  await until(() => events.some(e => e.type === 'done'));
+  assert.deepEqual(state.lastMessage, { text: 'hello', images, mode: 'edit' });
+  assert.equal(state.lastInputMode, undefined, 'automatic deliveries take no mode from an Antigravity input');
+  const users = events.filter(e => e.type === 'message' && e.message.role === 'user');
+  assert.equal(users.length, 1);
+  assert.equal(users[0].message.content, 'hello');
+  assert.ok(events.findIndex(e => e.type === 'message') < events.findIndex(e => e.type === 'done'));
+
+  // Retry re-sends lastMessage silently: the prompt goes out again and no second user message appears.
+  const last = state.lastMessage;
+  await session.send({ text: last.text, images: last.images, mode: last.mode, _silent: true });
+  await until(() => events.filter(e => e.type === 'done').length === 2);
+  assert.equal(events.filter(e => e.type === 'message' && e.message.role === 'user').length, 1);
+  assert.equal(events.filter(e => e.type === 'text_chunk' && e.text.startsWith('Hello from')).length, 2);
+});
+
+test('inbox-only and approval notice sends leave no retry message; a crashed turn ends with error then done', async t => {
+  const origStart = AcpRpc.prototype.start;
+  AcpRpc.prototype.start = function () { this.args = [fixture]; return origStart.call(this); };
+  t.after(() => { AcpRpc.prototype.start = origStart; });
+  const { state, events, session } = makeSession();
+  await session.send({ text: 'note', mode: 'edit' }, { inboxOnly: true, valid: () => true, admitted: () => {} });
+  await until(() => events.some(e => e.type === 'done'));
+  assert.equal(state.lastMessage, null);
+  await session.send({ text: 'die', mode: 'edit' });
+  await until(() => events.some(e => e.type === 'error'));
+  await until(() => events.filter(e => e.type === 'done').length === 2);
+  assert.ok(events.lastIndexOf(events.find(e => e.type === 'error')) < events.map(e => e.type).lastIndexOf('done'));
+  assert.equal(state.lastMessage.text, 'die');
+});
+
+for (const [label, admission] of [['inbox-only', { inboxOnly: true }], ['approval notice', { approvalNotice: true }]]) {
+  test(`an accepted ${label} send clears a previous retry message and a vetoed one keeps it and records no input mode`, async t => {
+    const origStart = AcpRpc.prototype.start;
+    AcpRpc.prototype.start = function () { this.args = [fixture]; return origStart.call(this); };
+    t.after(() => { AcpRpc.prototype.start = origStart; });
+    const { state, events, session } = makeSession();
+    await session.send({ text: 'first', mode: 'edit' });
+    await until(() => events.some(e => e.type === 'done'));
+    const kept = state.lastMessage;
+    assert.deepEqual([kept.text, state.lastInputMode], ['first', undefined]);
+    const users = () => events.filter(e => e.type === 'message' && e.message.role === 'user').length;
+    const before = users();
+    await assert.rejects(session.send({ text: 'note', mode: 'full-access' }, { ...admission, valid: () => false, admitted: () => {} }), AdmissionCancelled);
+    assert.equal(state.lastMessage, kept, 'a vetoed send keeps the old message');
+    assert.equal(state.lastInputMode, undefined);
+    assert.equal(users(), before);
+    await session.send({ text: 'note', mode: 'edit' }, { ...admission, valid: () => true, admitted: () => {} });
+    await until(() => events.filter(e => e.type === 'done').length === 2);
+    assert.equal(state.lastMessage, null, 'an accepted send clears it');
+  });
+}
+
 for (const rejects of [false, true]) test(`Stop during initialization retires the worker without new/load or publication (rejects=${rejects})`, async t => {
   let release;
   const start = AcpRpc.prototype.start;
@@ -1237,4 +1417,50 @@ test('AntigravitySession full turn, approval, elicitation, admission, and cancel
   } finally {
     AcpRpc.prototype.start = origStart;
   }
+});
+
+// A selector must agree with every plain decision word and with the approved flag of the same answer; a "no" in one
+// field and a named allow in another (or the reverse) is refused and the card stays pending.
+for (const response of [
+  { decision: 'decline', option: 'always' },
+  { approved: false, option: 'allow_always' },
+  { decision: 'accept', option: 'never' },
+  { approved: true, option: 'reject_always' },
+  { option: 'accept', decision: 'decline' },
+]) test(`a contradictory answer ${JSON.stringify(response)} is refused, sends nothing and leaves the card pending`, async t => {
+  const { replies, thrown, session } = await answerPermission(t, ALWAYS_FIRST, response);
+  assert.match(String(thrown?.message), /contradict|not recognised/);
+  assert.deepEqual(replies, []);
+  assert.equal(session.pendingInteractions.size, 1);
+});
+
+test('a selector that agrees with the approved flag still selects the named option', async t => {
+  const { replies, thrown } = await answerPermission(t, ALWAYS_FIRST, { approved: false, option: 'never' });
+  assert.equal(thrown, undefined);
+  assert.deepEqual(replies, [{ outcome: { outcome: 'selected', optionId: 'never' } }]);
+});
+
+for (const response of [
+  { option: 'accept', decision: 'never' },
+  { option: 'always', decision: 'never' },
+  { decision: 'accept', answer: 'never' },
+]) test(`an answer naming a second, different option ${JSON.stringify(response)} is refused and leaves the card pending`, async t => {
+  const { replies, thrown, session } = await answerPermission(t, ALWAYS_FIRST, response);
+  assert.ok(thrown, 'the answer must be refused');
+  assert.deepEqual(replies, []);
+  assert.equal(session.pendingInteractions.size, 1);
+});
+
+// Decision (2026-12-27, Opus round 6 m2): an explicitly named standing option is explicit consent, so an allow alias
+// beside it agrees and selects it; a plain answer alone never grants a standing permission (pinned above).
+test('an allow alias beside an explicitly named standing allow selects that standing option', async t => {
+  const { replies, thrown } = await answerPermission(t, ALWAYS_FIRST, { option: 'accept', decision: 'always' });
+  assert.equal(thrown, undefined);
+  assert.deepEqual(replies, [{ outcome: { outcome: 'selected', optionId: 'always' } }]);
+});
+
+test('the same option named in two fields still selects it', async t => {
+  const { replies, thrown } = await answerPermission(t, ALWAYS_FIRST, { option: 'never', decision: 'reject_always' });
+  assert.equal(thrown, undefined);
+  assert.deepEqual(replies, [{ outcome: { outcome: 'selected', optionId: 'never' } }]);
 });

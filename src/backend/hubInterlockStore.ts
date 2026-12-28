@@ -294,12 +294,15 @@ export function hasDurableHubAuthority(file: string): boolean {
   finally { db.close(); }
 }
 
-type PendingTransition = { admission: boolean; retry?: () => void };
+type Parked = { retry?: () => void; timer?: NodeJS.Timeout };
+type PendingTransition = Parked & { admission: boolean };
+/** A parked retained write retries on its own this often; an attempt is fail-fast, so it costs about a millisecond. */
+const PARKED_RETRY_MS = 1000;
 
 export class HubInterlockStore {
   private readonly supervised = new Map<string, () => boolean>();
   private readonly providerWatches = new Map<string, () => void>();
-  private readonly providerEnds = new Map<string, { result: boolean; retry?: () => void }>();
+  private readonly providerEnds = new Map<string, Parked & { result: boolean }>();
   private readonly pendingTransitions = new Map<string, PendingTransition>();
   private retryingWrite = false;
   private readonly pendingTurns = new Map<string, string>();
@@ -995,18 +998,21 @@ export class HubInterlockStore {
   private persistProviderEnd(opKey: string, result: boolean, write: () => void | (() => void)): void {
     const previous = this.providerEnds.get(opKey);
     if (previous && (previous.result || !result)) return;
-    const evidence: { result: boolean; retry?: () => void } = { result };
+    const evidence: Parked & { result: boolean } = { result };
     this.providerEnds.set(opKey, evidence);
     this.endSupervision(opKey);
+    let warned = false;
     const persist = (attempt: number) => {
       if (this.providerEnds.get(opKey) !== evidence) return;
       evidence.retry = undefined;
+      clearTimeout(evidence.timer);
       let report;
       try { report = this.attemptWrite(attempt, write); }
       catch {
-        this.backoff(attempt, persist, () => {
+        this.backoff(attempt, persist, evidence, () => {
           evidence.retry = () => persist(5);
-          console.warn('[hub-interlock] Provider end persistence is still pending');
+          if (!warned) console.warn('[hub-interlock] Provider end persistence is still pending');
+          warned = true;
         });
         return;
       }
@@ -1017,13 +1023,20 @@ export class HubInterlockStore {
     persist(0);
   }
 
-  /** Five quick retries, then one more each time the caller asks again (reconcile). */
-  private backoff(attempt: number, persist: (attempt: number) => void, exhausted: () => void): void {
-    if (attempt < 5) setTimeout(() => persist(attempt + 1), 50 * 2 ** attempt).unref();
-    else exhausted();
+  /**
+   * Five quick retries, then the write parks: one more each time a caller asks again (reconcile), and one slow timer
+   * per entry so it also lands without a request once the lock clears. Every attempt restarts that timer; the entry
+   * identity check stops it once the write commits or is retired. `ready` defers an attempt without spending it.
+   */
+  private backoff(attempt: number, persist: (attempt: number) => void, parked: Parked, exhausted: () => void,
+    ready: () => boolean = () => true): void {
+    if (attempt < 5) { setTimeout(() => persist(attempt + 1), 50 * 2 ** attempt).unref(); return; }
+    exhausted();
+    const wait = () => { parked.timer = setTimeout(() => ready() ? persist(5) : wait(), PARKED_RETRY_MS).unref(); };
+    wait();
   }
 
-  /** Keep one transition per key. A parked write gets one attempt per explicit retry. */
+  /** Keep one transition per key. A parked write gets one attempt per explicit retry and one per slow timer. */
   persistTransition<T>(opKey: string, write: () => T, written?: (value: T) => void, admission = false): T | undefined {
     if (this.pendingTransitions.has(opKey)) return;
     const pending: PendingTransition = { admission };
@@ -1031,13 +1044,16 @@ export class HubInterlockStore {
     const persist = (count: number): T | undefined => {
       if (this.pendingTransitions.get(opKey) !== pending) return;
       pending.retry = undefined;
+      clearTimeout(pending.timer);
       let value: T;
       try { value = this.attemptWrite(count, write); }
       catch (error) {
         if (error instanceof JournalRefusal) {
           this.pendingTransitions.delete(opKey);
           if (!count) throw error;
-        } else this.backoff(count, persist, () => { pending.retry = () => persist(5); });
+        } else this.backoff(count, persist, pending, () => { pending.retry = () => persist(5); },
+          // Like retryTransitions: a pending provider end lands first and retires the admission it supersedes.
+          () => this.pendingTransitions.get(opKey) !== pending || !this.providerEnds.has(opKey));
         return;
       }
       this.pendingTransitions.delete(opKey);

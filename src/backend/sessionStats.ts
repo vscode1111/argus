@@ -43,6 +43,8 @@ interface PendingRequest {
   hasUsage: boolean;
   seenMessages: Set<string>;
   outcome: RequestStat['outcome'];
+  /** A user message arrived while it was pending: it belongs to that turn now. */
+  adopted?: boolean;
 }
 
 const pending = new WeakMap<SessionState, PendingRequest>();
@@ -208,24 +210,46 @@ export function readSessionTaskKey(sessionId: string): string | null {
 
 // Observe the client-facing stream after retry filtering. A retry has no second user
 // message, while a background notification has no user message at all.
-export function beginRequest(state: SessionState): void {
-  if (pending.has(state)) return;
+/** Opens a request unless one is pending; returns the ID of the request it opened. */
+export function beginRequest(state: SessionState): string | undefined {
+  if (pending.has(state)) return undefined;
+  const id = randomUUID();
   pending.set(state, {
-    id: randomUUID(), startedAt: Date.now(), startedMonotonic: performance.now(), providerId: state.selection.providerId,
+    id, startedAt: Date.now(), startedMonotonic: performance.now(), providerId: state.selection.providerId,
     model: state.selection.model || state.serverDefaultModel, workspacePath: state.workspaceDir,
     inputTokens: 0, outputTokens: 0, hasUsage: false, seenMessages: new Set(), outcome: 'success',
   });
+  return id;
+}
+
+export function pendingRequestId(state: SessionState): string | undefined { return pending.get(state)?.id; }
+/** A Retry refused before its prompt write drops the request it opened, unless a user message has adopted it. */
+export function discardRequest(state: SessionState, id: string): void {
+  const request = pending.get(state);
+  if (request?.id === id && !request.adopted) pending.delete(state);
 }
 
 export function noteRequestEvent(state: SessionState, event: Record<string, unknown>): void {
   if (event.type === 'message' && (event.message as { role?: string } | undefined)?.role === 'user') {
-    beginRequest(state);
+    const request = pending.get(state);
+    if (request) request.adopted = true;
+    else beginRequest(state);
     return;
   }
   const request = pending.get(state);
   if (!request) return;
   if (event.type === 'error') request.outcome = 'error';
   if (event.type !== 'done' && event.type !== 'clear') return;
+  saveRequest(state, request, event.type === 'clear' || event.interrupted === true ? 'stopped' : request.outcome);
+}
+
+/** A failure released without a done (its retry was refused) closes its own request, by the ID taken when it was retried. */
+export function closeFailedRequest(state: SessionState, id: string): void {
+  const request = pending.get(state);
+  if (request?.id === id) saveRequest(state, request, 'error');
+}
+
+function saveRequest(state: SessionState, request: PendingRequest, outcome: RequestStat['outcome']): void {
   pending.delete(state);
   const endedAt = Date.now();
   const record: RequestStat = {
@@ -234,7 +258,7 @@ export function noteRequestEvent(state: SessionState, event: Record<string, unkn
     endedAt, durationMs: Math.max(0, Math.round(performance.now() - request.startedMonotonic)),
     inputTokens: request.hasUsage ? request.inputTokens : null,
     outputTokens: request.hasUsage ? request.outputTokens : null,
-    outcome: event.type === 'clear' || event.interrupted === true ? 'stopped' : request.outcome,
+    outcome,
   };
   if (!record.sessionId) return;
   try {

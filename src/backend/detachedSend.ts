@@ -90,6 +90,27 @@ export function preserveRecoveredReceipt(graph: AgentGraph, receipt: Receipt, re
   receipts.preserveHubReceipt(receipt, record.identityKey, context.binding, context.revision, context.digest, record.state === 'acknowledged');
 }
 
+/**
+ * The pilot's detached receipt writer, rechecking the caller's graph authority before the ledger write. Lost authority
+ * and a ledger row held by another send are refusals and keep their code on every path; any other failure stays
+ * untyped, so a first answer stays `dispatch-unknown`.
+ */
+export function pilotReceiptWriter(authority: () => { identity: string }, selected: { identity: string; revision: number },
+  receipts: Pick<DetachedReceipts, 'preserveHubReceipt'>, sessionId: string): (receipt: Receipt, digest?: string) => void {
+  const { AdapterError } = require('./hubAdapter') as typeof import('./hubAdapter');
+  const refusal = (error: unknown, code: string): never => {
+    if (error instanceof Error && !(error instanceof AdapterError) && error.message === code) throw new AdapterError(code);
+    throw error;
+  };
+  return (receipt, digest) => {
+    let latest: { identity: string };
+    try { latest = authority(); } catch (error) { return refusal(error, 'agent_forbidden'); }
+    if (latest.identity !== selected.identity) throw new AdapterError('detached_binding_changed');
+    try { receipts.preserveHubReceipt(receipt, sessionId, selected.identity, selected.revision, digest); }
+    catch (error) { refusal(error, 'receipt_hub_conflict'); }
+  };
+}
+
 async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, init: Init, reserved: Reserved) {
   const { AdapterError, HubAdapter } = require('./hubAdapter') as typeof import('./hubAdapter');
   if (msg.type === 'sendWhenIdle') throw new AdapterError('hub_s3b_only');
@@ -115,11 +136,7 @@ async function pilotDetached(graph: AgentGraph, msg: Record<string, unknown>, in
     pilotSupervisor: () => store.companyNodes(company).find(node => node.node.role === 'super')?.identity.key,
     dispatch: unavailable, stopDecision: () => ({ allowed: false, code: 'agent_forbidden' }), interrupt: () => {} });
   const response = (receipt: Receipt) => ({ version: 1 as const, sessionId, ...receipt });
-  const preserve = (receipt: Receipt, digest?: string) => {
-    const latest = authority();
-    if (latest.identity !== selected.identity) throw new AdapterError('detached_binding_changed');
-    receipts.preserveHubReceipt(receipt, sessionId, selected.identity, selected.revision, digest);
-  };
+  const preserve = pilotReceiptWriter(authority, selected, receipts, sessionId);
   if (msg.type === 'getDetachedReceipt') return response(await adapter.getDetachedReceipt(msg, preserve, receipts.lookup.bind(receipts)));
   const validate = (target: ManagedNode) => {
     let current: Authority;

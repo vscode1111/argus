@@ -89,7 +89,7 @@ before(async () => {
   store = new HubInterlockStore(path.join(dir, 'interlock.sqlite'));
   interlock = new HubInterlock({ store, hub: hubDouble, evidenceOf: id => {
     if (unavailableMembership.has(id)) throw Error('Fixture membership unavailable');
-    return correctionMembership.has(id) ? { kind: 'company', company: 'correction-stock' } : { kind: 'none' };
+    return correctionMembership.has(id) ? { kind: 'company', company: 'correction-stock', ...(twoScopeMembership.has(id) && { multipleScopes: true }) } : { kind: 'none' };
   } });
   installHubInterlockForTest(interlock);
   server = await startServer({ port: 0 });
@@ -391,6 +391,7 @@ function fakeClaudeSpawn(t) {
 }
 
 const correctionMembership = new Set();
+const twoScopeMembership = new Set();
 const pilotCompany = 'scub111g';
 const pilotGoal = 'bound-inventory';
 const pilotWorker = 'codex:bound-inventory-worker';
@@ -828,6 +829,34 @@ test('A12 Retry guard: Antigravity sends no Retry and the next report uses defau
   assert.equal(frames.length, 2);
   assert.match(frames[1].text, /turn ended/);
   assert.deepEqual([frames[1].full, frames[1].mode], [false, 'default']);
+});
+async function antigravityFullWritten(t) {
+  const panel = await antigravityPanel(t);
+  const { ws, frames } = panel;
+  const mark = ws.seen.length;
+  send(ws, { type: 'send', mode: 'full-access', text: 'Stock audit B' });
+  await until(() => ws.seen.slice(mark).some(m => m.type === 'done'), 'completed Full B');
+  assert.deepEqual(frames, [{ text: 'Stock audit A', full: false, mode: 'accept-edits' },
+    { text: 'Stock audit B', full: true, mode: 'default' }]);
+  return panel;
+}
+test('A12 Retry guard: after a written Full input, an Antigravity child report keeps default mode', async t => {
+  const { state, frames } = await antigravityFullWritten(t);
+  const fixture = retryGuardDelivery(t, state, true);
+  fixture.delivery.observe(fixture.child, { type: 'done' });
+  await fixture.flush();
+  assert.equal(frames.length, 3);
+  assert.match(frames[2].text, /turn ended/);
+  assert.deepEqual([frames[2].full, frames[2].mode], [false, 'default']);
+});
+test('A12 Retry guard: after a written Full input, an Antigravity inbox notice keeps default mode', async t => {
+  const { state, frames } = await antigravityFullWritten(t);
+  const fixture = retryGuardDelivery(t, state);
+  fixture.inbox();
+  await fixture.flush();
+  assert.equal(frames.length, 3);
+  assert.match(frames[2].text, /Stock inbox notice/);
+  assert.deepEqual([frames[2].full, frames[2].mode], [false, 'default']);
 });
 function approvalRetryFixture(t, state, onRead = () => {}) {
   const fixture = retryGuardDelivery(t, state, true);
@@ -1290,16 +1319,23 @@ for (const variant of ['Codex', 'Claude', 'Claude freeze at stdin']) {
 // refusal whenever the unbound exception's proof holds, whatever company mode it reads, since a candidate always leads
 // to a fresh route at the next attempt. `thaw between the reads`: the route reads the company frozen and takes the
 // managed path, another writer thaws it, and the admission's reread finds the candidate in `hub` mode. That attempt
-// writes nothing and keeps the report; the next route takes the unbound exception and writes it once. `freeze ending
-// in legacy` pins what happens today, which is not a delivery: the rollback leaves the orchestrator's unknown record in
-// place, so the next routes take the legacy local path and the frame check, which accepts only a plain record, vetoes
-// each with `hub_identity_changed` (as on 9fdb578 for any input to that session). The report stays queued, nothing is
-// written or logged as dropped, and the owner's Stop of the parent clears it. `rollback between the reads` (Fable round 6,
-// M1) pins the same rollback landing right after the route's authority read: `classify` now answers `legacy`, the
-// admission refuses with `hub_identity_changed`, which is not kept, and the report is dropped with one log line and
-// nothing written. Both rollback outcomes are accepted for this slice (backlog SP-A6d).
-const endingOutcome = { 'thaw between the reads': 'is delivered once after a', 'freeze ending in legacy': 'stays queued, unwritten, after a',
-  'rollback between the reads': 'is dropped with a log line, unwritten, after a' };
+// writes nothing and keeps the report; the next route takes the unbound exception and writes it once. SP-A6d (backlog
+// 2026-12-28): a rollback to `legacy` leaves the orchestrator's unknown record in place, and the legacy frame check now
+// accepts a visible unknown record with no launch while the company reads `legacy` at the frame. `freeze ending in
+// legacy`: the next route takes the legacy local path and writes the kept report once. `rollback between the reads`
+// (A6-1 Fable round 6 M1): the rollback lands right after the route's authority read, so `classify` answers `legacy`
+// at the admission's reread; that refusal (`hub_identity_changed`) is marked by the interlock, so the report stays
+// queued, nothing is written, and the next route writes it once. Correction 1 (supervisor decision 2026-12-28): the mark
+// is set only when the legacy frame check would let the report through, so the same holds for a member in two scopes of
+// the company (`two scopes`), while a record naming another company (`another company on record`) would be refused at
+// every legacy route: that attempt is unmarked, and the report is dropped with a log line and nothing written.
+// Correction 2 (supervisor decision 2026-12-28): `classify` answers `legacy` for an unknown record only when the same
+// predicate holds, so with the company already `legacy` before the route (`legacy before the route, another company on
+// record`) the entry refuses with an unmarked `hub_identity_unknown` and the report is dropped the same way.
+const endingOutcome = { 'thaw between the reads': 'is delivered once after a', 'freeze ending in legacy': 'is delivered once after a',
+  'rollback between the reads': 'is kept and delivered once after a', 'rollback between the reads, two scopes': 'is kept and delivered once after a',
+  'rollback between the reads, another company on record': 'is dropped with a log line, unwritten, after a',
+  'legacy before the route, another company on record': 'is dropped with a log line, unwritten, with' };
 for (const ending of Object.keys(endingOutcome)) {
   test(`SP-A6 an unbound Claude report kept after a freeze at stdin ${endingOutcome[ending]} ${ending}`, async t => {
     const claude = await retryGuardClaude(t), { state, ws } = claude;
@@ -1342,38 +1378,53 @@ for (const ending of Object.keys(endingOutcome)) {
       send(ws, { type: 'retry' });
       await settle();
       assert.equal(texts().length, 0, 'Retry resent the kept report');
-    } else if (ending === 'rollback between the reads') {
-      // The same wrap: the rollback lands right after the route's read, before the admission rereads.
-      let reads = 0;
-      store.unboundAuthority = (...args) => {
-        const result = read.apply(store, args);
-        if (++reads === 1) store.setCompanyMode('correction-stock', 'legacy', 3);
-        return result;
-      };
+    } else if (ending.startsWith('legacy before the route')) {
+      // No store hook: the rollback is complete before the next flush, the ordinary order.
+      store.reclassify(state.sessionId, store.identity(state.sessionId).version, 'unknown', 'other-stock');
+      store.setCompanyMode('correction-stock', 'legacy', 3);
       await fixture.flush();
-      store.unboundAuthority = read;
       console.warn = warn;
       const edge = fixture.delivery.store.snapshot().edges[0].id, drops = warnings.filter(line => line.includes('Dropped a report'));
-      assert.deepEqual([reads, codes.slice(-1), codes.length, fixture.delivery.stats().reports, texts().length], [1, ['hub_identity_changed'], 3, 0, 0],
-        'the attempt that crossed the rollback');
-      assert.ok(drops.length === 1 && drops[0].includes(edge) && drops[0].includes('hub_identity_changed'), drops.join('\n'));
+      assert.deepEqual([codes.slice(-1), codes.length, fixture.delivery.stats().reports, texts().length],
+        [['hub_identity_unknown'], 3, 0, 0], 'the attempt on the standing legacy route');
+      assert.ok(drops.length === 1 && drops[0].includes(edge) && drops[0].includes('hub_identity_unknown'), drops.join('\n'));
       await fixture.flush();
       assert.deepEqual([codes.length, fixture.delivery.stats().reports, texts().length], [3, 0, 0], 'the dropped report was attempted or written later');
       return;
-    } else {
-      store.setCompanyMode('correction-stock', 'legacy', 3);
+    } else if (ending.startsWith('rollback between the reads')) {
+      const standing = ending.endsWith('another company on record');
+      if (ending.endsWith('two scopes')) {
+        twoScopeMembership.add(state.sessionId);
+        t.after(() => twoScopeMembership.delete(state.sessionId));
+      }
+      if (standing) store.reclassify(state.sessionId, store.identity(state.sessionId).version, 'unknown', 'other-stock');
+      // The rollback lands right after the route's read, before the admission rereads. The unbound check reads the
+      // authority only for a single-scope member whose record names its company; the other two variants are hooked at
+      // the route's first company mode read (`classify`), which the admission's `classify` repeats.
+      const hook = ending === 'rollback between the reads' ? 'unboundAuthority' : 'companyMode', original = store[hook];
+      let reads = 0;
+      store[hook] = (...args) => {
+        const result = original.apply(store, args);
+        if (++reads === 1) store.setCompanyMode('correction-stock', 'legacy', 3);
+        return result;
+      };
+      t.after(() => { delete store[hook]; });
       await fixture.flush();
-      await fixture.flush();
-      console.warn = warn;
-      assert.deepEqual([codes.slice(2), fixture.delivery.stats().reports, texts().length], [['hub_identity_changed', 'hub_identity_changed'], 1, 0],
-        'the routes after the rollback');
-      assert.deepEqual(warnings.filter(line => line.includes('Dropped a report')), [], 'a drop was logged');
-      assert.doesNotMatch(String(state.lastMessage?.text), /turn ended/, 'the queued report is also the Retry candidate');
-      fixture.delivery.stop(state);
-      await fixture.flush();
-      assert.deepEqual([fixture.delivery.stats().reports, texts().length], [0, 0], 'the owner Stop left the report queued or wrote it');
-      return;
-    }
+      delete store[hook];
+      assert.ok(hook === 'companyMode' ? reads >= 2 : reads === 1, `${reads} authority reads`);
+      assert.deepEqual([codes.slice(-1), codes.length, fixture.delivery.stats().reports, texts().length],
+        // Correction 2: the admission's reread no longer answers `legacy` for a record the legacy rule refuses, so the
+        // standing record is refused at the entry, unmarked.
+        [[standing ? 'hub_identity_unknown' : 'hub_identity_changed'], 3, standing ? 0 : 1, 0], 'the attempt that crossed the rollback');
+      if (standing) {
+        console.warn = warn;
+        const edge = fixture.delivery.store.snapshot().edges[0].id, drops = warnings.filter(line => line.includes('Dropped a report'));
+        assert.ok(drops.length === 1 && drops[0].includes(edge) && drops[0].includes('hub_identity_unknown'), drops.join('\n'));
+        await fixture.flush();
+        assert.deepEqual([codes.length, fixture.delivery.stats().reports, texts().length], [3, 0, 0], 'the dropped report was attempted or written later');
+        return;
+      }
+    } else store.setCompanyMode('correction-stock', 'legacy', 3);
     await fixture.flush();
     await until(() => texts().length === 1, 'the kept report delivered by the next route');
     if (!state.cliDone) {
@@ -1387,6 +1438,32 @@ for (const ending of Object.keys(endingOutcome)) {
     assert.deepEqual(warnings.filter(line => line.includes('Dropped a report')), [], 'a drop was logged');
   });
 }
+
+// SP-A6d correction 2 (Codex round 2): the report arrives after the rollback, so its first attempt meets the standing
+// legacy route. The parent's record names another company, which the legacy rule refuses: the entry refuses before the
+// Claude input is consumed, the report is dropped with one log line, and no later flush attempts it.
+test('SP-A6d an unbound Claude report that arrives after a rollback to legacy, its parent record naming another company, is dropped with a log line, unwritten', async t => {
+  const claude = await retryGuardClaude(t), { state } = claude;
+  const mark = claude.fake.writes.length;
+  const fixture = retryGuardDelivery(t, state, true);
+  const codes = [], deliver = fixture.delivery.deps.send;
+  fixture.delivery.deps.send = async (...args) => {
+    try { return await deliver(...args); } catch (error) { codes.push(error.code); throw error; }
+  };
+  const warnings = [], warn = console.warn;
+  console.warn = (...args) => { warnings.push(args.join(' ')); };
+  t.after(() => { console.warn = warn; });
+  store.reclassify(state.sessionId, store.identity(state.sessionId).version, 'unknown', 'other-stock');
+  store.setCompanyMode('correction-stock', 'legacy', 2);
+  fixture.delivery.observe(fixture.child, { type: 'done' });
+  await fixture.flush();
+  console.warn = warn;
+  const edge = fixture.delivery.store.snapshot().edges[0].id, drops = warnings.filter(line => line.includes('Dropped a report'));
+  assert.deepEqual([codes, fixture.delivery.stats().reports, claude.fake.writes.length - mark], [['hub_identity_unknown'], 0, 0], 'the first attempt');
+  assert.ok(drops.length === 1 && drops[0].includes(edge) && drops[0].includes('hub_identity_unknown'), drops.join('\n'));
+  await fixture.flush();
+  assert.deepEqual([codes.length, fixture.delivery.stats().reports, claude.fake.writes.length - mark], [1, 0, 0], 'the dropped report was attempted or written later');
+});
 
 // SP-A6 correction 5 (supervisor decision 2026-12-27, Codex round 5 minor): only the interlock can mark an unknown
 // refusal as the freeze. An exported `HubStartRefused` thrown through the scheduler's send with a caller-supplied flag
