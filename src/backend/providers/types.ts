@@ -29,6 +29,8 @@ export interface SendAdmission {
   operationKey?: string;
 }
 export class AdmissionCancelled extends Error { constructor() { super('Automatic input is no longer current'); } }
+/** A runtime Stop ended the start before its write (SP-A6 A6-2); a validator's AdmissionCancelled is not one. */
+export class StoppedBeforeTurnWrite extends AdmissionCancelled {}
 export function checkAdmission(admission?: SendAdmission, commit = false) {
   if (!admission) return;
   if (!admission.valid()) throw new AdmissionCancelled();

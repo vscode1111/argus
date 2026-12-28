@@ -977,36 +977,351 @@ for (const change of ['none', 'freeze', 'freeze and thaw', 'durable lost state',
   });
 }
 
-for (const retry of [false, true]) {
-  test(`Core correction: a vetoed Codex report has baseline dispatch counts ${retry ? 'with Retry' : 'without Retry'}`, async t => {
+// SP-A6 slice A6-2 (flips the Core correction pin "a vetoed Codex report has baseline dispatch counts", where the report
+// became an error card and a Retry candidate and the runtime was disposed). A Codex report on the unbound route vetoed at
+// the native frame is validated, vetoed and only then admitted, publishes nothing, and is rethrown to the scheduler
+// without an error card: A6-1's retention applies as for Claude. Under a freeze it is kept, Retry resends nothing, and the
+// scheduler delivers it once after the thaw (at `turn/start` and at a mid-turn `turn/steer`). With a drop code (the
+// record names another company at the frame) the frame veto requeues it and the next entry refusal, unmarked, drops it
+// with one log line. A runtime Stop landing inside the veto changes neither outcome.
+for (const variant of ['without Retry', 'with Retry', 'mid-turn steer', 'runtime stop during the veto', 'record of another company',
+  'record of another company, runtime stop during the veto']) {
+  test(`SP-A6 a Codex report vetoed at the frame is ${variant.startsWith('record') ? 'dropped with a log line' : 'kept and delivered once'}: ${variant}`, async t => {
+    const steer = variant === 'mid-turn steer', drop = variant.startsWith('record'), stopping = variant.endsWith('runtime stop during the veto');
+    const ws = await panel('report-retry');
+    const initial = await firstTurn(ws, 'Stock audit A');
+    if (!steer) await complete(initial);
+    const state = initial.state;
+    enableUnbound(state.sessionId);
+    const fixture = retryGuardDelivery(t, state, true);
+    const codes = [], deliver = fixture.delivery.deps.send;
+    // Correction 1: sent as sendSession sends it (errorRetry.beginTurn() first), so a terminal event would reach the socket.
+    fixture.delivery.deps.send = async (...args) => {
+      args[0].errorRetry?.beginTurn();
+      try { return await deliver(...args); } catch (error) { codes.push(error.code); throw error; }
+    };
+    const warnings = [], warn = console.warn;
+    console.warn = (...args) => { warnings.push(args.join(' ')); };
+    t.after(() => { console.warn = warn; });
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    const mark = calls.length, eventMark = ws.seen.length, method = steer ? 'turn/steer' : 'turn/start';
+    const writes = () => calls.slice(mark).filter(frame => frame.method === method);
+    const published = () => ws.seen.slice(eventMark).filter(frame => (frame.type === 'user_inject' ? frame.text
+      : frame.type === 'message' && frame.message?.role === 'user' && frame.message.content)?.match?.(/turn ended/)).length;
+    let framed = false, stopped;
+    const authority = store.unboundAuthority;
+    t.after(() => { atCodexFrame = undefined; store.unboundAuthority = authority; });
+    atCodexFrame = name => {
+      if (name !== method || framed) return;
+      framed = true;
+      if (drop) store.reclassify(state.sessionId, store.identity(state.sessionId).version, 'unknown', 'other-stock');
+      else store.setCompanyMode('correction-stock', 'frozen', 2);
+    };
+    // The frame's veto is the only authority read after the frame hook.
+    store.unboundAuthority = function (...args) {
+      if (framed && stopping && !stopped) stopped = runtimeOf(state).stop();
+      return authority.apply(this, args);
+    };
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    await fixture.flush();
+    atCodexFrame = undefined;
+    store.unboundAuthority = authority;
+    if (stopping) { assert.ok(stopped, 'the Stop landed inside the veto'); await stopped; }
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    assert.deepEqual([codes, fixture.delivery.stats().reports, writes().length, published()],
+      [[drop ? 'hub_identity_changed' : 'hub_company_frozen'], 1, 0, 0], 'the vetoed report is queued, unwritten and unpublished');
+    assert.deepEqual(ws.seen.slice(eventMark).filter(frame => frame.type === 'error' || frame.type === 'done'), [], 'an error card or done for a vetoed report');
+    assert.deepEqual([runtimeOf(state) === initial, !!initial.closed], [true, false], 'the runtime survives the veto');
+    assert.doesNotMatch(String(state.lastMessage?.text), /turn ended/, 'the queued report is not also the Retry candidate');
+    assert.equal(fixture.graph.snapshot().edges[0].reverse, null, 'no reverse record for an unwritten report');
+    if (drop) {
+      await fixture.flush();
+      console.warn = warn;
+      const edge = fixture.graph.snapshot().edges[0].id, drops = warnings.filter(line => line.includes('Dropped a report'));
+      assert.deepEqual([codes.slice(-1), fixture.delivery.stats().reports, writes().length], [['hub_identity_unknown'], 0, 0], 'the next attempt');
+      assert.ok(drops.length === 1 && drops[0].includes(edge) && drops[0].includes('hub_identity_unknown'), drops.join('\n'));
+      await fixture.flush();
+      assert.deepEqual([codes.length, fixture.delivery.stats().reports, writes().length, published()], [2, 0, 0, 0], 'attempted or written later');
+      return;
+    }
+    store.setCompanyMode('correction-stock', 'hub', 3);
+    if (variant === 'with Retry') {
+      send(ws, { type: 'retry' });
+      await settle();
+      assert.equal(calls.slice(mark).filter(frame => frame.method === 'turn/start').length, 0, 'Retry resent the queued report');
+    }
+    await fixture.flush();
+    await until(() => writes().length === 1, 'the kept report delivered after the thaw');
+    const delivered = calls.slice(mark).findIndex(frame => frame.method === method);
+    assert.deepEqual(calls.slice(mark, mark + delivered).filter(frame => frame.method === 'thread/resume'), [], 'the thread was reopened');
+    if (runtimeOf(state)?.busy) await complete(runtimeOf(state));
+    await fixture.flush();
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    console.warn = warn;
+    const text = writes().map(frame => frame.input.input[0].text);
+    assert.deepEqual([text.length, fixture.delivery.stats().reports, published(), codes.length], [1, 0, 1, 1], JSON.stringify(text));
+    assert.match(text[0], /turn ended/);
+    assert.equal(fixture.graph.snapshot().edges[0].reverse?.summary, 'Child turn report');
+    assert.deepEqual(warnings.filter(line => line.includes('Dropped a report')), [], 'a drop was logged');
+  });
+}
+
+// SP-A6 A6-2 correction 1 (Codex review): a Stop that lands just before the frame veto ends the start with
+// StoppedBeforeTurnWrite after the report was consumed locally. A runtime Stop alone hands the report back to the queue
+// (one owner: the queue, never also the Retry slot), and after the thaw it is written exactly once. An owner Stop stops
+// delivery first, as session.ts does, so the report is cleared and nothing is written later.
+for (const stop of ['runtime', 'owner']) {
+  test(`SP-A6 a Codex report stopped just before the frame veto ${stop === 'owner' ? 'is cleared by an owner Stop, unwritten' : 'is restored and written once'}: ${stop} Stop`, async t => {
     const ws = await panel('report-retry');
     const initial = await firstTurn(ws, 'Stock audit A');
     await complete(initial);
     const state = initial.state;
     enableUnbound(state.sessionId);
     const fixture = retryGuardDelivery(t, state, true);
-    const mark = calls.length;
-    atCodexFrame = method => {
-      if (method === 'turn/start') store.setCompanyMode('correction-stock', 'frozen', 2);
+    const codes = [], deliver = fixture.delivery.deps.send;
+    fixture.delivery.deps.send = async (...args) => {
+      args[0].errorRetry?.beginTurn();
+      try { return await deliver(...args); } catch (error) { codes.push(error.constructor.name); throw error; }
+    };
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    const mark = calls.length, eventMark = ws.seen.length;
+    const writes = () => calls.slice(mark).filter(frame => frame.method === 'turn/start');
+    const owners = () => [fixture.delivery.stats().reports, /turn ended/.test(String(state.lastMessage?.text))];
+    // Correction 2 (m1): copies of the report shown in the chat, read after a socket round trip.
+    const shown = async () => {
+      await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+      return ws.seen.slice(eventMark).filter(frame => (frame.type === 'user_inject' ? frame.text
+        : frame.type === 'message' && frame.message?.role === 'user' && frame.message.content)?.match?.(/turn ended/)).length;
+    };
+    let framed = false, stopped;
+    t.after(() => { atCodexFrame = undefined; });
+    // The fake transport runs this hook right before the frame callback, whose first check sees the Stop.
+    atCodexFrame = name => {
+      if (name !== 'turn/start' || framed) return;
+      framed = true;
+      store.setCompanyMode('correction-stock', 'frozen', 2);
+      if (stop === 'owner') fixture.delivery.stop(state);
+      stopped = runtimeOf(state).stop();
     };
     fixture.delivery.observe(fixture.child, { type: 'done' });
-    try { await fixture.flush(); } finally { atCodexFrame = undefined; }
-    const pending = fixture.delivery.stats().reports;
-    const starts = () => calls.slice(mark).filter(frame => frame.method === 'turn/start');
-    assert.equal(starts().length, 0);
+    await fixture.flush();
+    atCodexFrame = undefined;
+    assert.ok(stopped, 'the Stop landed before the frame');
+    await stopped;
+    assert.deepEqual([owners(), writes().length], [stop === 'owner' ? [0, true] : [1, false], 0], 'report owners after the Stop');
+    if (stop === 'runtime') assert.deepEqual(codes, ['StoppedBeforeTurnWrite'], 'the cancellation reached the scheduler');
+    const copies = [await shown()];
+    if (stop === 'owner') {
+      // Correction 3 (second review M1): the turn ended before the scheduler showed the kept input, so the handover is the
+      // message alone. The last lifecycle frame stays `done` and neither the panel nor the graph is left running.
+      const { projectAgentState } = require(path.join(out, 'backend/agentGraphLive'));
+      const life = ws.seen.slice(eventMark).filter(frame => frame.type === 'thinking_start' || frame.type === 'done').map(frame => frame.type);
+      const live = projectAgentState(state);
+      assert.deepEqual([life.at(-1), live.status === 'running', live.turn ? live.turn.endedAt !== null : true], ['done', false, true],
+        'the last of thinking_start and done, a running graph state, an ended turn');
+    }
     store.setCompanyMode('correction-stock', 'hub', 3);
-    if (retry) {
-      send(ws, { type: 'retry' });
-      await until(() => starts().length === 1, 'manual Retry of report');
+    await fixture.flush();
+    if (stop === 'runtime') {
+      await until(() => writes().length === 1, 'the restored report written after the thaw');
+      assert.equal(fixture.delivery.stats().reports, 0, 'still queued once written');
       await complete(runtimeOf(state));
     }
     await fixture.flush();
-    if (runtimeOf(state)?.busy) await complete(runtimeOf(state));
-    const text = starts().map(frame => frame.input.input[0].text);
-    assert.deepEqual([pending, text.length], [0, Number(retry)], JSON.stringify(text));
-    if (retry) assert.match(text[0], /turn ended/);
+    await fixture.flush();
+    await settle();
+    assert.deepEqual([writes().length, fixture.delivery.stats().reports], [stop === 'owner' ? 0 : 1, 0], 'eventual writes');
+    if (stop === 'runtime') assert.match(writes()[0].input.input[0].text, /turn ended/);
+    if (stop === 'owner') {
+      // The report is the Retry slot's alone: the owner's Retry writes it once and shows it once.
+      send(ws, { type: 'retry' });
+      await until(() => writes().length === 1, 'the owner Retry wrote the report');
+      await complete(runtimeOf(state));
+    }
+    copies.push(await shown());
+    // A cancellation the scheduler takes back shows nothing at the frame; a restored report is shown once, when written.
+    // A report the owner Stop left to Retry is shown once, by the owner's Retry (the unseen mark, correction 4).
+    assert.deepEqual(copies, [0, 1], 'copies shown after the Stop and after the delivery');
+    // Correction 4: nothing is shown after the turn's done, so no statistics request stays open and no running total counts on.
+    if (stop === 'owner') {
+      const stats = require(path.join(out, 'backend/sessionStats'));
+      assert.equal(stats.pendingRequestId(state), undefined, 'a statistics request stays open after the Stop');
+    }
   });
 }
+
+// SP-A6 A6-2 correction 3 (Codex review 3, important; probes C5 and C7): Codex consumes a report before it awaits
+// validation, so a cancellation there comes before any input is staged. When the scheduler cannot take the report back
+// (full queue, changed push settings) or the provider is lost, the Retry slot is its only owner. On 05b1fdc and on
+// correction 2 the owner's Retry, written silently, then showed it zero times. It must be shown once, when Retry writes it.
+for (const cause of ['full queue', 'push change', 'provider loss']) {
+  test(`SP-A6 a Codex report left to Retry before its frame is shown once, when Retry writes it: ${cause}`, async t => {
+    const ws = await panel('report-retry');
+    const initial = await firstTurn(ws, 'Stock audit A');
+    await complete(initial);
+    const state = initial.state;
+    enableUnbound(state.sessionId);
+    const fixture = retryGuardDelivery(t, state, true);
+    const deliver = fixture.delivery.deps.send, limit = fixture.delivery.limits.reports;
+    fixture.delivery.deps.send = async (...args) => { args[0].errorRetry?.beginTurn(); return deliver(...args); };
+    const gate = validateGate = deferred();
+    t.after(() => { validateGate = undefined; gate.resolve(); fixture.delivery.limits.reports = limit; });
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    const mark = calls.length, eventMark = ws.seen.length;
+    const writes = () => calls.slice(mark).filter(frame => frame.method === 'turn/start');
+    const shown = async () => {
+      await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+      return ws.seen.slice(eventMark).filter(frame => (frame.type === 'user_inject' ? frame.text
+        : frame.type === 'message' && frame.message?.role === 'user' && frame.message.content)?.match?.(/turn ended/)).length;
+    };
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    const flushing = fixture.flush();
+    await until(() => runtimeOf(state)?.busy && validateGate === undefined, 'the report start holds in validation');
+    let stopped;
+    if (cause === 'full queue') fixture.delivery.limits.reports = 0;
+    if (cause === 'push change') {
+      const edge = fixture.graph.snapshot().edges[0];
+      fixture.graph.configurePush(edge.from, edge.to, edge.kind, { ...edge.push, errors: !edge.push.errors }, fixture.graph.snapshot().storeRevision);
+    }
+    if (cause === 'provider loss') runtimeOf(state).fail(Error('Fixture app-server exited'));
+    else stopped = runtimeOf(state).stop();
+    gate.resolve();
+    await flushing;
+    await stopped;
+    fixture.delivery.limits.reports = limit;
+    for (let i = 0; i < 2; i++) { await fixture.flush(); await settle(60); }
+    assert.deepEqual([fixture.delivery.stats().reports, /turn ended/.test(String(state.lastMessage?.text)), writes().length], [0, true, 0],
+      'Retry is the only owner and nothing was written by itself');
+    const copies = [await shown()];
+    for (const press of [1, 2]) {
+      send(ws, { type: 'retry' });
+      await until(() => writes().length === press, 'the manual Retry wrote the report');
+      copies.push(await shown());
+      if (runtimeOf(state)?.busy) await complete(runtimeOf(state));
+    }
+    await fixture.flush();
+    await settle(60);
+    assert.deepEqual([copies, writes().length, fixture.delivery.stats().reports], [[0, 1, 1], 2, 0],
+      'copies shown before and after the Retry, writes, queued reports');
+  });
+}
+
+// SP-A6 A6-2 correction 2 (I1 of both reviews): an owner Stop whose durable stop mark cannot be written (another
+// connection holds the graph write lock) is still an owner Stop. session.ts logs the failed delivery cleanup and stops
+// the runtime anyway, so delivery settles this parent's reports in memory before that write: neither the report being
+// prepared (L2) nor a second child's queued report (Q1) may start the stopped conversation by itself.
+for (const queued of [false, true]) {
+  test(`SP-A6 an owner Stop with the graph write locked starts no report: ${queued ? 'Q1, a second child report queued' : 'L2, the report being prepared'}`, async t => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { createSessionState } = require(path.join(out, 'backend/sessionState'));
+    const ws = await panel('report-retry');
+    const initial = await firstTurn(ws, 'Stock audit A');
+    await complete(initial);
+    const state = initial.state, parent = state.sessionId;
+    enableUnbound(parent);
+    const fixture = retryGuardDelivery(t, state, true);
+    const deliver = fixture.delivery.deps.send;
+    fixture.delivery.deps.send = async (...args) => { args[0].errorRetry?.beginTurn(); return deliver(...args); };
+    // The socket Stop reaches this scheduler, as the installed one would be reached.
+    const stopDelivery = agentDelivery.stopAgentDelivery;
+    agentDelivery.stopAgentDelivery = s => fixture.delivery.stop(s);
+    const logs = [], sendLog = state.sendLog;
+    state.sendLog = (level, message) => { logs.push(message); sendLog(level, message); };
+    const gate = validateGate = deferred();
+    let lock;
+    t.after(() => {
+      agentDelivery.stopAgentDelivery = stopDelivery; state.sendLog = sendLog; validateGate = undefined; gate.resolve();
+      if (lock) lock.close();
+    });
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    const mark = calls.length;
+    const starts = () => calls.slice(mark).filter(frame => frame.method === 'turn/start');
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    const flushing = fixture.flush();
+    await until(() => runtimeOf(state)?.busy && validateGate === undefined, 'the report start holds in validation');
+    if (queued) {
+      const other = createSessionState(dir);
+      other.sessionId = `codex:${randomUUID()}`;
+      other.selection.providerId = 'codex';
+      const node = (id, role) => ({ id, providerId: 'codex', role, company: 'correction-stock', goal: 'stock', workspace: dir,
+        title: 'Stock audit', createdAt: 1, updatedAt: 1 });
+      fixture.graph.link(parent, other.sessionId, 'delegates', [node(parent, 'coordinator'), node(other.sessionId, 'work')]);
+      fixture.delivery.observe(other, { type: 'done' });
+      assert.equal(fixture.delivery.stats().reports, 1, 'the second report is queued behind the first');
+    }
+    lock = new DatabaseSync(fixture.graph.file);
+    lock.exec('BEGIN IMMEDIATE');
+    const stopId = randomUUID();
+    send(ws, { type: 'stop', requestId: stopId });
+    await until(() => runtimeOf(state).stopping, 'the runtime Stop started', 20000);
+    lock.exec('ROLLBACK');
+    lock.close();
+    lock = undefined;
+    // The runtime Stop settles once the held start sees it.
+    gate.resolve();
+    const accepted = await reply(ws, frame => frame.requestId === stopId, 'the Stop reply');
+    const userStopped = !!fixture.graph.snapshot().nodes.find(node => node.id === parent)?.userStopped;
+    assert.deepEqual([accepted.type, logs.filter(line => /Stop: agent delivery cleanup failed/.test(line)).length, userStopped],
+      ['sessionStopAccepted', 1, false], 'precondition: the stop mark was not written and the cleanup failure was logged');
+    await flushing;
+    for (let i = 0; i < 2; i++) { await fixture.flush(); await settle(60); }
+    const stoppedAt = Date.now();
+    while (Date.now() - stoppedAt < 8000 && !starts().length) { await fixture.flush(); await settle(100); }
+    assert.deepEqual([starts().length, fixture.delivery.stats().reports], [0, 0], 'the stopped conversation started a report turn');
+  });
+}
+
+// SP-A6 A6-2: only a veto hides the staged input. A provider failure at the start frame shows the report's input once and
+// fails the turn with an error card and a Retry candidate, as before the slice.
+test('SP-A6 a Codex report failing at the frame for another reason shows its input once and keeps its error card', async t => {
+  const ws = await panel('report-retry');
+  const initial = await firstTurn(ws, 'Stock audit A');
+  await complete(initial);
+  const state = initial.state;
+  enableUnbound(state.sessionId);
+  const fixture = retryGuardDelivery(t, state, true);
+  const eventMark = ws.seen.length;
+  let failed = false;
+  t.after(() => { atCodexFrame = undefined; });
+  atCodexFrame = name => {
+    if (name !== 'turn/start' || failed) return;
+    failed = true;
+    throw Error('Fixture provider failure');
+  };
+  fixture.delivery.observe(fixture.child, { type: 'done' });
+  await fixture.flush();
+  atCodexFrame = undefined;
+  await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+  const seen = ws.seen.slice(eventMark);
+  const published = seen.filter(frame => frame.type === 'message' && frame.message?.role === 'user' && /turn ended/.test(frame.message.content));
+  assert.deepEqual([failed, published.length, seen.filter(frame => frame.type === 'error' && /Fixture provider failure/.test(frame.text)).length,
+    fixture.delivery.stats().reports], [true, 1, 1, 0]);
+  assert.match(state.lastMessage?.text, /turn ended/, 'the failed report is the Retry candidate');
+});
+
+// The other side of that rule: a fenced inbox notice stays unpublished when its start fails at the frame, as before.
+test('SP-A6 a Codex inbox notice failing at the frame stays unpublished', async t => {
+  const ws = await panel('report-retry');
+  const initial = await firstTurn(ws, 'Stock audit A');
+  await complete(initial);
+  const state = initial.state;
+  enableUnbound(state.sessionId);
+  const fixture = retryGuardDelivery(t, state);
+  const eventMark = ws.seen.length;
+  let failed = false;
+  t.after(() => { atCodexFrame = undefined; });
+  atCodexFrame = name => {
+    if (name !== 'turn/start' || failed) return;
+    failed = true;
+    throw Error('Fixture provider failure');
+  };
+  fixture.inbox();
+  await fixture.flush();
+  atCodexFrame = undefined;
+  await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+  const published = ws.seen.slice(eventMark).filter(frame => frame.type === 'message' && /Stock inbox notice/.test(frame.message?.content ?? ''));
+  assert.deepEqual([failed, published.length], [true, 0]);
+});
 
 test('Core correction: an unavailable approval graph preserves the existing Codex Retry candidate', async t => {
   const ws = await panel('approval-retry-unavailable');
@@ -1145,6 +1460,70 @@ for (const failure of ['Codex closed input', 'Codex unavailable final graph', 'C
       }
     });
   }
+}
+
+// SP-A6 A6-2 correction 2 (Codex review I2): the final graph read fails once, at the last validation, and works again
+// at once. That is the validator's AdmissionCancelled, not a runtime Stop, so A6-1's outcome holds on both providers:
+// nothing is written, the report is not queued again, Retry is its sole owner and later flushes write nothing.
+for (const provider of ['Codex', 'Claude']) {
+  test(`Core replay: a final graph read failing once keeps Retry the sole owner: ${provider}`, async t => {
+    const codex = provider === 'Codex';
+    const ws = codex ? await panel('core-report-replay') : undefined;
+    const initial = codex ? await firstTurn(ws, 'Stock audit A') : undefined;
+    if (initial) await complete(initial);
+    const claude = codex ? undefined : await retryGuardClaude(t);
+    const state = initial?.state ?? claude.state;
+    if (initial) enableUnbound(state.sessionId);
+    const fixture = retryGuardDelivery(t, state, true);
+    const wireMark = codex ? calls.length : claude.fake.writes.length;
+    const texts = () => codex
+      ? calls.slice(wireMark).filter(frame => frame.method === 'turn/start').map(frame => frame.input.input[0].text)
+      : claude.fake.writes.slice(wireMark).map(raw => JSON.parse(raw)).filter(frame => frame.type === 'user')
+        .map(frame => frame.message.content.find(block => block.type === 'text').text);
+    const finish = async () => {
+      if (codex && runtimeOf(state)?.busy) await complete(runtimeOf(state));
+      if (!codex && !state.cliDone) {
+        claude.fake.finish();
+        await until(() => state.cliDone, 'Claude report finished');
+      }
+    };
+    const snapshot = fixture.graph.snapshot, sendLog = state.sendLog;
+    let armed = false, failed = 0;
+    fixture.graph.snapshot = function (...args) {
+      if (armed) { armed = false; failed++; throw Error('Fixture final graph read failed once'); }
+      return snapshot.apply(this, args);
+    };
+    // Armed right before the last validation: the Codex start frame, or the Claude stdin write.
+    if (codex) atCodexFrame = method => { if (method === 'turn/start' && !failed) armed = true; };
+    else state.sendLog = (level, message) => { sendLog(level, message); if (message.startsWith('stdin:') && !failed) armed = true; };
+    t.after(() => { atCodexFrame = undefined; state.sendLog = sendLog; fixture.graph.snapshot = snapshot; });
+    // Correction 3 (second review M2): copies the owner sees, read after a socket round trip.
+    const socket = ws ?? claude.ws;
+    await request(socket, { type: 'getSessionControl' }, 'sessionControl');
+    const eventMark = socket.seen.length;
+    const shown = async () => {
+      await request(socket, { type: 'getSessionControl' }, 'sessionControl');
+      return socket.seen.slice(eventMark).filter(frame => (frame.type === 'user_inject' ? frame.text
+        : frame.type === 'message' && frame.message?.role === 'user' && frame.message.content)?.match?.(/turn ended/)).length;
+    };
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    await fixture.flush();
+    const candidate = state.lastMessage?.text;
+    assert.deepEqual([failed, texts().length, fixture.delivery.stats().reports], [1, 0, 0], 'one failed read, no write, nothing queued');
+    assert.match(String(candidate), /turn ended/, 'the Retry candidate holds the report');
+    for (let i = 0; i < 2; i++) { await finish(); await fixture.flush(); await settle(60); }
+    assert.deepEqual(texts(), [], 'a scheduler flush wrote the report without Retry');
+    const copies = [await shown()];
+    send(socket, { type: 'retry' });
+    await until(() => texts().length === 1, 'manual Retry wrote the report');
+    copies.push(await shown());
+    await finish();
+    await fixture.flush();
+    await finish();
+    assert.deepEqual([texts(), fixture.delivery.stats().reports], [[candidate], 0], 'Retry wrote it once');
+    // Codex showed the input when the frame failed (as on 05b1fdc) and its Retry adds none; Claude shows it at the Retry write.
+    assert.deepEqual(copies, codex ? [1, 1] : [0, 1], 'copies shown before and after the owner Retry');
+  });
 }
 
 // SP-A6 slice A6-1. A Claude report consumed locally and then vetoed at stdin goes back to the queue and its Retry
@@ -2090,4 +2469,571 @@ test('a plain continuation vetoed at the frame does not strand the conversation:
   const statuses = owner.seen.filter(m => m.type === 'sessionConfiguration' && m.configuration.operationId === queued.configuration.operationId)
     .map(m => m.configuration.status);
   assert.notEqual(statuses.at(-1), 'applied', 'the vetoed continuation still reads as applied');
+});
+
+// SP-A6 A6-2 correction 4: Retry across the ownership transfer of a consumed report. Rows P (a Retry pressed while the
+// report is being started), D (the realistic order behind it), C and C2 (a Claude report vetoed or failed in a running turn
+// and in a new turn, then the owner Retry twice) and M (an ordinary message must stay shown once). Helpers are the
+// review probes as written.
+const f2Is = text => /Details: watch --session/.test(String(text));
+const f2Count = (frames, type) => frames.filter(frame => frame.type === type).length;
+const f2Shown = frames => frames.filter(frame => frame.type === 'message' && frame.message?.role === 'user' && f2Is(frame.message.content)
+  || frame.type === 'user_inject' && f2Is(frame.text)).length;
+const f2Log = (name, value) => console.log(`SP-A6 correction 4 ${name} ${JSON.stringify(value)}`);
+async function f2Codex(t) {
+  const ws = await panel('fable2');
+  const initial = await firstTurn(ws, 'Stock audit A');
+  await complete(initial);
+  const state = initial.state;
+  enableUnbound(state.sessionId);
+  const fixture = retryGuardDelivery(t, state, true);
+  const codes = [], deliver = fixture.delivery.deps.send;
+  fixture.delivery.deps.send = async (...args) => {
+    args[0].errorRetry?.beginTurn();
+    try { return await deliver(...args); } catch (error) { codes.push(error.code ?? error.constructor.name); throw error; }
+  };
+  await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+  const mark = calls.length, eventMark = ws.seen.length;
+  const writes = () => calls.slice(mark).filter(frame => frame.method === 'turn/start').map(frame => frame.input.input[0].text);
+  const snap = async () => {
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    const seen = ws.seen.slice(eventMark);
+    return { queued: fixture.delivery.stats().reports, retrySlot: f2Is(state.lastMessage?.text), written: writes().length, shown: f2Shown(seen),
+      thinking: f2Count(seen, 'thinking_start'), done: f2Count(seen, 'done'), errors: f2Count(seen, 'error') };
+  };
+  const drain = async () => { for (let i = 0; i < 2; i++) { await fixture.flush(); await settle(60); if (runtimeOf(state)?.busy) await complete(runtimeOf(state)); } };
+  t.after(() => { atCodexFrame = undefined; validateGate = undefined; });
+  return { ws, initial, state, fixture, codes, writes, snap, drain };
+}
+// The report start held in a real await (model validation), where another message can arrive.
+async function f2Hold(p, event = { type: 'done' }) {
+  const gate = validateGate = deferred();
+  p.fixture.delivery.observe(p.fixture.child, event);
+  const flushing = p.fixture.flush();
+  await until(() => runtimeOf(p.state)?.busy && validateGate === undefined, 'the report start holds in validation');
+  return { release: async () => { gate.resolve(); await flushing; } };
+}
+
+const f3Out = (name, value) => console.log(`SP-A6 correction 4 ${name} ${JSON.stringify(value)}`);
+const f3Life = frames => frames.filter(f => ['message', 'user_inject', 'thinking_start', 'done', 'error'].includes(f.type))
+  .map(f => f.type === 'message' ? `message:${f.message?.role}` : f.type);
+const f4Out = (name, value) => console.log(`SP-A6 correction 4 ${name} ${JSON.stringify(value)}`);
+const f4Report = frame => (frame.method === 'turn/start' || frame.method === 'turn/steer') && f2Is(frame.input.input?.[0]?.text);
+const f4Notes = frames => frames.filter(f => f.type === 'providerNotice' || f.type === 'error').map(f => `${f.type}: ${String(f.message ?? f.text).slice(0, 70)}`);
+async function f4Press(ws) {
+  const at = ws.seen.length;
+  send(ws, { type: 'retry' });
+  await until(() => ws.seen.slice(at).some(frame => frame.type === 'retry_clean'), 'the Retry reached the server');
+  await settle(20);
+}
+
+// P. Not tested by the author: the owner presses Retry while the report's own start is in progress (held in validation).
+for (const variant of ['the start succeeds', 'a veto at the frame', 'a graph read failing at the frame', 'a provider failure',
+  'an owner Stop after it', 'an owner Stop before it', 'a runtime Stop after it', 'a runtime Stop before it', 'a runtime Stop before it with a full queue']) {
+  test(`SP-A6 correction 4 P Codex: Retry pressed while the report is being started, ${variant}`, async t => {
+    const p = await f2Codex(t), mark = calls.length, from = p.ws.seen.length, limit = p.fixture.delivery.limits.reports;
+    const sent = () => calls.slice(mark).filter(f4Report).map(frame => frame.method);
+    const look = async () => { const s = await p.snap(); return { sent: sent(), shown: s.shown, queued: s.queued, retrySlot: s.retrySlot }; };
+    const held = await f2Hold(p), slotAtPress = f2Is(p.state.lastMessage?.text), snapshot = p.fixture.graph.snapshot;
+    let stopped, armed = false;
+    const stop = () => {
+      if (variant.startsWith('an owner Stop')) p.fixture.delivery.stop(p.state);
+      if (variant.endsWith('full queue')) p.fixture.delivery.limits.reports = 0;
+      stopped = runtimeOf(p.state).stop();
+    };
+    if (variant.includes('Stop before')) { stop(); await settle(10); }
+    await f4Press(p.ws);
+    if (variant.includes('Stop after')) stop();
+    if (variant === 'a provider failure') runtimeOf(p.state).fail(Error('Fixture app-server exited'));
+    p.fixture.graph.snapshot = function (...args) { if (armed) { armed = false; throw Error('read failed once'); } return snapshot.apply(this, args); };
+    let framed = false;
+    atCodexFrame = name => {
+      if (name !== 'turn/start' || framed) return;
+      framed = true;
+      if (variant === 'a veto at the frame') store.setCompanyMode('correction-stock', 'frozen', 2);
+      if (variant.startsWith('a graph read')) armed = true;
+    };
+    t.after(() => { p.fixture.graph.snapshot = snapshot; });
+    await held.release(); await stopped; await settle(80);
+    atCodexFrame = undefined; p.fixture.delivery.limits.reports = limit;
+    const settled = await look(), notes = f4Notes(p.ws.seen.slice(from));
+    if (variant === 'a veto at the frame') store.setCompanyMode('correction-stock', 'hub', 3);
+    if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+    await p.drain();
+    const drained = await look();
+    let retried;
+    assert.equal(!drained.sent.length, ['a graph read failing at the frame', 'a provider failure', 'an owner Stop after it'].includes(variant), 'who needs a second press');
+    if (!drained.sent.length) {
+      // Correction 5 (m4): the already-issued Retry took the original start's failure and wrote nothing; it was refused, not lost.
+      assert.ok(p.ws.seen.slice(from).some(f => f.type === 'providerNotice' && f.error), 'the Retry was refused with its own notice');
+      await f4Press(p.ws);
+      await until(() => sent().length === 1, 'a later Retry wrote the report');
+      if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+      await p.drain();
+      retried = await look();
+    }
+    f4Out(`P ${variant}`, { build: process.env.FABLE4_BUILD, slotAtPress, codes: p.codes, settled, notes, drained, ...(retried && { retried }), life: f3Life(p.ws.seen.slice(from)) });
+    const end = retried ?? drained;
+    assert.deepEqual([end.sent.length, end.shown, end.queued], [1, 1, 0], 'writes, visible copies and queued reports at the end');
+  });
+}
+
+
+// C. Claude, a veto the scheduler cannot take back, in a new turn and in a running turn, then the owner's Retry twice.
+for (const place of ['a new turn', 'a running turn']) for (const cause of ['full queue', 'push change', 'owner Stop']) {
+  test(`SP-A6 correction 4 C Claude: a report vetoed in ${place} with ${cause}, then the owner's Retry twice`, async t => {
+    const claude = await retryGuardClaude(t), { state, fake, ws } = claude, running = place === 'a running turn';
+    if (running) {
+      send(ws, { type: 'send', text: 'Recount the shelf' });
+      await until(() => fake.writes.length === 2 && !state.cliDone, 'the parent turn is running');
+    }
+    const { fixture, texts, published } = claudeReportFixture(t, claude), limit = fixture.delivery.limits.reports;
+    const log = state.sendLog, authority = store.unboundAuthority;
+    let vetoed = false, intercepted = false;
+    store.unboundAuthority = function (...args) {
+      if (vetoed && !intercepted) {
+        intercepted = true;
+        if (cause === 'owner Stop') fixture.delivery.stop(state);
+        if (cause === 'full queue') fixture.delivery.limits.reports = 0;
+        if (cause === 'push change') {
+          const edge = fixture.graph.snapshot().edges[0];
+          fixture.graph.configurePush(edge.from, edge.to, edge.kind, { ...edge.push, errors: !edge.push.errors }, fixture.graph.snapshot().storeRevision);
+        }
+      }
+      return authority.apply(this, args);
+    };
+    state.sendLog = (level, message) => {
+      log(level, message);
+      if (vetoed || !message.startsWith(running ? 'Mid-turn inject:' : 'stdin:')) return;
+      vetoed = true; store.setCompanyMode('correction-stock', 'frozen', 2);
+    };
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    try { await fixture.flush(); } finally { state.sendLog = log; store.unboundAuthority = authority; fixture.delivery.limits.reports = limit; }
+    store.setCompanyMode('correction-stock', 'hub', 3);
+    const steps = [], step = async name => {
+      await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+      steps.push([name, texts().filter(f2Is).length, published(), fixture.delivery.stats().reports, f2Is(state.lastMessage?.text)]);
+    };
+    const finish = async () => { if (!state.cliDone) { fake.finish(); await until(() => state.cliDone, 'Claude done'); } };
+    await step('vetoed');
+    await finish();
+    for (let i = 0; i < 2; i++) { await fixture.flush(); await settle(40); await finish(); }
+    await step('scheduler flushes');
+    for (let i = 1; i <= 2; i++) {
+      const before = texts().filter(f2Is).length;
+      await f4Press(ws);
+      await until(() => texts().filter(f2Is).length === before + 1, "the owner's Retry wrote the report");
+      await finish(); await settle(40);
+      await step(`owner's Retry ${i}`);
+    }
+    f4Out(`C ${place}, ${cause}`, { build: process.env.FABLE4_BUILD, vetoed, intercepted, 'steps [name, written, shown, queued, slot]': steps });
+    assert.deepEqual([vetoed, intercepted, steps[1][3], steps[1][4]], [true, true, 0, true], 'precondition: Retry is the only owner');
+    assert.deepEqual(steps.slice(2).map(s => [s[1], s[2]]), [[1, 1], [2, 1]], 'writes and visible copies after each Retry');
+  });
+}
+
+
+// M. What must not change: an ordinary message that failed before its write was shown when it was sent.
+test("SP-A6 correction 4 M Codex: an ordinary message that failed before its write, then the owner's Retry twice", async t => {
+  const p = await f2Codex(t), mark = calls.length, from = p.ws.seen.length;
+  const copies = async () => { await p.snap(); return p.ws.seen.slice(from).filter(f => f.type === 'message' && f.message?.role === 'user' && f.message.content === 'Owner recount').length; };
+  const sent = () => calls.slice(mark).filter(c => c.method === 'turn/start' && c.input.input[0].text === 'Owner recount').length;
+  let refused = false;
+  atCodexFrame = name => { if (name === 'turn/start' && !refused) { refused = true; throw Error('Fixture transport failure'); } };
+  send(p.ws, { type: 'send', text: 'Owner recount', mode: 'edit' });
+  await until(() => p.ws.seen.slice(from).some(f => f.type === 'error'), 'the ordinary message failed');
+  const steps = [[sent(), await copies()]];
+  for (let i = 1; i <= 2; i++) {
+    await f4Press(p.ws);
+    await until(() => sent() === i, 'the Retry wrote it');
+    if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+    steps.push([sent(), await copies()]);
+  }
+  f4Out('M', { build: process.env.FABLE4_BUILD, steps });
+  assert.deepEqual(steps, [[0, 1], [1, 1], [2, 1]], 'writes and visible copies of the ordinary message');
+});
+
+
+// D. The realistic order behind the P rows: the owner's own message failed and left an error card with its Retry button, a child
+// report starts by itself, and the owner presses that button while the report is still being prepared.
+test("SP-A6 correction 4 D Codex: the owner's failed message, a report being started, then Retry on the old card", async t => {
+  const p = await f2Codex(t), mark = calls.length, from = p.ws.seen.length;
+  let refused = false;
+  atCodexFrame = name => { if (name === 'turn/start' && !refused) { refused = true; throw Error('Fixture transport failure'); } };
+  send(p.ws, { type: 'send', text: 'Owner recount', mode: 'edit' });
+  await until(() => p.ws.seen.slice(from).some(f => f.type === 'error'), 'the ordinary message failed');
+  atCodexFrame = undefined;
+  const slotAfterFailure = String(p.state.lastMessage?.text), held = await f2Hold(p);
+  const shownWhilePreparing = f3Life(p.ws.seen.slice(from));
+  await f4Press(p.ws);
+  await held.release(); await settle(80);
+  if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+  await p.drain();
+  const sent = calls.slice(mark).filter(c => c.method === 'turn/start' || c.method === 'turn/steer').map(c => `${c.method}: ${f2Is(c.input.input[0].text) ? 'report' : c.input.input[0].text}`);
+  f4Out('D', { build: process.env.FABLE4_BUILD, slotAfterFailure, shownWhilePreparing, sent, shown: (await p.snap()).shown });
+  assert.equal(sent.filter(text => text.endsWith('report')).length, 1, 'the report is written once');
+  assert.equal((await p.snap()).shown, 1, 'the report is shown once');
+});
+
+
+// C2. The cancellation the scheduler never takes back by design: one final graph read fails, here in a running Claude turn.
+for (const place of ['a new turn', 'a running turn']) {
+  test(`SP-A6 correction 4 C2 Claude: one graph read failing in ${place}, then the owner's Retry twice`, async t => {
+    const claude = await retryGuardClaude(t), { state, fake, ws } = claude, running = place === 'a running turn';
+    if (running) {
+      send(ws, { type: 'send', text: 'Recount the shelf' });
+      await until(() => fake.writes.length === 2 && !state.cliDone, 'the parent turn is running');
+    }
+    const { fixture, texts, published } = claudeReportFixture(t, claude), log = state.sendLog, snapshot = fixture.graph.snapshot;
+    let armed = false, failed = 0;
+    fixture.graph.snapshot = function (...args) { if (armed) { armed = false; failed++; throw Error('read failed once'); } return snapshot.apply(this, args); };
+    state.sendLog = (level, message) => { log(level, message); if (!failed && message.startsWith(running ? 'Mid-turn inject:' : 'stdin:')) armed = true; };
+    t.after(() => { state.sendLog = log; fixture.graph.snapshot = snapshot; });
+    const count = () => texts().filter(f2Is).length, steps = [];
+    const step = async name => { await request(ws, { type: 'getSessionControl' }, 'sessionControl'); steps.push([name, count(), published(), fixture.delivery.stats().reports, f2Is(state.lastMessage?.text)]); };
+    const finish = async () => { if (!state.cliDone) { fake.finish(); await until(() => state.cliDone, 'Claude done'); } };
+    fixture.delivery.observe(fixture.child, { type: 'done' });
+    await fixture.flush();
+    await finish();
+    for (let i = 0; i < 2; i++) { await fixture.flush(); await settle(40); await finish(); }
+    await step('scheduler flushes');
+    for (let i = 1; i <= 2; i++) {
+      const before = count();
+      await f4Press(ws);
+      await until(() => count() === before + 1, "the owner's Retry wrote the report");
+      await finish(); await settle(40);
+      await step(`owner's Retry ${i}`);
+    }
+    f4Out(`C2 ${place}`, { build: process.env.FABLE4_BUILD, failed, 'steps [name, written, shown, queued, slot]': steps });
+    assert.deepEqual([failed, steps.map(s => [s[1], s[2]])], [1, [[0, 0], [1, 1], [2, 1]]], 'writes and visible copies');
+  });
+}
+
+
+// Correction 4 (Codex review I2): a Retry of an unseen report that fails before its write shows nothing; the one that writes
+// shows the report. The first Retry is held in validation and then loses the provider.
+test('SP-A6 a failed Retry of an unseen Codex report shows nothing until a Retry writes it', async t => {
+  const p = await f2Codex(t), held = await f2Hold(p), limit = p.fixture.delivery.limits.reports;
+  p.fixture.delivery.limits.reports = 0;
+  const stopping = runtimeOf(p.state).stop();
+  await held.release(); await stopping;
+  p.fixture.delivery.limits.reports = limit;
+  const mark = calls.length, from = p.ws.seen.length;
+  const writes = () => calls.slice(mark).filter(f4Report).length;
+  const copies = async () => { await p.snap(); return f2Shown(p.ws.seen.slice(from)); };
+  assert.deepEqual([p.fixture.delivery.stats().reports, f2Is(p.state.lastMessage?.text), writes(), await copies()], [0, true, 0, 0], 'Retry is the only owner');
+  const retryGate = validateGate = deferred();
+  t.after(() => { validateGate = undefined; retryGate.resolve(); });
+  send(p.ws, { type: 'retry' });
+  await until(() => runtimeOf(p.state)?.busy && validateGate === undefined, 'the Retry is held at validation');
+  const steps = [[writes(), await copies()]];
+  assert.ok(p.ws.seen.slice(from).some(frame => frame.type === 'thinking_start'), 'the click starts the turn on the panel while the Retry is held');
+  runtimeOf(p.state).fail(Error('Fixture Retry exited before its write'));
+  retryGate.resolve();
+  await until(() => p.ws.seen.slice(from).some(frame => frame.type === 'providerNotice' && frame.error), 'the failed Retry settled');
+  steps.push([writes(), await copies()]);
+  send(p.ws, { type: 'retry' });
+  await until(() => writes() === 1, 'the second Retry wrote the report');
+  steps.push([writes(), await copies()]);
+  if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+  assert.deepEqual(steps, [[0, 0], [0, 0], [1, 1]], 'writes and shown copies while held, after the failure, after the write');
+});
+
+// SP-A6 A6-2 correction 5: the Retry rows of the second review (N1, N2, N7, N9) and the helpers they use.
+const f5Out = () => {};
+const f5Open = state => {
+  const stats = require(path.join(out, 'backend/sessionStats'));
+  return { request: !!stats.pendingRequestId(state), running: Object.values(stats.readSessionTotals([state.sessionId], [state])).map(total => total.running)[0] ?? false };
+};
+async function f5Left(p) {
+  const held = await f2Hold(p), limit = p.fixture.delivery.limits.reports;
+  p.fixture.delivery.limits.reports = 0;
+  const stopping = runtimeOf(p.state).stop();
+  await held.release(); await stopping;
+  p.fixture.delivery.limits.reports = limit;
+  const s = await p.snap();
+  assert.deepEqual([s.queued, s.retrySlot, s.written, s.shown], [0, true, 0, 0], 'precondition: only the Retry slot owns the report and nobody has seen it');
+}
+const f5Track = p => {
+  const mark = calls.length, from = p.ws.seen.length, steps = [], open = [];
+  const sent = () => calls.slice(mark).filter(f4Report).length;
+  return { from, steps, open, sent, methods: () => calls.slice(mark).filter(f4Report).map(call => call.method),
+    frames: () => p.ws.seen.slice(from),
+    async step(name) { const s = await p.snap(); steps.push([name, sent(), f2Shown(p.ws.seen.slice(from)), s.queued, s.retrySlot]); if (!runtimeOf(p.state)?.busy) open.push(f5Open(p.state).request); },
+    async retry() { const before = sent(); await f4Press(p.ws); await until(() => sent() === before + 1, "the owner's Retry wrote the report"); if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state)); } };
+};
+const f5Counts = steps => steps.map(step => [step[1], step[2]]);
+
+// N1. Decision 1: a Retry that fails before its write shows nothing and stays able to show it later. The suite's row fails it in
+// validation only; here also at the frame, where the input is already staged.
+for (const cause of ['provider loss in validation', 'owner Stop in validation', 'the app-server does not start', 'transport failure at the frame',
+  'veto at the frame', 'the provider refuses turn/start after the write']) {
+  test(`SP-A6 correction 5 N1 Codex: the first Retry of an unseen report fails (${cause}), then two more`, async t => {
+    const p = await f2Codex(t); await f5Left(p);
+    const track = f5Track(p), written = cause.endsWith('after the write') ? 1 : 0, runtime = runtimeOf(p.state);
+    await track.step('left to Retry');
+    if (cause.endsWith('in validation')) {
+      const gate = validateGate = deferred();
+      t.after(() => { validateGate = undefined; gate.resolve(); });
+      await f4Press(p.ws);
+      await until(() => runtimeOf(p.state)?.busy && validateGate === undefined, 'the Retry is held in validation');
+      await track.step('held');
+      if (cause.startsWith('provider loss')) runtimeOf(p.state).fail(Error('Fixture app-server exited'));
+      else { send(p.ws, { type: 'stop', requestId: randomUUID() }); await settle(30); }
+      gate.resolve();
+    } else {
+      let once = false;
+      const rpc = runtime.rpc;
+      if (cause.startsWith('the app-server')) runtime.rpc = { ...rpc, start: async () => { runtime.rpc = rpc; throw Error('Fixture app-server did not start'); } };
+      if (cause.startsWith('the provider refuses')) runtime.rpc = { ...rpc, request: async (method, input, before, after, on) => {
+        if (method !== 'turn/start' || once) return rpc.request(method, input, before, after, on);
+        once = true; before?.(); calls.push({ method, input }); after?.(); throw Error('Fixture turn/start refused');
+      } };
+      if (cause.endsWith('at the frame')) atCodexFrame = name => {
+        if (name !== 'turn/start' || once) return;
+        once = true;
+        if (cause.startsWith('veto')) store.setCompanyMode('correction-stock', 'frozen', 2); else throw Error('Fixture transport failure');
+      };
+      await f4Press(p.ws);
+    }
+    await until(() => !runtimeOf(p.state)?.busy && track.frames().some(f => f.type === 'done'), 'the failed Retry settled');
+    await settle(40); atCodexFrame = undefined;
+    if (cause.startsWith('veto')) store.setCompanyMode('correction-stock', 'hub', 3);
+    await track.step('failed Retry');
+    const failedLife = f3Life(track.frames()).filter(type => type === 'thinking_start' || type === 'done');
+    assert.ok(failedLife.includes('thinking_start') && failedLife.at(-1) === 'done', 'the click started the turn on the panel and the refusal ended it');
+    for (const press of [2, 3]) { await track.retry(); await track.step(`Retry ${press}`); }
+    f5Out(`N1 ${cause}`, { steps: track.steps, open: track.open, notes: f4Notes(track.frames()), life: f3Life(track.frames()) });
+    const expected = cause.endsWith('in validation') ? [[0, 0], [0, 0], [0, 0], [1, 1], [2, 1]] : [[0, 0], [written, written], [written + 1, 1], [written + 2, 1]];
+    assert.deepEqual(f5Counts(track.steps), expected, 'writes and shown copies after each step');
+    assert.ok(track.steps.every(step => step[3] === 0 && step[4]) && track.open.every(open => !open), 'one owner throughout, no statistics request left open');
+  });
+}
+
+// N2. What the panel shows between the click on Retry and the write. The usual way to get here: the app-server was lost while the
+// report was prepared, which leaves an error card; its Retry has to launch a new app-server first (held here).
+test('SP-A6 correction 5 N2 Codex: the error card of a lost app-server, its Retry while the new app-server launches', async t => {
+  const p = await f2Codex(t), held = await f2Hold(p), from = p.ws.seen.length;
+  runtimeOf(p.state).fail(Error('Fixture app-server exited'));
+  await held.release(); await settle(40);
+  const card = f3Life(p.ws.seen.slice(from)), click = p.ws.seen.length, gate = startGate = deferred();
+  t.after(() => { startGate = undefined; gate.resolve(); });
+  await f4Press(p.ws);
+  await until(() => startGate === undefined && runtimeOf(p.state)?.busy, 'the Retry waits for the new app-server');
+  await settle(60); await request(p.ws, { type: 'getSessionControl' }, 'sessionControl');
+  const waiting = p.ws.seen.length, whileWaiting = f3Life(p.ws.seen.slice(click, waiting)), other = [...new Set(p.ws.seen.slice(click, waiting).map(f => f.type))];
+  gate.resolve();
+  await until(() => calls.at(-1)?.method === 'turn/start' && f4Report(calls.at(-1)), 'the Retry wrote the report');
+  await settle(40);
+  if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+  f5Out('N2', { card, whileWaiting, other, afterWrite: f3Life(p.ws.seen.slice(waiting)) });
+  assert.ok(whileWaiting.includes('thinking_start'), 'the panel is told at the click that the Retry is running');
+});
+
+// N7. A Retry that names its target carries an admission. No Argus client sends one today; the protocol accepts it.
+for (const first of ['writes', 'fails at the frame']) {
+  test(`SP-A6 correction 5 N7 Codex: a Retry that names its target, the first ${first}`, async t => {
+    const p = await f2Codex(t); await f5Left(p);
+    const track = f5Track(p), press = () => send(p.ws, { type: 'retry', expectedSessionId: p.state.sessionId, expectedWorkspace: p.state.workspaceDir });
+    let once = first === 'writes';
+    atCodexFrame = name => { if (name === 'turn/start' && !once) { once = true; throw Error('Fixture transport failure'); } };
+    for (const i of [1, 2, 3]) {
+      press(); await settle(150);
+      if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+      await track.step(`Retry ${i}`);
+    }
+    atCodexFrame = undefined;
+    assert.equal(f2Count(track.frames(), 'thinking_start'), 3, 'each press starts the turn on the panel');
+    assert.deepEqual(f5Counts(track.steps), first === 'writes' ? [[1, 1], [2, 1], [3, 1]] : [[0, 0], [1, 1], [2, 1]], 'writes and shown copies');
+  });
+}
+
+test('SP-A6 correction 5 N9 Claude: a report written into a running turn and shown there, then the owner Retry twice', async t => {
+  const claude = await retryGuardClaude(t), { state, fake, ws } = claude;
+  send(ws, { type: 'send', text: 'Recount the shelf' });
+  await until(() => fake.writes.length === 2 && !state.cliDone, 'the parent turn is running');
+  const { fixture, texts, published } = claudeReportFixture(t, claude), steps = [];
+  const step = async name => { await request(ws, { type: 'getSessionControl' }, 'sessionControl'); steps.push([name, texts().filter(f2Is).length, published(), fixture.delivery.stats().reports, f2Is(state.lastMessage?.text)]); };
+  const finish = async () => { if (!state.cliDone) { fake.finish(); await until(() => state.cliDone, 'Claude done'); } await settle(40); };
+  fixture.delivery.observe(fixture.child, { type: 'done' }); await fixture.flush();
+  await step('delivered'); await finish();
+  for (const press of [1, 2]) { await f4Press(ws); await finish(); await step(`Retry ${press}`); }
+  f5Out('N9', { steps });
+  assert.deepEqual(f5Counts(steps), [[1, 1], [2, 1], [3, 1]], 'writes and shown copies');
+});
+
+// Codex review 5, I1: the original start's native write is accepted and published, its reply is held, and a Retry is pressed
+// in that interval. The Retry must not write the same report again (it waits for the start and then drops itself).
+for (const original of ['an automatic start', 'the first of two manual Retries']) {
+  test(`SP-A6 correction 5 I1 Codex: Retry pressed after the write and before the reply, ${original}`, async t => {
+    const p = await f2Codex(t);
+    if (original !== 'an automatic start') await f5Left(p);
+    const mark = calls.length, from = p.ws.seen.length, rpc = runtimeOf(p.state).rpc, request0 = rpc.request, reply = deferred();
+    let paused = false;
+    rpc.request = async function (method, input, ...args) {
+      const result = await request0.call(this, method, input, ...args);
+      if (!paused && f4Report({ method, input })) { paused = true; await reply.promise; }
+      return result;
+    };
+    t.after(() => { rpc.request = request0; reply.resolve(); });
+    const look = async () => { await p.snap(); return [calls.slice(mark).filter(f4Report).map(f => f.method), f2Shown(p.ws.seen.slice(from))]; };
+    let releasing;
+    if (original === 'an automatic start') { const held = await f2Hold(p); releasing = held.release(); }
+    else { await f4Press(p.ws); }
+    await until(() => paused, 'the report frame is written while its reply is held');
+    assert.deepEqual(await look(), [['turn/start'], 1], 'precondition: written and shown once');
+    await f4Press(p.ws);
+    reply.resolve();
+    if (releasing) await releasing;
+    await settle(200);
+    const actual = await look();
+    if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+    assert.deepEqual(actual, [['turn/start'], 1], 'one write and one copy while the original start owned the report');
+    assert.ok(p.ws.seen.slice(from).some(f => f.type === 'providerNotice' && f.error), 'the Retry was refused with its own notice');
+  });
+}
+
+// Correction 6: the pending start, not the slot, owns the written report.
+test('SP-A6 correction 6 a pending relay start does not make the saved report Retry obsolete', async t => {
+  const p = await f2Codex(t), held = await f2Hold(p);
+  await held.release();
+  assert.ok(f2Is(p.state.lastMessage?.text));
+  const saved = p.state.lastMessage;
+  await complete(runtimeOf(p.state));
+  store.setCompanyMode('correction-stock', 'legacy', 2);
+  const runtime = runtimeOf(p.state), rpc = runtime.rpc, reply = deferred();
+  const original = rpc.request, launchMode = rpc.launchMode;
+  rpc.launchMode = require(path.join(out, 'backend/providerVpn')).vpnMode('codex');
+  let paused = false, admitted = 0;
+  rpc.request = async function(method, input, ...args) {
+    const result = await original.call(this, method, input, ...args);
+    if (method === 'turn/start' && input.input?.[0]?.text === 'Fixture independent relay') {
+      paused = true; await reply.promise;
+    }
+    return result;
+  };
+  t.after(() => { rpc.request = original; rpc.launchMode = launchMode; reply.resolve(); });
+  const mark = calls.length;
+  const relaying = runtime.send({text:'Fixture independent relay', mode:'plan'}, {
+    valid: () => true, admitted: () => { admitted++; }, inboxOnly: true, nextTurnOnly: true,
+    relaySessionId: p.state.sessionId, operationKey: 'relay:review-fixture',
+    detached: { accepted: () => {}, terminal: () => {} },
+  });
+  await until(() => paused, 'distinct relay is awaiting its native reply');
+  assert.equal(admitted, 1);
+  assert.equal(p.state.lastMessage, saved);
+  const from = p.ws.seen.length;
+  await f4Press(p.ws);
+  reply.resolve();
+  await relaying; await settle(100); await p.snap();
+  const actual = { replay: calls.slice(mark).filter(f4Report).map(f => f.method), notes: f4Notes(p.ws.seen.slice(from)) };
+  if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state));
+  assert.deepEqual(actual, {replay:['turn/steer'],notes:[]}, 'the distinct relay did not own the previous report');
+});
+// Holds the provider's reply to the next report start: its frame is written and published, the start itself is still pending.
+function f6Reply(t, p) {
+  const runtime = runtimeOf(p.state), rpc = runtime.rpc, gate = deferred(), hold = { written: false, error: undefined, release: () => gate.resolve() };
+  runtime.rpc = { ...rpc, request: async (method, input, ...rest) => {
+    const result = await rpc.request(method, input, ...rest);
+    if (hold.written || !f4Report({ method, input })) return result;
+    hold.written = true; await gate.promise;
+    if (hold.error) throw hold.error;
+    return result;
+  } };
+  t.after(() => gate.resolve());
+  return hold;
+}
+const f6Fact = p => { p.fixture.delivery.observe(p.fixture.child, { type: 'thinking_start' }); p.fixture.delivery.observe(p.fixture.child, { type: 'done' }); };
+const f6Card = async p => { p.state.broadcast(JSON.stringify({ type: 'error', text: 'Older failure' })); await settle(20); };
+const f6Starts = ['an automatic start', "the first of two owner's Retries"];
+const f6Begin = (p, original) => { if (original === 'an automatic start') { f6Fact(p); return p.fixture.flush(); } send(p.ws, { type: 'retry' }); };
+const f6End = async p => { if (runtimeOf(p.state)?.busy) await complete(runtimeOf(p.state)); };
+
+// R2. The child reports the same fact twice: two reports, one text. The Retry belongs to the second one.
+for (const moment of ['before its write, the start succeeds', 'before its write, after a Stop that leaves it to Retry', 'after its write, before the reply']) {
+  test(`SP-A6 correction 6 R2: a second report with the same text, Retry pressed ${moment}`, async t => {
+    const p = await f2Codex(t), track = f5Track(p), limit = p.fixture.delivery.limits.reports;
+    f6Fact(p); await p.fixture.flush(); await settle(40); await f6End(p); await track.step('the first one delivered');
+    const first = p.state.lastMessage;
+    if (moment.startsWith('after')) {
+      const hold = f6Reply(t, p); f6Fact(p); const flushing = p.fixture.flush();
+      await until(() => hold.written, 'the second report is written'); await settle(20);
+      var same = p.state.lastMessage.text === first.text && p.state.lastMessage !== first;
+      await f4Press(p.ws); hold.release(); await flushing;
+    } else {
+      p.fixture.delivery.observe(p.fixture.child, { type: 'thinking_start' });
+      const held = await f2Hold(p);
+      var same = p.state.lastMessage.text === first.text && p.state.lastMessage !== first;
+      let stopping;
+      if (moment.includes('Stop')) { p.fixture.delivery.limits.reports = 0; stopping = runtimeOf(p.state).stop(); await settle(10); }
+      await f4Press(p.ws); await held.release(); await stopping; p.fixture.delivery.limits.reports = limit;
+    }
+    await settle(150); await f6End(p); await track.step('the second one settled');
+    await track.retry(); await track.step('one more Retry');
+    f5Out(`R2 ${moment}`, { same, steps: track.steps, methods: track.methods(), notes: f4Notes(track.frames()), open: track.open });
+    assert.equal(same, true, 'precondition: same text, another message');
+    assert.deepEqual(f5Counts(track.steps), [[1, 1], [2, 2], [3, 2]], 'writes and shown copies');
+  });
+}
+
+// R12. R11 with a real older card: an owner's message fails before its write, then a report starts. (A bare error broadcast after a finished
+// turn, as in f6Card, is swallowed by errorRetry.ts:123, so R1 and R11 say nothing about the card.) Also saves what each window shows.
+test('SP-A6 correction 6 R12: an older card, a report, Stop in the panel, then Retry on the card in a second window', async t => {
+  const p = await f2Codex(t); let refused = false;
+  atCodexFrame = name => { if (name === 'turn/start' && !refused) { refused = true; throw Error('Fixture transport failure'); } };
+  send(p.ws, { type: 'send', text: 'Owner recount', mode: 'edit' });
+  await until(() => p.ws.seen.some(f => f.type === 'error' && /Fixture transport failure/.test(f.text)), 'the message failed with a card'); await settle(60); atCodexFrame = undefined;
+  const other = await open({ client: 'browser', session: p.state.sessionId }, UI_ORIGIN); send(other, { type: 'webviewReady' }); await settle(150);
+  const shared = runtimeOf(p.state).rpc, request0 = shared.request, gate = deferred(); let written = false;
+  shared.request = async function (method, input, ...rest) {
+    const result = await request0.call(this, method, input, ...rest);
+    if (!written && f4Report({ method, input })) { written = true; await gate.promise; }
+    // The fixture ends an interrupted turn on the first runtime of the thread, which the failed message has closed: end it on the current one.
+    if (method === 'turn/interrupt') { const runtime = runtimeOf(p.state), id = runtime.activeTurnId; setImmediate(() => runtime.receive('turn/completed', { threadId: input.threadId, turn: { id, status: 'interrupted' } })); }
+    return result;
+  };
+  t.after(() => { shared.request = request0; gate.resolve(); });
+  const track = f5Track(p); f6Fact(p); const started = p.fixture.flush();
+  await until(() => written, 'the report frame is written'); await settle(40);
+  const at = other.seen.length;
+  send(p.ws, { type: 'stop', requestId: randomUUID() }); await settle(30);
+  send(other, { type: 'retry' }); await until(() => other.seen.slice(at).some(f => f.type === 'retry_clean'), 'the second window reached the server'); await settle(20);
+  gate.resolve(); await started; await settle(250); const running = !!runtimeOf(p.state)?.busy; await f6End(p); await track.step('settled');
+
+  await track.retry(); await track.step('Retry on the card once more');
+  f5Out('R12', { running, steps: track.steps, life: f3Life(track.frames()), notes: f4Notes(track.frames()), loaded: other.seen.filter(f => f.type === 'sessionLoaded').map(f => f.messages.map(m => m.role)) });
+  other.terminate();
+  assert.deepEqual(f5Counts(track.steps), [[2, 1], [3, 1]], 'writes and shown copies');
+});
+
+test('SP-A6 correction 7 R14: an approval notice clears the slot ahead of a waiting Retry', async t => {
+  const p = await f2Codex(t);
+  await f5Left(p);
+  const track = f5Track(p), hold = f6Reply(t, p);
+  await f4Press(p.ws);
+  await until(() => hold.written, 'the first Retry write is accepted with its reply held');
+  await track.step('first Retry written');
+
+  const mark = calls.length;
+  const pending = runtimeOf(p.state).startPending;
+  const saved = p.state.lastMessage;
+  assert.ok(pending && saved, 'the written report still owns the pending start and Retry slot');
+  const notice = p.fixture.delivery.deps.send(p.state, { type: 'send', text: 'Fixture approval notice', mode: 'edit' },
+    { automatic: true, approvalNotice: true, operationKey: 'approval:r14', valid: () => true, admitted() {} });
+  const noticeResult = notice.then(() => null, error => error);
+  await f4Press(p.ws);
+  assert.equal(runtimeOf(p.state).startPending, pending, 'both inputs wait on the first Retry');
+  assert.equal(p.state.lastMessage, saved);
+  hold.release();
+  assert.equal(await noticeResult, null, 'the approval notice steered successfully');
+
+  const refusals = () => track.frames().filter(frame =>
+    frame.type === 'providerNotice' && frame.error && frame.message === 'Automatic input is no longer current');
+  await until(() => refusals().length > 0 || track.sent() > 1, 'the waiting Retry was decided');
+  await f6End(p);
+  await track.step('notice and second Retry settled');
+  assert.deepEqual(f5Counts(track.steps), [[1, 1], [1, 1]], 'writes and shown copies');
+  assert.deepEqual(calls.slice(mark).filter(call => call.method.startsWith('turn/')).map(call => call.method), ['turn/steer']);
+  assert.equal(p.state.lastMessage, null, 'the approval notice cleared the slot');
+  assert.equal(refusals().length, 1, 'the obsolete Retry got its own refusal notice');
 });

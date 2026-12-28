@@ -69,6 +69,8 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
     if (hub && !approvalNotice) hub.gate.check('inject');
     const injectEffects = () => {
       s.lastMessage = reportRetryMessage(msg, { text, images, mode: msg.mode });
+      // Correction 4: a report consumed locally into a running turn is unseen until its user_inject is written.
+      if (local?.consume && s.lastMessage) unpublishedReportRetries.add(s.lastMessage);
       s.lastInputMode = msg.mode;
       // A question still open in this process blocks the CLI, so the message would never be
       // read. Writing instead of choosing is an answer of its own: decline the question and
@@ -133,6 +135,7 @@ export function handleSend(s: SessionState, msg: ClaudeSendMessage, beforeSubmit
     // waiting on this answer, so it must ring on completion. This branch returns before the
     // reset block below that normally clears the flag.
     s.autonomousTurn = false;
+    if (s.lastMessage) unpublishedReportRetries.delete(s.lastMessage);
     s.broadcast(JSON.stringify({ type: 'user_inject', text, images }));
     return;
   }

@@ -1,7 +1,7 @@
 import type { AgentGraph, GraphEdge, GraphNode, StoredGraph } from './agentGraph';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
-import { AdmissionCancelled } from './providers/types';
+import { AdmissionCancelled, StoppedBeforeTurnWrite } from './providers/types';
 import { trackReportRetry } from './providers/nativeInput';
 import { SuperInbox, type SuperNotice } from './superInbox';
 import type { SuperOwner } from './superOwnership';
@@ -126,6 +126,9 @@ export class AgentDelivery {
     this.localInFlight.delete(id);
   }
   stop(state: SessionState) {
+    // SP-A6 A6-2 correction 2: with the interlock on, an owner Stop settles this parent's reports in memory first, since
+    // session.ts logs a failed durable write and stops the runtime anyway. With it off a failed Stop is refused, so not.
+    if (hubInterlockEnabled()) for (const edge of this.graph.edges) if (edge.from === state.sessionId) this.dropReport(edge.id);
     if (state.sessionId && this.graph.nodes.some(n => n.id === state.sessionId)) this.store.setUserStopped(state.sessionId, true);
     for (const edge of this.graph.edges) if (edge.from === state.sessionId) this.dropReport(edge.id);
     this.schedule();
@@ -477,8 +480,12 @@ export class AgentDelivery {
         this.store.recordReverse(ids, selected.some(i => i.report.error) ? 'Child error report' : question ? 'Child question report' : 'Child turn report', question);
       }
     } catch (error) {
-      // A veto at the frame after local consumption (SP-A6): the report is a queue entry again, not a Retry candidate.
-      if (locallyConsumed && error instanceof HubWriteRefused && FRAME_VETOES.has(error.code)) this.requeueVetoed(selected, retireRetry);
+      // A veto at the frame after local consumption (SP-A6): the report is a queue entry again, not a Retry candidate. So
+      // after a runtime Stop before the write (SP-A6 A6-2), typed at its source; a validator's cancellation keeps A6-1's
+      // Retry owner, and a report that an owner Stop dropped stays dropped (requeueVetoed needs the consumed entry).
+      if (locallyConsumed && (error instanceof HubWriteRefused && FRAME_VETOES.has(error.code) || error instanceof StoppedBeforeTurnWrite)) {
+        this.requeueVetoed(selected, retireRetry);
+      }
       // No blind retry of an ambiguously submitted native input. A proven non-write still owes its facts, and those
       // received during the send: they go out together as a new operation, as they would with the switch off.
       if (operationKey && provenUnwritten(error)) this.keepUnwritten(selected, true);
@@ -521,9 +528,10 @@ export class AgentDelivery {
   // candidate is retired in the same synchronous step, so the report has one owner.
   private requeueVetoed(selected: { edge: GraphEdge; report: Report }[], retireRetry?: () => void) {
     if (this.reports.size + selected.length > this.limits.reports || !selected.every(({ edge, report }) =>
-      !this.reports.has(edge.id) && this.valid(edge, report))) return;
+      !this.reports.has(edge.id) && this.valid(edge, report))) return false;
     for (const { edge, report } of selected) this.reports.set(edge.id, report);
     retireRetry?.();
+    return true;
   }
   stats() { return { reports: this.reports.size, bytes: [...this.reports.values()].reduce((n, r) => n + 256 + Buffer.byteLength(r.question ?? ''), 0), timers: this.timer ? 1 : 0, active: this.busy.size }; }
   dispose() {
