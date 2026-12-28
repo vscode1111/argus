@@ -8,7 +8,7 @@ import { canonicalSessionId } from '../shared/sessionId';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
 import {
-  hasDurableHubAuthority, HubInterlockStore, type ApprovedSelection, type CompanyMode, type IdentityRecord, type JournalOwner, type JournalRecord, type ManagedNode, type NodeBinding, type TransitionKind,
+  hasDurableHubAuthority, HubInterlockStore, type ApprovedSelection, type CompanyMode, type IdentityRecord, type ImportAuthority, type ImportProof, type JournalOwner, type JournalRecord, type ManagedNode, type NodeBinding, type TransitionKind,
 } from './hubInterlockStore';
 
 // Argus-local half of the Hub-centric design (Revision 4, rows 2-13 and 24, decision 2).
@@ -360,7 +360,8 @@ export class HubInterlock {
     const plainEvidence = evidence.kind === 'none' && !this.store.lostState;
     if (!record) return this.store.recordFirst(sessionId, plainEvidence ? 'plain' : 'unknown', company);
     if (record.state === 'plain' && evidence.kind !== 'none') return this.store.reclassify(sessionId, record.version, 'unknown', company);
-    if (record.state === 'unknown' && plainEvidence && !record.hidden && !record.launchId) {
+    // A settled import whose prior scope was not recorded keeps its fence (`priorState`): no evidence makes it plain.
+    if (record.state === 'unknown' && plainEvidence && !record.hidden && !record.launchId && !record.priorState) {
       return this.store.reclassify(sessionId, record.version, 'plain');
     }
     return record;
@@ -373,9 +374,10 @@ export class HubInterlock {
    * committed owner release: the record is clean plain and its binding is retired, so the session is ordinary again
    * when its goals are live and unbound (the release is the owner's explicit return to local control); an aborted
    * release keeps the managed prior state and stays refused. Anything unreadable, ambiguous or changed is not ordinary.
-   * Until the import idle proof exists (slice A8-a) it is also false unless the pilot company is in hub mode: in frozen
-   * the Hub may already hold sessions Argus has not bound (supervisor decision 2026-12-27, Q1 (b)); revisit when A8-a
-   * lands. Read-only: it never retries a launch bind or writes an identity, so a memory-only quarantine is refused as is.
+   * It is also false unless the pilot company is in hub mode: in frozen the Hub may already hold sessions Argus has not
+   * bound (supervisor decision 2026-12-27, Q1 (b)). The import idle proof (slice A8-a) has landed; whether it allows
+   * relaxing this is the supervisor's revisit. Read-only: it never retries a launch bind or writes an identity, so a
+   * memory-only quarantine is refused as is.
    */
   ordinary(sessionId: string): boolean {
     const company = this.pilotCompany;
@@ -397,7 +399,7 @@ export class HubInterlock {
       }
       const record = snapshot.record;
       return !record || (record.state === 'plain' || record.state === 'unknown') && !record.hidden && !record.launchId
-        && !record.transitionId && record.bindingGeneration === undefined && record.priorState !== 'managed';
+        && !record.transitionId && record.bindingGeneration === undefined && record.priorState === undefined;
     } catch { return false; }
   }
   /** The caller's own managed node, or undefined: what a delegated action needs to prove, read from the identity record. */
@@ -418,9 +420,11 @@ export class HubInterlock {
    * SP-A6d: under legacy a visible unknown record with no launch, left by the pilot, a freeze, a lost store or an aborted
    * import, counts as untouched while every live scope of the session is in one company (any number of scopes), the record
    * names that company or none, and that company reads legacy now. One rule for the frame, the admission mark and Stop.
+   * A fenced record (A8-a: `priorState` kept on a settled import whose prior scope was not recorded) never counts: under
+   * legacy it gets the entry refusal before any local preparation.
    */
   private legacyLeftover(record: IdentityRecord, evidence: GraphEvidence): boolean {
-    return record.state === 'unknown' && !record.hidden && !record.launchId && evidence.kind === 'company'
+    return record.state === 'unknown' && !record.hidden && !record.launchId && !record.priorState && evidence.kind === 'company'
       && (!record.company || record.company === evidence.company) && this.companyIsLegacy(evidence);
   }
   // A launch is addressed by its launch key until its native session is bound, then by the
@@ -861,27 +865,49 @@ export class HubInterlock {
    * lost reply leaves the record pending; reconcile() later asks `decide(T, abort)`.
    */
   async requestTransition(identityKey: string, kind: Exclude<TransitionKind, 'launch'>, company: string, expectedGeneration?: number) {
+    return this.decideTransition(this.startTransition(identityKey, kind, company), expectedGeneration);
+  }
+  /** The synchronous compare-and-set: from here the pending identity refuses Argus input. */
+  startTransition(identityKey: string, kind: Exclude<TransitionKind, 'launch'>, company: string) {
     const transitionId = randomUUID();
-    const pending = this.store.beginTransition(identityKey, kind, transitionId, company);
+    return { identityKey, kind, company, transitionId, pending: this.store.beginTransition(identityKey, kind, transitionId, company) };
+  }
+  /** The owner import's compare-and-set: pending and its proof in one transaction, against the version the proof saw. */
+  startImport(identityKey: string, company: string, expectedVersion: number, proof: ImportProof, authority: ImportAuthority) {
+    const transitionId = randomUUID();
+    return { identityKey, kind: 'import' as const, company, transitionId,
+      pending: this.store.beginImport(identityKey, transitionId, company, expectedVersion, proof, authority) };
+  }
+  /** `authority`: an owner import's, required again when the Hub's reply is applied. */
+  async decideTransition(started: ReturnType<HubInterlock['startTransition']>, expectedGeneration?: number, authority?: ImportAuthority) {
+    const { identityKey, kind, company, transitionId, pending } = started;
+    // An owner import (A8-a): the same last check as reconcile before the Hub is asked. A loss, an owner exit or another
+    // ledger recorded after the compare-and-set (through another handle or another process) never reaches the Hub.
+    if (authority) this.store.checkImportBeforeHub(identityKey, transitionId, company, authority);
     let decision: HubDecision;
     try { decision = await this.hub.decide(transitionId, 'commit', expectedGeneration, { company, identityKey, kind }); } catch { return pending; }
-    return this.applyDecision(identityKey, transitionId, decision);
+    return this.applyDecision(identityKey, transitionId, decision, authority && { company, authority });
   }
-  async reconcile(identityKey: string): Promise<IdentityRecord> {
-    const record = this.store.identity(identityKey);
+  /** `bound`: an owner import's retry, bound to the pending transition it proved and the authority it was read under. */
+  async reconcile(identityKey: string, bound?: { transitionId: string; company: string; authority: ImportAuthority }): Promise<IdentityRecord> {
+    // The last check before the Hub is asked: nothing written since the proof may have changed the authority or the row.
+    // The request is built from the record that check read, never from a second read.
+    const record = bound ? this.store.checkImportBeforeHub(identityKey, bound.transitionId, bound.company, bound.authority)
+      : this.store.identity(identityKey);
     if (record?.state !== 'pending' || !record.transitionId) throw Error('hub_transition_not_pending');
     let decision: HubDecision;
     // An inspection that finds nothing is never an abort; only decide() resolves (design "Transition decisions").
     try { decision = await this.hub.decide(record.transitionId, 'abort', undefined,
       { company: record.company!, identityKey, kind: record.transitionKind! }); } catch { return record; }
     // The store settles the launch and its bound session together, in one transaction.
-    return this.applyDecision(identityKey, record.transitionId, decision);
+    return this.applyDecision(identityKey, record.transitionId, decision, bound && { company: bound.company, authority: bound.authority });
   }
-  private applyDecision(identityKey: string, transitionId: string, decision: HubDecision): IdentityRecord {
+  private applyDecision(identityKey: string, transitionId: string, decision: HubDecision,
+    importAuthority?: { company: string; authority: ImportAuthority }): IdentityRecord {
     if (decision.transitionId !== transitionId || !['commit', 'abort'].includes(decision.decision)) throw Error('hub_transition_mismatch');
     const binding = decision.decision === 'commit' && decision.bindingGeneration !== undefined
       ? { bindingGeneration: decision.bindingGeneration, selection: decision.selection, mode: decision.mode, node: decision.node } : undefined;
-    return this.store.resolveTransition(identityKey, transitionId, decision.decision, binding);
+    return this.store.resolveTransition(identityKey, transitionId, decision.decision, binding, importAuthority);
   }
 }
 

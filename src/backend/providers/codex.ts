@@ -239,7 +239,8 @@ function sameSelection(a: ProviderSelection, b: ProviderSelection): boolean {
 }
 
 const CONFIGURATION_HISTORY_LIMIT = 64;
-const settlementReads = new Set<string>();
+/** Sessions under an idle read, with the code a send meeting the read is refused with. */
+const settlementReads = new Map<string, string>();
 
 export class CodexSession implements AgentSession {
   private threadId?: string;
@@ -339,32 +340,47 @@ export class CodexSession implements AgentSession {
   }
 
   async withSettlementIdleProof<T>(session: string, settle: (verify: () => void) => T): Promise<T> {
-    if (settlementReads.has(session)) throw Error('detached_settle_target_busy');
-    settlementReads.add(session);
+    return this.withIdleProof(session, settle, { busy: 'detached_settle_target_busy', unproven: 'detached_settle_target_unproven' });
+  }
+
+  /**
+   * Runs `act` only after an exact-thread `idle` read of this attached runtime. `act` must call
+   * `verify` again at its compare-and-set; a busy or changed runtime throws `codes.busy` and any
+   * unprovable state throws `codes.unproven`.
+   */
+  async withIdleProof<T>(session: string, act: (verify: () => void) => T, codes: { busy: string; unproven: string }): Promise<T> {
+    if (settlementReads.has(session)) throw Error(codes.busy);
+    settlementReads.set(session, codes.busy);
     const revision = this.threadActivityRevision;
     const workspace = physicalWorkspaceIdentity(this.state.workspaceDir);
     const deadline = performance.now() + 5000;
     const verify = () => {
-      if (this.busy || this.startPending || this.stopping || this.observedThreadBusy) throw Error('detached_settle_target_busy');
+      if (this.busy || this.startPending || this.stopping || this.observedThreadBusy) throw Error(codes.busy);
       if (!workspace || physicalWorkspaceIdentity(this.state.workspaceDir) !== workspace || this.state.sessionId !== session
         || this.state.runtime !== this || this.liveRelayThread !== session || this.threadActivityRevision !== revision
-        || performance.now() >= deadline) throw Error('detached_settle_target_unproven');
+        || performance.now() >= deadline) throw Error(codes.unproven);
     };
     try {
       verify();
       const id = nativeId(session);
       let result: JsonObject;
-      try { result = await this.rpc.request('thread/read', { threadId: id, includeTurns: false }); }
-      catch { throw Error('detached_settle_target_unproven'); }
+      // Bounded by the proof deadline, not the 30-second request timeout: the fence and the caller are released on time.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error(codes.unproven)), Math.max(0, deadline - performance.now()));
+      });
+      try { result = await Promise.race([this.rpc.request('thread/read', { threadId: id, includeTurns: false }), expired]); }
+      catch { throw Error(codes.unproven); }
+      finally { clearTimeout(timer); }
       verify();
       const thread = object(result.thread);
       if (thread.id !== id || typeof thread.cwd !== 'string' || physicalWorkspaceIdentity(thread.cwd) !== workspace) {
-        throw Error('detached_settle_target_unproven');
+        throw Error(codes.unproven);
       }
       const status = object(thread.status).type;
-      if (status === 'active') throw Error('detached_settle_target_busy');
-      if (status !== 'idle') throw Error('detached_settle_target_unproven');
-      return settle(verify);
+      if (status === 'active') throw Error(codes.busy);
+      if (status !== 'idle') throw Error(codes.unproven);
+      return act(verify);
     } finally { settlementReads.delete(session); }
   }
 
@@ -722,7 +738,8 @@ export class CodexSession implements AgentSession {
   }
 
   private checkSettlementFence(): void {
-    if (this.state.sessionId && settlementReads.has(this.state.sessionId)) throw Error('detached_settle_target_busy');
+    const code = this.state.sessionId ? settlementReads.get(this.state.sessionId) : undefined;
+    if (code) throw Error(code);
   }
 
   private announceInput(input: TurnInput) {

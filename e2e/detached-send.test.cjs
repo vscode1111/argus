@@ -937,10 +937,31 @@ test('S3a cutover owner commands freeze, import, activate, report release blocke
   assert.equal((await send('hub')).code, 'hub_pilot_bindings_incomplete');
   assert.equal((await send('import', { sessionId: work.sessionId, bindingGeneration: 41 })).code, 'hub_binding_changed');
   pilot.enterHubPilot();
+  // Negative control: without an idle answer from the attached runtime, the import is refused and nothing becomes pending.
+  const refused = await send('import', { sessionId: work.sessionId, bindingGeneration: work.bindingGeneration });
+  assert.equal(refused.code, 'hub_import_idle_unproven');
+  assert.equal(store.identity(work.sessionId)?.state === 'pending', false);
+  fs.writeFileSync(marker(server, 'import-idle'), '');
+  // A switch into the idle work session from another entry of its workspace, held at its history read, owns the
+  // workspace queue that a following send would wait in: the import is refused through the real ordered handler.
+  // (A send released into the frozen company would be vetoed and retire the plain runtime, so none is queued here.)
+  fs.writeFileSync(marker(server, 'approval-history'), JSON.stringify({ delayed: work.sessionId, [work.sessionId]: { initial: [] } }));
+  fs.writeFileSync(marker(server, 'history-initial-hold'), '');
+  const switching = await server.connect();
+  switching.send({ type: 'resumeSession', id: work.sessionId, selectionRequestId: 'queued-switch' });
+  await until(() => fs.existsSync(marker(server, 'history-initial-ready')));
+  const queued = await send('import', { sessionId: work.sessionId, bindingGeneration: work.bindingGeneration });
+  assert.equal(queued.code, 'hub_import_target_busy');
+  assert.equal(store.identity(work.sessionId)?.state === 'pending', false);
+  fs.unlinkSync(marker(server, 'history-initial-hold'));
+  await switching.wait(frame => frame.type === 'sessionLoaded' && frame.selectionRequestId === 'queued-switch');
+  fs.rmSync(marker(server, 'approval-history'), { force: true });
   for (const binding of bindings) {
-    const reply = await send('import', { sessionId: binding.sessionId, bindingGeneration: binding.bindingGeneration });
-    assert.equal(reply.identity?.state, 'managed', reply.code);
+    const reply = await send('import', { sessionId: binding.sessionId, bindingGeneration: binding.bindingGeneration,
+      ...(binding.sessionId.startsWith('claude:') && { acknowledgeLocalIdle: true }) });
+    assert.equal(reply.identity?.state, 'managed', `${binding.node.role}: ${reply.code}`);
   }
+  fs.rmSync(marker(server, 'import-idle'), { force: true });
   await ready('hub', 'hub', 2);
   assert.equal((await send('release', { sessionId: work.sessionId })).code, 'hub_company_transition_invalid');
   const reviewBinding = bindings.find(binding => binding.node.role === 'review');
@@ -1029,10 +1050,15 @@ async function cutoverFixture(t, options = {}) {
   async function prepare() {
     await success('freeze');
     await hubMode('on', 'pilot');
-    for (const item of bindings) {
-      const result = await success('import', item.sessionId, String(item.bindingGeneration));
-      assert.equal(result.identity.state, 'managed');
-    }
+    // The attached fake app-server answers the exact-thread idle read only while this marker exists.
+    fs.writeFileSync(path.join(server.dir, 'detached-import-idle'), '');
+    try {
+      for (const item of bindings) {
+        const result = await success('import', item.sessionId, String(item.bindingGeneration),
+          ...(item.sessionId.startsWith('claude:') ? ['--acknowledge-local-idle'] : []));
+        assert.equal(result.identity.state, 'managed');
+      }
+    } finally { fs.rmSync(path.join(server.dir, 'detached-import-idle'), { force: true }); }
   }
   return { ...pilot, op, success, prepare, hubMode, team, work, reviewBinding: review, superBinding: view.super };
 }
@@ -1144,6 +1170,8 @@ test('R3 graph window freezes released Claude and Codex while another company st
       goal: 'ordinary-stock', createdAt: 1, updatedAt: 1 };
     graph.prepare('INSERT INTO graph_nodes VALUES (?,?)').run(node.id, JSON.stringify(node));
   } finally { graph.close(); }
+  // The Claude super keeps an idle process after its turn; the local proof needs it stopped first.
+  assert.equal((await pilot.request(parent, { type: 'stop' })).type, 'sessionStopAccepted');
   await pilot.prepare();
   await pilot.success('hub');
   await pilot.success('freeze');
@@ -1218,6 +1246,12 @@ test('S3a R1-1 and R1-6: two complete pilot windows preserve receipts on unchang
     parent = await server.connect(server.dir, owner);
     parent.send({ type: 'send', mode: 'edit', text: 'Check resumed inventory' });
     await parent.wait(frame => frame.type === 'done', 5000);
+    // A restart leaves the workers cold; the next window imports them only once they are attached again.
+    for (const binding of [work, reviewBinding]) {
+      const attached = await server.connect(binding.node.workspace, binding.sessionId);
+      attached.send({ type: 'send', mode: 'edit', text: `Attach ${binding.node.role} runtime after window ${cycle}` });
+      await attached.wait(frame => frame.type === 'done', 5000);
+    }
     await until(() => server.spawns.some(frame => frame.type === 'identity' && frame.id === owner));
     const caller = server.spawns.find(frame => frame.type === 'identity' && frame.id === owner);
     controllerEnv = { ...controllerEnv, ARGUS_AGENT_TOKEN: caller.agentToken };
@@ -3447,7 +3481,8 @@ test('A3 queues behind a busy streaming turn and dispatches FIFO with exact repl
 
 function queueState(server, operation) {
   const { DatabaseSync } = require('node:sqlite');
-  const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'), { readOnly: true });
+  // The daemon may hold the write lock right after a native write: wait up to 5 seconds on SQLITE_BUSY.
+  const db = new DatabaseSync(path.join(server.dir, 'graph.sqlite.detached.sqlite'), { readOnly: true, timeout: 5000 });
   try { return db.prepare('SELECT state, text IS NULL AS erased, evidence, seq FROM detached_idle WHERE operation=?').get(operation); }
   finally { db.close(); }
 }

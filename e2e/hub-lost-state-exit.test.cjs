@@ -426,18 +426,6 @@ test('SP-F4 the production default of the Hub proof refuses when the configured 
   assert.equal(store.companyMode(COMPANY).mode, 'frozen');
 });
 
-test('SP-F4 an import on an exited lost store starts from unknown, so an aborted import leaves no plain record', async t => {
-  t.after(() => installHubInterlockForTest(undefined));
-  const store = bareLost();
-  assert.equal((await operatorFor(store)()).ok, true);
-  const start = operatorModule.importStart(store, 'codex:import-member');
-  assert.deepEqual([start.state, start.company], ['unknown', COMPANY]);
-  store.beginTransition('codex:import-member', 'import', 'import-aborted', COMPANY);
-  assert.equal(store.resolveTransition('codex:import-member', 'import-aborted', 'abort').state, 'unknown');
-  // A store that was never lost keeps the plain start.
-  assert.equal(operatorModule.importStart(new HubInterlockStore(next()), 'codex:import-member').state, 'plain');
-});
-
 // SP-A6d with SP-F4c (backlog 2026-12-28): a member routed during the pilot, a freeze or a lost store keeps a visible
 // `unknown` record. Under `legacy` it takes the local path like an untouched member, while the company still reads
 // `legacy` at the frame. Hub mode, the freeze and records bound to a launch keep their checks.
@@ -469,9 +457,11 @@ test('SP-A6d an import aborted on a lost store, then legacy: the member takes th
   t.after(() => installHubInterlockForTest(undefined));
   const store = bareLost();
   assert.equal((await operatorFor(store)()).ok, true);
-  operatorModule.importStart(store, 'codex:import-member');
-  store.beginTransition('codex:import-member', 'import', 'import-aborted', COMPANY);
-  assert.equal(store.resolveTransition('codex:import-member', 'import-aborted', 'abort').state, 'unknown');
+  // A8-a: the owner import writes the first record (unknown for the company on a lost store) and its prior scope in beginImport.
+  const { authority } = store.importSnapshot('codex:import-member', COMPANY);
+  store.beginImport('codex:import-member', 'import-aborted', COMPANY, 0, 'codex-thread-idle', authority);
+  const aborted = store.resolveTransition('codex:import-member', 'import-aborted', 'abort');
+  assert.deepEqual([aborted.state, aborted.company, aborted.priorState], ['unknown', COMPANY, undefined]);
   assert.equal((await owner({ projection: HUB.shadow })('legacy')).ok, true);
   const successor = new HubInterlock({ store: new HubInterlockStore(store.file), evidenceOf: member, pilotCompany: COMPANY });
   assert.equal(send(successor, 'codex:import-member', 'owner-ui'), 'local:clear', 'the member of the aborted import');

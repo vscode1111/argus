@@ -1,10 +1,10 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { agentGraphPath, agentGraphService } from './agentGraphRequests';
-import { listAgentStates } from './channel';
+import { broadcastToAllChannels, listAgentStates } from './channel';
 import { detachedReceipts } from './detachedOwner';
 import { graphEvidence, hubInterlock, hubInterlockEnabled, hubPilotService } from './hubInterlock';
 import { hubShadowEnabled } from './hubShadowSwitch';
-import { OWNER_LOST, type HubInterlockStore } from './hubInterlockStore';
+import { OWNER_LOST, sameImportAuthority, type HubInterlockStore, type ImportProof } from './hubInterlockStore';
 import type { ProjectedBinding } from './hubService';
 import type { SessionState } from './sessionState';
 import { admissionsInFlight, fenceGraph, graphDraining, resumeGraph } from './graphDrain';
@@ -13,6 +13,8 @@ import { pendingGraphDelivery, resumeGraphDelivery, scheduledRetry } from './age
 import { dirname, join } from 'node:path';
 import { CONFIG_PATH, hubDiagnostics, refreshHubVaultProof } from './config';
 import { CodexSession } from './providers/codex';
+import { hasPendingWorkspaceInput } from './agentPendingInputs';
+import { claudeBlockingProcesses, claudeProviderIdle } from './claudeIdleEvidence';
 
 const company = 'scub111g';
 const keyPattern = /^[0-9a-f]{64}$/;
@@ -72,6 +74,44 @@ async function projectedBindings(requirePilot = false): Promise<ProjectedBinding
       && binding.node.parent === supervisor.node.nodeKey))];
 }
 
+/**
+ * The one attached Codex runtime of a session, running its thread and idle as far as this daemon can see. A send
+ * queued anywhere in the workspace counts: a pending session switch can still carry it to this target.
+ */
+function importTarget(session: string): CodexSession {
+  const targets = listAgentStates().filter(state => state.sessionId === session);
+  if (!targets.length) throw Error('hub_import_target_cold');
+  if (targets.some(state => targetBusy(state) || hasPendingWorkspaceInput(state.workspaceDir))) throw Error('hub_import_target_busy');
+  const runtime = targets[0].runtime;
+  if (targets.length !== 1 || !(runtime instanceof CodexSession) || runtime.liveRelayThread !== session) throw Error('hub_import_target_cold');
+  return runtime;
+}
+
+/**
+ * Provider facts on the one attached state: every process spawned for it has closed and its last turn ended with a
+ * recorded result. Stop, errors and detaches set `cliDone` too, so the display flags are not the proof.
+ */
+function claudeLocalProof(session: string): void {
+  const targets = listAgentStates().filter(state => state.sessionId === session);
+  const [state] = targets;
+  if (targets.length !== 1 || state.currentProc || !claudeProviderIdle(state, session) || targetBusy(state)
+    || hasPendingWorkspaceInput(state.workspaceDir)) {
+    // The cause can be a process on another panel: name each open process that keeps the session unproven. A deployed
+    // daemon runs with its output discarded, so the line also goes to the Debug Log of every open panel.
+    for (const each of claudeBlockingProcesses(session)) {
+      const line = `[hub-pilot] Claude import of ${session} refused while process ${each.pid ?? 'unknown'} is open (${each.attached ? 'attached' : 'detached'}, workspace ${each.workspace ?? 'unknown'}): ${each.sessions.length ? `sessions ${each.sessions.join(', ')}` : 'no session learned'}`;
+      console.warn(line);
+      broadcastToAllChannels(JSON.stringify({ type: 'log', level: 'warn', text: line, timestamp: new Date().toISOString() }));
+    }
+    throw Error('hub_import_provider_unproven');
+  }
+}
+
+function targetBusy(state: ReturnType<typeof listAgentStates>[number]): boolean {
+  return !!(state.pendingInputs || state.runtime?.active || state.currentProc && !state.cliDone || state.stopping || state.interaction
+    || scheduledRetry(state) || state.pendingBgTasks.size || state.pendingFollowUp || state.pendingFollowUpScheduled);
+}
+
 function hubPilotProjection(): Promise<unknown> {
   const hub = hubPilotService();
   return hub ? hub.pilotProjection() : Promise.reject(Error('hub_unavailable'));
@@ -101,11 +141,6 @@ async function requireHubShadow(projection: () => Promise<unknown>): Promise<{ c
   }
   return { code: 'hub_shadow_required', hubReply: 'pilot' };
 }
-/** The record an import starts from. After a loss an unrecorded session may have been managed, so it starts unknown. */
-export function importStart(store: HubInterlockStore, id: string) {
-  return store.identity(id) ?? (store.lostState ? store.recordFirst(id, 'unknown', company) : store.recordFirst(id, 'plain'));
-}
-
 export function createHubPilotOperator(deps: { states?: () => SessionState[]; projection?: () => Promise<unknown> } = {}) {
   let mutating = false;
   return async (raw: string) => {
@@ -119,6 +154,9 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
       return fail('hub_pilot_owner_required');
     }
     const { action, sessionId, bindingGeneration } = request;
+    // The acknowledgement belongs to a Claude import only; checked before any action can run.
+    if (request.acknowledgeLocalIdle !== undefined && (action !== 'import' || request.acknowledgeLocalIdle !== true
+      || typeof sessionId !== 'string' || !sessionId.startsWith('claude:'))) return fail('hub_pilot_invalid_request');
     if (action === 'vault-proof') {
       return { ok: true, pid: process.pid, hubVaultLib: await refreshHubVaultProof() };
     }
@@ -144,9 +182,9 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
     }
     if (action !== 'status' && action !== 'freeze' && action !== 'hub' && action !== 'legacy'
       && action !== 'import' && action !== 'release' && action !== 'settle-detached' && action !== 'settle-journal'
-      && action !== 'exit-lost-state')
+      && action !== 'exit-lost-state' && action !== 'settle-import')
       return fail('hub_pilot_invalid_request');
-    if ((action === 'import' || action === 'release')
+    if ((action === 'import' || action === 'release' || action === 'settle-import')
       && (typeof sessionId !== 'string' || !/^(codex|claude):[\w-]{1,128}$/.test(sessionId))) return fail('hub_pilot_invalid_request');
     if (action === 'import' && (!Number.isSafeInteger(bindingGeneration) || (bindingGeneration as number) < 1)) {
       return fail('hub_pilot_invalid_request');
@@ -170,11 +208,7 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           const evidence = graphEvidence(session);
           if (evidence.kind !== 'company' || evidence.company !== company) throw Error('detached_settle_target_unproven');
           const targets = listAgentStates().filter(state => state.sessionId === session);
-          if (targets.some(state => state.pendingInputs || state.runtime?.active
-            || state.currentProc && !state.cliDone || state.stopping || state.interaction || scheduledRetry(state)
-            || state.pendingBgTasks.size || state.pendingFollowUp || state.pendingFollowUpScheduled)) {
-            throw Error('detached_settle_target_busy');
-          }
+          if (targets.some(targetBusy)) throw Error('detached_settle_target_busy');
           const runtime = targets[0]?.runtime;
           if (targets.length !== 1 || !(runtime instanceof CodexSession)) throw Error('detached_settle_target_unproven');
           return runtime;
@@ -201,7 +235,10 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
         if (typeof quote !== 'string' || !quote.trim()) return fail('detached_settle_quote_required');
         if (/["\p{Cc}]/u.test(quote)) return fail('detached_settle_quote_invalid');
         if (!calendarDate(quoteDate)) return fail('detached_settle_bad_date');
-        // A recorded exit is answered first: the ordinary commands are the way on (the store checks it again).
+        // A recorded exit is answered first (the store checks it again). After it the ordinary commands apply, with one
+        // gap: `import` needs an idle proof made in this daemon, and a session sent anything while the store was lost
+        // holds an `unknown` record that refuses its turns while frozen and, in legacy, at the frame (SP-A6d). Its import
+        // cannot succeed until that is resolved; the runbook gives the recovery order (Hub to shadow first).
         if (store.lostStateExited(company)) return fail('hub_lost_state_already_exited');
         const states = deps.states ?? listAgentStates;
         let live = localWork(states());
@@ -240,6 +277,26 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
         store.setCompanyMode(company, 'frozen', current.generation + 1, randomUUID(), current.generation);
       } else {
         if (current.mode !== 'frozen') return fail('hub_company_transition_invalid');
+        if (action === 'settle-import') {
+          // A pending import that no fresh idle proof can finish (A8-a merge fix 4): after a daemon start no target has
+          // a thread until a turn ends, and a pending identity refuses every input. The owner returns it to its prior
+          // state. Nothing becomes managed, so no proof is needed; the Hub must answer with its own `pilot_mode_off`,
+          // which ends its import locks (the same proof as exit-lost-state legacy). Every other answer refuses.
+          const { quote, quoteDate } = request;
+          if (typeof quote !== 'string' || !quote.trim()) return fail('detached_settle_quote_required');
+          if (/["\p{Cc}]/u.test(quote)) return fail('detached_settle_quote_invalid');
+          if (!calendarDate(quoteDate)) return fail('detached_settle_bad_date');
+          const id = sessionId as string;
+          // The authority read refuses with its cause (another ledger, a loss with no exit) before the Hub is asked.
+          const snapshot = store.importSnapshot(id, company);
+          const pending = snapshot.record;
+          if (pending?.state !== 'pending' || pending.transitionKind !== 'import' || pending.company !== company) return fail('hub_import_not_pending');
+          const refused = await requireHubShadow(deps.projection ?? hubPilotProjection);
+          if (refused) return fail(refused.code, { hubReply: refused.hubReply, status: status(store) });
+          // The store settles only this pending record under the authority read above, after the lookup.
+          const settlement = store.ownerSettleImport(id, company, pending.transitionId!, pending.version, snapshot.authority, quote, quoteDate);
+          return { ok: true, settlement, status: status(store) };
+        }
         if (action === 'import') {
           const id = sessionId as string;
           const binding = (await projectedBindings()).find(each => each.sessionId === id);
@@ -247,14 +304,63 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           if (!binding || binding.bindingGeneration !== bindingGeneration || evidence.kind !== 'company' || evidence.company !== company) {
             return fail('hub_binding_changed');
           }
-          const identity = importStart(store, id);
-          if (identity.company && identity.company !== company || identity.hidden || identity.launchId) return fail('hub_binding_changed');
-          if (identity.state === 'managed' && identity.bindingGeneration === bindingGeneration && store.managedNode(id)) {
+          // Nothing is recorded before the proof: a refused import leaves an absent identity absent. Every identity write
+          // of the import (proof, backfill, the Hub's reply) requires the authority this read was made under.
+          const snapshot = store.importSnapshot(id, company);
+          const identity = snapshot.record;
+          if (identity && (identity.company && identity.company !== company || identity.hidden || identity.launchId)) return fail('hub_binding_changed');
+          if (identity?.state === 'managed' && identity.bindingGeneration === bindingGeneration && store.managedNode(id)) {
             return { ok: true, identity, status: status(store) };
           }
-          const result = identity.state === 'pending' && identity.transitionKind === 'import'
-            ? await hubInterlock().reconcile(id)
-            : await hubInterlock().requestTransition(id, 'import', company, binding.bindingGeneration);
+          // Positive proof first. `commit` runs in the same synchronous step as the last checks, which repeat the
+          // graph evidence; the store compares the identity version the proof was taken against.
+          const prove = async <T>(commit: (proof: ImportProof) => T): Promise<T> => {
+            const recheck = () => {
+              const now = graphEvidence(id);
+              if (now.kind !== 'company' || now.company !== company) throw Error('hub_binding_changed');
+            };
+            if (!id.startsWith('codex:')) {
+              // Claude has no provider read: the Claude super only, the owner's acknowledgement and the provider facts.
+              if (request.acknowledgeLocalIdle !== true || binding.node.role !== 'super' || binding.selection.providerId !== 'claude') {
+                throw Error('hub_import_provider_unproven');
+              }
+              claudeLocalProof(id);
+              recheck();
+              return commit('local-idle');
+            }
+            const target = importTarget(id);
+            return target.withIdleProof(id, verify => {
+              if (importTarget(id) !== target) throw Error('hub_import_idle_unproven');
+              recheck();
+              verify();
+              return commit('codex-thread-idle');
+            }, { busy: 'hub_import_target_busy', unproven: 'hub_import_idle_unproven' });
+          };
+          // A refusal once the pending identity exists names it: `status` lists it, and the Hub may hold its decision.
+          const naming = async <T>(step: () => Promise<T>): Promise<T> => {
+            try { return await step(); } catch (error) {
+              const details = (error as { details?: object }).details;
+              // A status that cannot be read (the ledger gone from its path) leaves the refusal as it is.
+              let named: ReturnType<typeof status> | undefined;
+              try { named = status(store); } catch { /* the refusal names the cause */ }
+              throw Object.assign(error as object, { details: { ...details, ...(named && { status: named }) } });
+            }
+          };
+          let result;
+          if (identity?.state === 'pending' && identity.transitionKind === 'import') {
+            // A pending import from a build without proofs is proven before reconciliation can receive a prior commit.
+            // A recorded proof counts only under the authority it was taken under: after a loss, an owner exit or a
+            // restart on another store the session is proved idle again (supervisor decision 2026-12-28).
+            const pendingId = identity.transitionId!;
+            const recorded = store.importProof(id, pendingId);
+            if (!recorded?.authority || !sameImportAuthority(recorded.authority, snapshot.authority)) {
+              await prove(proof => store.recordImportProof(id, pendingId, identity.version, proof, company, snapshot.authority));
+            }
+            result = await naming(() => hubInterlock().reconcile(id, { transitionId: pendingId, company, authority: snapshot.authority }));
+          } else {
+            const started = await prove(proof => hubInterlock().startImport(id, company, identity?.version ?? 0, proof, snapshot.authority));
+            result = await naming(() => hubInterlock().decideTransition(started, binding.bindingGeneration, snapshot.authority));
+          }
           return { ok: result.state === 'managed', ...(result.state !== 'managed' && { code: `hub_import_${result.state}` }),
             identity: result, status: status(store) };
         }
@@ -303,7 +409,9 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
       return { ok: true, status: status(store) };
     } catch (error) {
       const code = (error as { code?: string })?.code ?? (error as Error)?.message;
-      return fail(typeof code === 'string' && /^[a-z][a-z_]{1,64}$/.test(code) ? code : 'hub_pilot_unavailable');
+      // A refusal may carry what the owner does next (a loss recorded through another handle names the exit).
+      const details = (error as { details?: object })?.details;
+      return typeof code === 'string' && /^[a-z][a-z_]{1,64}$/.test(code) ? { ...details, ok: false, code } : fail('hub_pilot_unavailable');
     } finally { if (action !== 'status') mutating = false; }
   };
 }
