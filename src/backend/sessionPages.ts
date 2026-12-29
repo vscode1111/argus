@@ -17,21 +17,27 @@ export interface HistoryPageSource {
   previousTurnMessages?: ReplayMessage[];
   load(cursor: unknown): Promise<ProviderHistoryPage>;
 }
+interface LiveReplayTail {
+  length: number;
+  read(index: number): ChannelMessage;
+}
 interface ClientReplay {
   id: string;
   segments: Array<ReplayMessage | ChannelMessage>;
   offset: number;
   source?: HistoryPageSource;
+  tail?: LiveReplayTail;
   loading?: Promise<void>;
 }
 const clientReplays = new WeakMap<WebSocket, ClientReplay>();
 
-export function rememberSessionReplay(ws: WebSocket, id: string | undefined, messages: Array<ReplayMessage | ChannelMessage>, source?: HistoryPageSource): void {
+export function rememberSessionReplay(ws: WebSocket, id: string | undefined, messages: Array<ReplayMessage | ChannelMessage>,
+  source?: HistoryPageSource, tail?: LiveReplayTail): number {
   clientReplays.delete(ws);
-  if (id) {
-    const segments = displaySegments(messages);
-    clientReplays.set(ws, { id, segments, offset: source?.cursor !== undefined ? Number.MAX_SAFE_INTEGER - segments.length : 0, source });
-  }
+  const segments = displaySegments(messages);
+  const length = segments.length + (tail?.length ?? 0);
+  if (id) clientReplays.set(ws, { id, segments, offset: source?.cursor !== undefined ? Number.MAX_SAFE_INTEGER - length : 0, source, tail });
+  return length;
 }
 
 export function replayPageBefore(ws: WebSocket, before: number): number {
@@ -109,11 +115,11 @@ export function displaySegments<T extends Segmentable>(messages: T[]): T[] {
   });
 }
 
-function pageBefore<T extends Segmentable>(segments: T[], end: number, minimum = 0, maxBytes = SESSION_PAGE_BYTES, batches = 1): number {
+function pageBefore(read: (index: number) => Segmentable, end: number, minimum = 0, maxBytes = SESSION_PAGE_BYTES, batches = 1): number {
   let start = end;
   let bytes = 0;
   while (start > 0 && end - start < SESSION_PAGE_SIZE * batches) {
-    const size = Buffer.byteLength(JSON.stringify(segments[start - 1]));
+    const size = Buffer.byteLength(JSON.stringify(read(start - 1)));
     if (bytes && bytes + size > maxBytes) break;
     if (bytes && bytes + size > SESSION_PAGE_BYTES * batches && end - start >= minimum) break;
     bytes += size;
@@ -122,9 +128,13 @@ function pageBefore<T extends Segmentable>(segments: T[], end: number, minimum =
   return start;
 }
 
+export function latestIndexedPageBefore(length: number, read: (index: number) => Segmentable): number {
+  return pageBefore(read, length, INITIAL_PAGE_MIN_SEGMENTS, INITIAL_PAGE_MAX_BYTES * INITIAL_HISTORY_BATCHES, INITIAL_HISTORY_BATCHES);
+}
+
 export function latestPage<T extends Segmentable>(messages: T[]) {
   const segments = displaySegments(messages);
-  const before = pageBefore(segments, segments.length, INITIAL_PAGE_MIN_SEGMENTS, INITIAL_PAGE_MAX_BYTES * INITIAL_HISTORY_BATCHES, INITIAL_HISTORY_BATCHES);
+  const before = latestIndexedPageBefore(segments.length, index => segments[index]);
   return { messages: segments.slice(before), before, hasMore: before > 0 };
 }
 
@@ -142,9 +152,11 @@ export function sendEarlierPage(ws: WebSocket, id: string, messages: ReplayMessa
 }
 
 function sendSegmentPage(ws: WebSocket, replay: ClientReplay, before: number, revision?: number, prefetch = false): void {
-  const { id, segments, offset, source } = replay;
-  const end = Math.max(0, Math.min(before - offset, segments.length));
-  const start = pageBefore(segments, end);
-  ws.send(JSON.stringify({ type: 'historyPage', id, messages: projectApprovalHistory(ws, id, segments.slice(start, end)),
+  const { id, segments, offset, source, tail } = replay;
+  const end = Math.max(0, Math.min(before - offset, segments.length + (tail?.length ?? 0)));
+  const read = (index: number) => index < segments.length ? segments[index] : tail!.read(index - segments.length);
+  const start = pageBefore(read, end);
+  const messages = Array.from({ length: end - start }, (_, index) => read(start + index));
+  ws.send(JSON.stringify({ type: 'historyPage', id, messages: projectApprovalHistory(ws, id, messages),
     before: start > 0 || source?.cursor !== undefined ? offset + start : 0, revision, ...(prefetch ? { prefetch: true } : {}) }));
 }

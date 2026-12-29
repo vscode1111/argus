@@ -35,6 +35,9 @@ import { SessionPreviewCache, type SessionPreview } from './utils/sessionPreview
 import { ensurePushSubscription, dropPushSubscription } from './utils/webPush';
 import { NewConversationContext, type NewConversation } from './contexts/NewConversationContext';
 
+type ResumeDelivery = { expectedSessionId: string; expectedWorkspace: string; stopAttemptId: string };
+type ProviderNotice = { message: string; error: boolean; resumeDelivery?: ResumeDelivery };
+
 function playCompletionSound(): void {
   try {
     const ctx = new AudioContext();
@@ -109,7 +112,7 @@ function AppInner() {
   const [goalsOpen, setGoalsOpen] = React.useState(false);
   const [activityOpen, setActivityOpen] = React.useState(false);
   const activity = React.useMemo(() => sessionActivity(state.messages, state.streaming), [state.messages, state.streaming]);
-  const [providerNotice, setProviderNotice] = React.useState<{ message: string; error: boolean } | null>(null);
+  const [providerNotice, setProviderNotice] = React.useState<ProviderNotice | null>(null);
   const providerRef = React.useRef(state.providerId);
   providerRef.current = state.providerId;
   // The fallback covers the moment before the descriptor list arrives and an older daemon.
@@ -236,7 +239,12 @@ function AppInner() {
         return;
       }
       if (data?.type === 'ws_status' && !data.connected) { replay = null; discardReplay = false; replayRequestId = undefined; replayPage = null; }
-      if (data?.type === 'providerNotice') setProviderNotice({ message: String(data.message || ''), error: data.error === true });
+      if (data?.type === 'providerNotice') {
+        const { expectedSessionId, expectedWorkspace, stopAttemptId } = data.resumeDelivery ?? {};
+        const resumeDelivery = typeof expectedSessionId === 'string' && typeof expectedWorkspace === 'string' &&
+          typeof stopAttemptId === 'string' ? { expectedSessionId, expectedWorkspace, stopAttemptId } : undefined;
+        setProviderNotice({ message: String(data.message || ''), error: data.error === true, resumeDelivery });
+      }
       if (data?.type === 'providerSelection') setProviderNotice(null);
       if (data?.type === 'sessionLoaded') {
         if (!matchesSelection(data) || replayRequestId !== undefined && data.selectionRequestId !== replayRequestId) { if (replay) discardReplay = true; return; }
@@ -777,10 +785,15 @@ function AppInner() {
     </div>;
   }
 
+  const resumeDelivery = providerNotice?.resumeDelivery;
   return (
     <NewConversationContext.Provider value={startNewConversation}><div className="app">
       {providerNotice?.message && <div className={[noticeStyles.notice, providerNotice.error ? noticeStyles.error : ''].filter(Boolean).join(' ')} role="status">
         <span className={noticeStyles.message}>{providerNotice.message}</span>
+        {resumeDelivery && !loadingSession && state.wsConnected &&
+          resumeDelivery.expectedSessionId === canonicalSessionId(sessionId) &&
+          <button className={`${action.button} ${action.secondary}`} type="button"
+            onClick={() => postMessage({ type: 'resumeAgentDelivery', ...resumeDelivery })}>Resume automatic delivery</button>}
         <button className={noticeStyles.dismiss} type="button" aria-label="Dismiss provider notice" title="Dismiss notice" onClick={() => setProviderNotice(null)}>&times;</button>
       </div>}
       {historyOpen && <SessionHistoryModal currentPath={state.workspacePath} currentId={sessionId ?? undefined} activeIds={activeIds} onResumeWorkspaceSession={resumeWorkspaceSession} onDeleteSession={(workspace, id) => previewCache.current.delete(workspace, id)} onClose={() => setHistoryOpen(false)} />}

@@ -140,6 +140,7 @@ export const DEFAULT_CONFIG: ArgusConfig = {
 let cachedConfig: ArgusConfig | null = null;
 let cachedMtime = 0;
 let configReadFailed = false;
+let watchdogBatch: { config?: ArgusConfig } | undefined;
 
 type HubDataSelection = { source: 'config' | 'env' | 'none'; directory?: string };
 let selectedHubData: HubDataSelection | undefined;
@@ -267,6 +268,24 @@ export function readVerifiedConfig(): ArgusConfig | undefined {
   return configReadFailed ? undefined : config;
 }
 
+/** Scope watchdog settings to the synchronous processing of one provider data chunk. */
+export function inWatchdogConfigBatch(processFrames: () => void): void {
+  const parent = watchdogBatch;
+  watchdogBatch = {};
+  try {
+    processFrames();
+  } finally {
+    watchdogBatch = parent;
+    // A nested data callback can observe settings changed since its parent read.
+    if (parent) parent.config = undefined;
+  }
+}
+
+export function readWatchdogConfig(): ArgusConfig {
+  const batch = watchdogBatch;
+  return batch ? (batch.config ??= readConfig()) : readConfig();
+}
+
 /** Retry once before committing to the process-wide startup settings. */
 export function readStartupConfig(): ArgusConfig | undefined {
   return readVerifiedConfig() ?? readVerifiedConfig();
@@ -315,6 +334,7 @@ export function writeConfig(config: ArgusConfig): boolean {
     temporary = undefined;
     cachedConfig = { ...DEFAULT_CONFIG, ...settings };
     cachedMtime = -1;
+    if (watchdogBatch) watchdogBatch.config = undefined;
     return true;
   } catch (err) {
     console.error(`[argus] Failed to write config to ${CONFIG_PATH}:`, (err as Error).message);

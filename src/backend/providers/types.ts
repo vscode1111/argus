@@ -29,6 +29,8 @@ export interface SendAdmission {
   operationKey?: string;
 }
 export class AdmissionCancelled extends Error { constructor() { super('Automatic input is no longer current'); } }
+/** A runtime Stop ended the start before its write (SP-A6 A6-2); a validator's AdmissionCancelled is not one. */
+export class StoppedBeforeTurnWrite extends AdmissionCancelled {}
 export function checkAdmission(admission?: SendAdmission, commit = false) {
   if (!admission) return;
   if (!admission.valid()) throw new AdmissionCancelled();
@@ -69,7 +71,7 @@ export type AgentEvent =
   | { type: 'text_chunk' | 'thinking_chunk'; text: string }
   | { type: 'tool_start' | 'tool_end'; call: { id: string; name: string; input: Record<string, unknown>; result?: string; error?: boolean; kind?: string; exitCode?: number | null; outcome?: string } }
   | { type: 'sessionId'; id: string }
-  | { type: 'done'; interrupted?: boolean; notificationBody?: string | null }
+  | { type: 'done'; interrupted?: boolean; unwritten?: boolean; notificationBody?: string | null }
   | { type: 'error'; text: string; errorKind?: string; notificationBody?: string | null }
   | { type: 'token_update'; inputTokens: number; outputTokens: number }
   | { type: 'contextUsage'; percent: number; inputTokens: number; outputTokens: number; contextWindow: number }

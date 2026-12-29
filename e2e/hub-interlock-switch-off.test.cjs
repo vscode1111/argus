@@ -317,6 +317,52 @@ test('switch off: a Stop whose delivery bookkeeping throws is refused and leaves
   await until(() => !state.runtime.busy, 'stopped');
 });
 
+// SP-A6 A6-2 correction 3 (second review M3): the real AgentDelivery.stop() with the switch off and the graph write locked by
+// a second connection. The Stop is refused with graph_stop_failed and the turn runs on, so nothing may be dropped before
+// the durable write: the report queued behind the turn still reaches it. This row pins the hubInterlockEnabled() gate.
+test('switch off: a Stop whose mark cannot be written is refused, the turn runs on and its queued report survives', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { ws, state } = await plainSession('off-stop-real');
+  const child = createSessionState(dir);
+  child.sessionId = `codex:${randomUUID()}`;
+  child.selection.providerId = 'codex';
+  const node = (id, role) => ({ id, providerId: 'codex', role, company: 'off-stock', goal: 'stock', workspace: dir, title: 'Stock audit', createdAt: 1, updatedAt: 1 });
+  const graph = new AgentGraph(path.join(dir, `off-stop-${randomUUID()}.sqlite`));
+  graph.link(state.sessionId, child.sessionId, 'delegates', [node(state.sessionId, 'coordinator'), node(child.sessionId, 'work')]);
+  let clock = 1000;
+  const delivery = new AgentDelivery(graph, { now: () => clock, states: () => [state, child], acquire: () => ({ state, release: () => true }),
+    send: (target, input, admission) => target.runtime.send(input, admission) }, { coalesce: 0 });
+  const original = agentDelivery.stopAgentDelivery;
+  agentDelivery.stopAgentDelivery = s => delivery.stop(s);
+  let lock;
+  t.after(() => { agentDelivery.stopAgentDelivery = original; delivery.dispose(); if (lock) lock.close(); });
+  const before = turnStarts().length;
+  send(ws, { type: 'send', text: 'live turn', mode: 'plan' });
+  await until(() => turnStarts().length === before + 1 && state.runtime.busy, 'live turn');
+  const mark = calls.length;
+  delivery.observe(child, { type: 'done' });
+  const queued = delivery.stats().reports, interruptsBefore = interrupts();
+  lock = new DatabaseSync(graph.file);
+  lock.exec('BEGIN IMMEDIATE');
+  const stopId = randomUUID();
+  send(ws, { type: 'stop', requestId: stopId });
+  await until(() => ws.seen.some(frame => frame.requestId === stopId), 'the Stop reply', 20000);
+  lock.exec('ROLLBACK');
+  lock.close();
+  lock = undefined;
+  const refused = ws.seen.find(frame => frame.requestId === stopId);
+  assert.deepEqual([queued, refused.type, refused.code, !!state.runtime.busy, interrupts() - interruptsBefore],
+    [1, 'providerNotice', 'graph_stop_failed', true, 0], 'the refused Stop leaves the turn running');
+  clock += 60_000;
+  await delivery.flush();
+  await settle();
+  assert.deepEqual(calls.slice(mark).filter(frame => /turn\/(steer|start)/.test(frame.method)).map(frame => frame.method), ['turn/steer'],
+    'the running turn still receives its queued report');
+  agentDelivery.stopAgentDelivery = original;
+  assert.equal((await request(ws, { type: 'stop' }, 'sessionStopAccepted')).type, 'sessionStopAccepted');
+  await until(() => !state.runtime.busy, 'stopped');
+});
+
 // --- Finding 6: a plain answer -----------------------------------------------------------------
 
 test('switch off: answering a plain async question writes one start, resolves the question and publishes the answer', async () => {

@@ -4,7 +4,7 @@ import { createSessionState, type SessionState } from './sessionState';
 import { killProc } from './cli';
 import type { ReplayMessage } from './sessions';
 import { notifyPush } from './webPush';
-import { displaySegments, latestPage, rememberSessionReplay, replayPageBefore, type HistoryPageSource } from './sessionPages';
+import { displaySegments, latestIndexedPageBefore, latestPage, rememberSessionReplay, replayPageBefore, type HistoryPageSource } from './sessionPages';
 import { noteRequestEvent } from './sessionStats';
 import { sessionJournal } from './sessionJournal';
 import { hasApprovalHost, isCommandTool, isManagedCodexSession, projectApproval, projectApprovalHistory, summarizeCommandTool } from './managedApproval';
@@ -76,7 +76,7 @@ interface SessionEntry {
   clients: Set<WebSocket>;
   browsingClients: Set<WebSocket>; // within this entry: clients viewing a different transcript
   history: ChannelMessage[];
-  snapshot: { thinking: string; blocks: ChannelBlock[] } | null;
+  snapshot: { thinking: string; blocks: ChannelBlock[]; firstToolBlocks: Map<string, ChannelBlock> } | null;
   // Mirrors the webview reducer's own pendingNotice: a background task reports in before
   // the turn it starts exists, so the marker waits here for the thinking_start that opens
   // the snapshot. Without it a client joining mid-turn replays the answer with no cause.
@@ -441,7 +441,11 @@ function applyMsg(entry: SessionEntry, p: Record<string, unknown>): void {
       break;
     }
     case 'thinking_start':
-      entry.snapshot = { thinking: '', blocks: entry.pendingNotice ? [{ type: 'bg_notice', notice: entry.pendingNotice }] : [] };
+      entry.snapshot = {
+        thinking: '',
+        blocks: entry.pendingNotice ? [{ type: 'bg_notice', notice: entry.pendingNotice }] : [],
+        firstToolBlocks: new Map(),
+      };
       entry.pendingNotice = undefined;
       entry.snapshotStartedAt = Date.now();
       break;
@@ -462,13 +466,19 @@ function applyMsg(entry: SessionEntry, p: Record<string, unknown>): void {
         else entry.snapshot.blocks.push({ type: 'text', text: String(p.text ?? '') });
       }
       break;
-    case 'tool_start':
-      if (entry.snapshot) entry.snapshot.blocks.push({ type: 'tool', call: p.call as ChannelTool });
+    case 'tool_start': {
+      if (!entry.snapshot) break;
+      const call = p.call as ChannelTool | undefined;
+      const block: ChannelBlock = { type: 'tool', call };
+      entry.snapshot.blocks.push(block);
+      // The old scan always updated the first start, even after its result was set.
+      if (call?.id && !entry.snapshot.firstToolBlocks.has(call.id)) entry.snapshot.firstToolBlocks.set(call.id, block);
       break;
+    }
     case 'tool_end': {
       if (!entry.snapshot) break;
       const callId = (p.call as ChannelTool | undefined)?.id;
-      const b = callId ? entry.snapshot.blocks.find(x => x.type === 'tool' && x.call?.id === callId) : undefined;
+      const b = callId ? entry.snapshot.firstToolBlocks.get(callId) : undefined;
       if (b) b.call = p.call as ChannelTool;
       break;
     }
@@ -485,7 +495,7 @@ function applyMsg(entry: SessionEntry, p: Record<string, unknown>): void {
         blocks: blocks.length > 0 ? blocks : undefined, outcome: 'retried',
       });
       if (entry.history.length > MAX_HISTORY) entry.history = entry.history.slice(-MAX_HISTORY);
-      entry.snapshot = { thinking: '', blocks: [] };
+      entry.snapshot = { thinking: '', blocks: [], firstToolBlocks: new Map() };
       entry.snapshotStartedAt = Date.now();
       break;
     }
@@ -499,11 +509,12 @@ function applyMsg(entry: SessionEntry, p: Record<string, unknown>): void {
         const blocks = [...entry.snapshot.blocks];
         const content = blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('');
         const hasBg = typeof p.pendingBackgroundTasks === 'number' && (p.pendingBackgroundTasks as number) > 0;
+        const wasUnwrittenStop = p.unwritten === true && p.interrupted === true;
         entry.history.push({
           id: nextMsgId(), role: 'assistant', content,
           thinking: entry.snapshot.thinking || undefined,
           blocks: blocks.length > 0 ? blocks : undefined,
-          outcome: hasBg ? 'background_waiting' : 'success',
+          outcome: hasBg ? 'background_waiting' : wasUnwrittenStop ? 'stopped' : 'success',
           bgTasksPending: hasBg ? p.pendingBackgroundTasks as number : undefined,
           bgTasksSince: hasBg ? p.backgroundTasksSince as number | undefined : undefined,
         });
@@ -635,15 +646,36 @@ function replaySnapshotToClient(entry: SessionEntry, ws: WebSocket, blocks = ent
   }
 }
 
+function displaySnapshotBlock(block: ChannelBlock, index: number, turnId: string, thinking: string): ChannelMessage {
+  return displaySegments<ChannelMessage>([{
+    id: `live-${turnId}:block:${index}`,
+    role: 'assistant', content: block.type === 'text' ? block.text ?? '' : '', blocks: [block],
+    ...(index === 0 && thinking ? { thinking } : {}),
+  }])[0];
+}
+
+// Pin the offered range. Completions still update each block in place, but
+// segmentation and its message IDs use the tool result as it was at join.
+function earlierSnapshotPage(earlierBlocks: ChannelBlock[], turnId: string, thinking: string) {
+  const calls = earlierBlocks.map(block => block.call);
+  return {
+    length: earlierBlocks.length,
+    read(index: number): ChannelMessage {
+      const block = earlierBlocks[index];
+      const call = calls[index];
+      const message = displaySnapshotBlock(call === block.call ? block : { ...block, call }, index, turnId, thinking);
+      message.blocks![0] = block;
+      return message;
+    },
+  };
+}
+
 function snapshotPage(entry: SessionEntry) {
   if (!entry.snapshot || !hasActiveTurn(entry)) return;
-  const segments: ChannelMessage[] = entry.snapshot.blocks.map((block, index) => ({
-    id: `live-${entry.state.runtime?.activeTurnId ?? entry.key}:block:${index}`,
-    role: 'assistant', content: block.type === 'text' ? block.text ?? '' : '', blocks: [block],
-    ...(index === 0 && entry.snapshot?.thinking ? { thinking: entry.snapshot.thinking } : {}),
-  }));
-  const page = latestPage(segments);
-  return { earlier: segments.slice(0, page.before), blocks: entry.snapshot.blocks.slice(page.before) };
+  const { blocks, thinking } = entry.snapshot;
+  const turnId = entry.state.runtime?.activeTurnId ?? entry.key;
+  const before = latestIndexedPageBefore(blocks.length, index => displaySnapshotBlock(blocks[index], index, turnId, thinking));
+  return { earlier: before ? earlierSnapshotPage(blocks.slice(0, before), turnId, thinking) : undefined, blocks: blocks.slice(before) };
 }
 
 // Live text and its replay from disk can differ only in whitespace (separators between
@@ -712,12 +744,12 @@ function replayToClient(entry: SessionEntry, ws: WebSocket, stored?: ReplayMessa
   const pagedActiveTurn = !!activeTurnId && source?.turnId === activeTurnId;
   const merged = stored ? mergeHistory(stored, entry.history, activeTurnId, pagedActiveTurn, source?.previousTurnMessages) : undefined;
   const snapshot = snapshotPage(entry);
-  const trimmed = !!snapshot?.earlier.length;
+  const trimmed = !!snapshot?.earlier;
   const page = trimmed ? { messages: [], before: 0 } : merged ? latestPage(merged) : undefined;
   const cached = pagedActiveTurn ? source?.previousTurnMessages ?? [] : stored ?? [];
-  const history = trimmed ? [...(merged ?? entry.history), ...snapshot.earlier] : cached;
-  rememberSessionReplay(ws, entry.state.sessionId, history, source);
-  const before = replayPageBefore(ws, trimmed ? displaySegments(history).length : stored && page ? Math.min(page.before, displaySegments(cached).length) : 0);
+  const history = trimmed ? merged ?? entry.history : cached;
+  const remembered = rememberSessionReplay(ws, entry.state.sessionId, history, source, snapshot?.earlier);
+  const before = replayPageBefore(ws, trimmed ? remembered : stored && page ? Math.min(page.before, remembered) : 0);
   const messages = projectApprovalHistory(ws, entry.state.sessionId, page?.messages ?? entry.history);
   try { ws.send(JSON.stringify({ type: 'sessionLoaded', id: entry.state.sessionId, messages, before, hasMore: before > 0, ...(selectionRequestId === undefined ? {} : { selectionRequestId }) })); } catch { return; }
   replaySnapshotToClient(entry, ws, snapshot?.blocks, trimmed ? '' : entry.snapshot?.thinking);

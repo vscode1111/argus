@@ -1,15 +1,15 @@
 import { randomUUID } from 'crypto';
 import { duringGraphAdmission } from '../graphDrain';
-import { checkAdmission, admitLocalWrite, AdmissionCancelled, type SendAdmission } from './types';
+import { checkAdmission, admitLocalWrite, AdmissionCancelled, StoppedBeforeTurnWrite, type SendAdmission } from './types';
 import type { AgentProvider, AgentSession, AgentEvent, TurnInput, DeferredConfigurationRequest, DeferredConfigurationStatus, SessionControl } from './types';
 import type { SessionState } from '../sessionState';
 import { createCodexSessionMetaReader, type ReplayMessage } from '../sessions';
 import type { RateLimitInfo } from '../accountUsage';
 import { AppServerRpc, ProviderRequestError, object, array, string, type JsonObject } from './rpc';
-import { reportRetryMessage, stageInputEvents } from './nativeInput';
+import { reportRetryMessage, stageInputEvents, unpublishedReportRetries } from './nativeInput';
 import { records, sessionRecord, saveSession, forgetSession, sameWorkspace, physicalWorkspaceIdentity } from './store';
 import type { ProviderInteraction, ProviderModel, ProviderSelection } from '../../shared/provider';
-import { readConfig } from '../config';
+import { readConfig, readWatchdogConfig } from '../config';
 import { noteCodexUsage } from '../sessionStats';
 import { readHistoryItems } from './codexHistory';
 import { vpnMode } from '../providerVpn';
@@ -19,7 +19,12 @@ import { readLongBuildRequest } from './codexLongBuild';
 import { LONG_BUILD_TIMEOUT_KIND, STOP_FAILURE_KIND } from '../errorRetry';
 import { commitHubWrite, hubInterlockEnabled, HubStartRefused, HubWriteRefused, routeHubSend, type HubWriteGate } from '../hubInterlock';
 
-class StoppedBeforeTurnWrite extends AdmissionCancelled {}
+
+// Correction 5: reports whose original start had its native write accepted, whether or not its reply has come yet.
+const writtenReports = new WeakSet<object>();
+
+// The frame refusal still publishes the report's staged start for an owner Retry.
+class ReportFrameCancelled extends AdmissionCancelled {}
 
 function nativeId(id: string): string {
   if (!/^codex:[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('Invalid conversation id');
@@ -249,6 +254,8 @@ export class CodexSession implements AgentSession {
   private busy = false;
   private stopping?: Promise<void>;
   private startPending?: Promise<void>;
+  // Correction 6: the report the pending start itself writes (null for a start that carries none, such as a relay).
+  private startCarries: object | null = null;
   private threadActivityRevision = 0;
   private observedThreadBusy = false;
   private detached?: {
@@ -491,7 +498,7 @@ export class CodexSession implements AgentSession {
 
   private armIdleTimer(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    const config = readConfig();
+    const config = readWatchdogConfig();
     const longBuild = this.longBuild;
     if (!this.busy || this.terminalStorage || this.interactions.size || this.stopping || !config.watchdogEnabled) return;
     this.idleTimer = setTimeout(() => {
@@ -552,6 +559,11 @@ export class CodexSession implements AgentSession {
     const selection = { ...this.state.selection };
     const previousMessage = this.state.lastMessage;
     if (this.closed) throw new Error('Reopen the conversation to reconnect the provider');
+    // Correction 4: a Retry of a report nobody has seen yet. If the report is shown or taken back while this waits, it is obsolete.
+    const unseenRetry = this.unseenRetry(input);
+    // Match the Retry slot before waiting: another input can clear it while the provider reply is pending.
+    const inFlight = input._silent && this.startPending && !this.stopping && this.startCarries === previousMessage
+      ? this.startCarries : null;
     if (this.stopping) await this.stopping;
     if (this.startPending) {
       const yielding = this.pendingIdleStart;
@@ -560,6 +572,7 @@ export class CodexSession implements AgentSession {
       }
     }
     if (this.closed) throw new Error('Reopen the conversation to reconnect the provider');
+    if (unseenRetry && !this.unseenRetry(input) || inFlight && writtenReports.has(inFlight)) throw new AdmissionCancelled();
     checkAdmission(admission);
     if (!this.busy && automaticUnbound) admission?.consumeLocalReport?.();
     if (admission?.relaySessionId &&
@@ -602,11 +615,9 @@ export class CodexSession implements AgentSession {
       if (!hubGate) checkAdmission(admission, !automaticUnbound);
       await rpc.request('turn/steer', { threadId: thread, expectedTurnId: turn, input: content },
         hubGate ? () => hubGate.commit('inject', () => checkAdmission(admission, true))
-          : automaticUnbound ? () => {
-            checkAdmission(admission, true);
-            localVeto?.();
-          } : localVeto);
+          : automaticUnbound && localVeto ? () => admitLocalWrite(admission, localVeto) : localVeto);
       if (previousQuestion?.async && this.state.interaction === previousQuestion) { this.clearAsyncQuestion('superseded'); this.showInteraction(); }
+      this.markSeen(input);
       announce();
       return;
     }
@@ -642,24 +653,36 @@ export class CodexSession implements AgentSession {
     if (!admission?.relaySessionId) {
       this.state.lastMessage = admission?.inboxOnly || admission?.approvalNotice ? null
         : reportRetryMessage(input, { text: input.text || '', images: input.images, mode: input.mode });
+      // SP-A6 A6-2 correction 3: a consumed report is unseen until its input is shown; a Retry that writes it unseen shows it.
+      if (automaticUnbound && this.state.lastMessage) unpublishedReportRetries.add(this.state.lastMessage);
       this.state.lastInputMode = input.mode;
     }
-    if (!admission && !hubGate) this.announceInput(input);
+    // An unseen report's Retry shows it once its write is accepted, not at announce (correction 4); startTurn stages it.
+    if (!admission && !hubGate) {
+      // The click starts the turn on the panel; only the report's text waits for the write (correction 5).
+      if (this.unseenRetry(input)) this.emit({ type: 'thinking_start' }); else this.announceInput(input);
+    }
     const afterCommit = hubGate && (() => { supersede(); if (!admission) this.announceInput(input); });
     this.armIdleTimer();
     this.preparingDetached = !!admission?.detached;
     this.pendingIdleStart = admission?.yieldToNewInput;
+    this.startCarries = automaticUnbound || input._silent && this.unseenRetry(input) ? this.state.lastMessage : null;
     this.startPending = this.startTurn(input, content, selection, this.startingConfiguration, admission,
       hubGate && { gate: hubGate, afterCommit: afterCommit! }, localVeto, automaticUnbound);
     try { await this.startPending; }
     catch (error) {
+      // SP-A6 A6-2: an unbound report (inbox and approval notices keep their own handling) was consumed locally.
+      const unboundReport = automaticUnbound && !admission?.inboxOnly && !admission?.approvalNotice;
       if (error instanceof StoppedBeforeTurnWrite && !admission?.detached && !admission?.inboxOnly && !admission?.approvalNotice) {
         if (!this.closed) this.finish(true);
+        // Its scheduler restores it unless an owner Stop has already settled delivery.
+        if (unboundReport) throw error;
         return;
       }
       // A managed write vetoed at the frame wrote nothing either: the session and its question stay as they were.
       // A plain conversation's identity veto fails the runtime as before, so its continuation and next sends recover.
-      if (error instanceof AdmissionCancelled || hubGate && error instanceof HubWriteRefused || admission?.detached && !this.detached) {
+      // SP-A6 A6-2: so is an unbound report's local veto; the scheduler keeps or drops the report (no error card).
+      if (error instanceof AdmissionCancelled || (hubGate || unboundReport) && error instanceof HubWriteRefused || admission?.detached && !this.detached) {
         this.busy = false;
         this.state.cliDone = true;
         this.activeSelection = undefined;
@@ -668,11 +691,15 @@ export class CodexSession implements AgentSession {
         if (admission?.detached || admission?.approvalNotice) this.state.lastMessage = previousMessage;
         this.relayTransition = undefined;
         if (this.idleTimer) clearTimeout(this.idleTimer);
+        if (error instanceof ReportFrameCancelled) {
+          this.completionNotificationBody = null;
+          this.emit({ type: 'done', interrupted: true, unwritten: true });
+        }
         throw error;
       }
       this.fail(error as Error);
     }
-    finally { this.startPending = undefined; this.preparingDetached = false; this.pendingIdleStart = undefined; this.relayResumeStatus = undefined; }
+    finally { this.startPending = undefined; this.startCarries = null; this.preparingDetached = false; this.pendingIdleStart = undefined; this.relayResumeStatus = undefined; }
   }
 
   // Synchronous, so a local conversation reads the continuation handoff at the same moment as
@@ -743,8 +770,22 @@ export class CodexSession implements AgentSession {
   }
 
   private announceInput(input: TurnInput) {
-    if (!input._silent) this.state.broadcast(JSON.stringify({ type: 'message', message: { id: randomUUID(), role: 'user', content: input.text || '', images: input.images } }));
+    this.announceMessage(input);
     this.emit({ type: 'thinking_start' });
+  }
+  // The saved message of a silent Retry while its report is still unseen (SP-A6 A6-2 corrections 3 and 4).
+  private unseenRetry(input: TurnInput): object | undefined {
+    const retry = input._silent ? reportRetryMessage(input, { text: '' }) : null;
+    return retry && unpublishedReportRetries.has(retry) ? retry : undefined;
+  }
+  private markSeen(input: TurnInput) {
+    const retry = input._silent ? reportRetryMessage(input, { text: '' }) : null;
+    if (retry) unpublishedReportRetries.delete(retry);
+  }
+  private announceMessage(input: TurnInput) {
+    if (!input._silent || this.unseenRetry(input)) {
+      this.state.broadcast(JSON.stringify({ type: 'message', message: { id: randomUUID(), role: 'user', content: input.text || '', images: input.images } }));
+    }
   }
   private async startTurn(input: TurnInput, content: JsonObject[], selection: ProviderSelection,
     configuration?: ConfigurationOperation, admission?: SendAdmission,
@@ -834,8 +875,13 @@ export class CodexSession implements AgentSession {
       }
     };
     if (!hubGate) answerQuestion();
-    const publish = fencedWrite ? stageInputEvents(this.state, () => this.announceInput(input)) : undefined;
-    if (admission && !fencedWrite && !hubGate) this.announceInput(input);
+    // An unbound report shows its input only once written (SP-A6 A6-2): a veto at the frame publishes nothing.
+    const deferredRetry = !hubGate && !!this.unseenRetry(input);
+    const staged = fencedWrite || automaticUnbound || deferredRetry;
+    const publish = staged ? stageInputEvents(this.state, () => deferredRetry ? this.announceMessage(input) : this.announceInput(input)) : undefined;
+    if (admission && !staged && !hubGate) this.announceInput(input);
+    // An admitted Retry has not announced at entry: it starts the turn on the panel here, its text waits for the write.
+    if (admission && deferredRetry) this.emit({ type: 'thinking_start' });
     const detached = admission?.detached;
     // The interlock's last veto, then the admission's own effects. A Stop that won the race ends
     // the turn like any stop before the write.
@@ -862,9 +908,13 @@ export class CodexSession implements AgentSession {
           commitStart(consume);
           this.rpc.observeProviderEnd?.(hubGate);
         }
-        // Revalidate the captured report at the frame before checking its authority.
-        if (automaticUnbound) checkAdmission(admission, true);
-        localVeto?.();
+        // Revalidate the captured report at the frame, check its authority, then admit it.
+        if (automaticUnbound) {
+          try { consume(); } catch (error) {
+            if (error instanceof AdmissionCancelled && !(error instanceof StoppedBeforeTurnWrite)) throw new ReportFrameCancelled();
+            throw error;
+          }
+        } else localVeto?.();
         this.longBuild?.begin();
         return;
       }
@@ -907,10 +957,23 @@ export class CodexSession implements AgentSession {
       tracking.earlyEnds.clear();
       if (early) this.receive('turn/completed', early);
     } : longBuild ? (result: JsonObject) => longBuild.prove(result) : undefined;
+    // Once shown, a report is seen, so a later Retry of it stays silent (correction 3).
+    const report = automaticUnbound || deferredRetry ? this.state.lastMessage : null;
+    let shown = false;
+    const show = publish && (() => { if (!shown) { shown = true; if (report) unpublishedReportRetries.delete(report); publish(); } });
     const response = await this.rpc.request('turn/start', { threadId: this.threadId, input: content,
       ...(selection.model ? { model: selection.model } : {}), ...(selection.effort ? { effort: selection.effort } : {}),
       approvalPolicy, sandboxPolicy,
-    }, beforeWrite, publish, hubGate ? this.trackHubTurn(hubGate, onResult) : onResult);
+    }, beforeWrite, show && (() => { if (report) writtenReports.add(report); show(); }), hubGate ? this.trackHubTurn(hubGate, onResult) : onResult).catch(error => {
+      // Any other failure shows the input as before the slice; a veto shows nothing. A Stop before the write that reaches
+      // the scheduler leaves it to the scheduler (correction 2): a restored report is shown once, when it is written.
+      const restorable = error instanceof StoppedBeforeTurnWrite && !admission?.detached && !admission?.inboxOnly && !admission?.approvalNotice;
+      if (automaticUnbound && !fencedWrite && !(error instanceof HubWriteRefused)) {
+        // A restorable Stop shows nothing: the report is shown once when written, by the scheduler's write or the owner's Retry.
+        if (!restorable) show?.();
+      }
+      throw error;
+    });
     if (this.busy) {
       this.confirmedTurnId = string(object(response.turn).id) || undefined;
       this.turnId = this.confirmedTurnId || this.turnId;

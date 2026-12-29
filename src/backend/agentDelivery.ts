@@ -1,7 +1,7 @@
 import type { AgentGraph, GraphEdge, GraphNode, StoredGraph } from './agentGraph';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
-import { AdmissionCancelled } from './providers/types';
+import { AdmissionCancelled, StoppedBeforeTurnWrite } from './providers/types';
 import { trackReportRetry } from './providers/nativeInput';
 import { SuperInbox, type SuperNotice } from './superInbox';
 import type { SuperOwner } from './superOwnership';
@@ -49,6 +49,8 @@ let active: AgentDelivery | undefined;
 export function installAgentDelivery(value: AgentDelivery | undefined) { active = value; }
 export function deliveryMetadata(state: SessionState, event: Record<string, unknown>) { return active?.metadata(state, event) ?? event; }
 export function stopAgentDelivery(state: SessionState) { active?.stop(state); }
+export function pendingOwnerStopId(state: SessionState) { return active?.pendingStopId(state); }
+export function resumeAgentDelivery(state: SessionState, attemptId: string) { return active?.resume(state, attemptId) === true; }
 export function hasQueuedAgentPush(ids: ReadonlySet<string>) { return active?.hasQueuedPush(ids) ?? false; }
 export function pendingGraphDelivery() { return active?.pendingCount() ?? 0; }
 /** A queued report, kept, due or not yet attempted, holds the daemon past its idle timeout, interlock on or off (SP-A6). */
@@ -65,6 +67,7 @@ export class AgentDelivery {
   private reports = new Map<string, Report>();
   // Locally consumed reports still participate in validation, but never in scheduling.
   private localInFlight = new Map<string, { report: Report; replace(source: SessionState): boolean }>();
+  private readonly pendingOwnerStops = new Map<string, { id: string; state: { deref(): SessionState | undefined } }>();
   private approvals = new Map<SessionState, ApprovalHead>();
   private lastAttempt = new Map<string, number>();
   private turns = new WeakMap<SessionState, { ended: boolean; question?: string }>();
@@ -125,14 +128,77 @@ export class AgentDelivery {
     this.reports.delete(id);
     this.localInFlight.delete(id);
   }
+  private hasPendingOwnerStop(id: string, states?: SessionState[]) {
+    const stop = this.pendingOwnerStops.get(id);
+    if (!stop) return false;
+    const state = stop.state.deref();
+    if (state?.sessionId === id && (states ?? this.deps.states()).includes(state)) return true;
+    this.pendingOwnerStops.delete(id);
+    return false;
+  }
+  pendingStopId(state: SessionState) {
+    const id = state.sessionId;
+    if (!id || !this.hasPendingOwnerStop(id)) return;
+    const stop = this.pendingOwnerStops.get(id);
+    if (stop?.state.deref() === state) return stop.id;
+  }
+  private stopped(id: string, states?: SessionState[]) {
+    return this.hasPendingOwnerStop(id, states) || this.graph.nodes.find(node => node.id === id)?.userStopped === true;
+  }
   stop(state: SessionState) {
-    if (state.sessionId && this.graph.nodes.some(n => n.id === state.sessionId)) this.store.setUserStopped(state.sessionId, true);
-    for (const edge of this.graph.edges) if (edge.from === state.sessionId) this.dropReport(edge.id);
+    const id = state.sessionId;
+    const stopLocally = hubInterlockEnabled();
+    const target = this.graph.nodes.find(node => node.id === id);
+    const dropReports = () => {
+      for (const edge of this.graph.edges) if (edge.from === id) this.dropReport(edge.id);
+    };
+    // The interlock-on handler stops the provider even when graph bookkeeping fails.
+    const attempt = stopLocally && target ? { id: randomUUID(), state: new StateRef(state) } : undefined;
+    if (stopLocally) {
+      if (target && attempt) this.pendingOwnerStops.set(target.id, attempt);
+      dropReports();
+    }
+    try {
+      if (target) this.store.setUserStopped(target.id, true, attempt && (() => {
+        if (this.pendingOwnerStops.get(target.id) !== attempt) return;
+        // A graph listener can fail after the commit. Keep scheduling fenced by the committed flag.
+        target.userStopped = true;
+        this.pendingOwnerStops.delete(target.id);
+      }));
+    } catch (error) {
+      if (stopLocally) this.schedule();
+      throw error;
+    }
+    dropReports();
     this.schedule();
   }
   manual(state: SessionState) {
     origins.delete(state);
-    if (state.sessionId && this.graph.nodes.find(n => n.id === state.sessionId)?.userStopped) this.store.setUserStopped(state.sessionId, false);
+    const id = state.sessionId;
+    // Ordinary owner input can clear a durable Stop, but leaves an uncommitted Stop fenced.
+    if (id && !this.hasPendingOwnerStop(id) && this.graph.nodes.find(node => node.id === id)?.userStopped) {
+      this.store.setUserStopped(id, false);
+    }
+  }
+  resume(state: SessionState, attemptId: string): boolean {
+    const id = state.sessionId;
+    if (!id || this.pendingStopId(state) !== attemptId) return false;
+    const attempt = this.pendingOwnerStops.get(id);
+    const target = this.graph.nodes.find(node => node.id === id);
+    let resumed = false;
+    try {
+      this.store.setUserStopped(id, false, () => {
+        if (this.pendingOwnerStops.get(id) !== attempt) return;
+        if (target) target.userStopped = false;
+        this.pendingOwnerStops.delete(id);
+        resumed = true;
+      });
+    } catch (error) {
+      if (!resumed) throw error;
+      state.sendLog?.('error', `Resume: agent graph notification failed: ${(error as Error).message}`);
+    }
+    if (resumed) this.schedule();
+    return resumed;
   }
   observe(state: SessionState, event: Record<string, unknown>) {
     this.observeApproval(state, event);
@@ -163,7 +229,7 @@ export class AgentDelivery {
     if (question) turn.question = question;
     if (!question && !error && !end && !milestone) { if (['interaction', 'bgTasks', 'retry_status', 'clear', 'sessionId', 'sessionAttached'].includes(String(event.type))) this.schedule(); return; }
     for (const edge of this.graph.edges) {
-      if (edge.kind === 'peer' || edge.to !== child || this.graph.nodes.find(n => n.id === edge.from)?.userStopped) continue;
+      if (edge.kind === 'peer' || edge.to !== child || this.stopped(edge.from)) continue;
       const push = edge.push!; const q = !!question && push.questions, e = error && push.errors, d = end && push.turnEnd, m = milestone && push.milestones.includes('tool-failure');
       if (!q && !e && !d && !m) continue;
       const consumed = this.localInFlight.get(edge.id);
@@ -228,10 +294,11 @@ export class AgentDelivery {
     if (!['thinking_start', 'user_inject', 'done', 'error', 'interaction'].includes(String(event.type))) return event;
     if (!origins.get(state)) return event;
     return { ...event, notificationOrigin: 'graph', ...this.pending(state.sessionId ?? ''),
-      notificationBlocked: !!state.interaction || state.pendingBgTasks.size > 0 || this.graph.nodes.find(n => n.id === state.sessionId)?.userStopped === true };
+      notificationBlocked: !!state.interaction || state.pendingBgTasks.size > 0 || this.stopped(state.sessionId ?? '') };
   }
   private schedule() {
     const states = this.deps.states();
+    for (const id of this.pendingOwnerStops.keys()) this.hasPendingOwnerStop(id, states);
     const due = this.closed || graphDraining() || (!this.reports.size && !this.superPushes.length && !this.approvals.size) || this.busy.size >= this.limits.concurrent ? Infinity
       : Math.min(...this.superPushes.filter(push => !this.superInFlight.has(push.id) && this.readySuper(this.superTargets.get(push.company), states))
         .map(push => this.superRetryAt.get(push.id) ?? 0), ...this.graph.edges.filter(e => this.reports.has(e.id) && this.readyParent(e.from, states))
@@ -256,7 +323,7 @@ export class AgentDelivery {
   }
   private readyParent(id: string, states: SessionState[]) {
     const state = states.find(s => s.sessionId === id);
-    return !this.busy.has(id) && !this.graph.nodes.find(n => n.id === id)?.userStopped && !state?.interaction && !(state && scheduledRetry(state));
+    return !this.busy.has(id) && !this.stopped(id, states) && !state?.interaction && !(state && scheduledRetry(state));
   }
   private refreshSuperTargets() {
     this.superTargets = this.superPushes.length ? this.store.superTargets() : new Map();
@@ -303,7 +370,7 @@ export class AgentDelivery {
         admission.owner.sessionId !== node.id || !admission.owner.active)) return;
       owned = this.acquireTarget(node, live);
       const state = owned.state;
-      const valid = () => !this.closed && this.store.superTargets().get(push.company)?.id === node.id && state.sessionId === node.id &&
+      const valid = () => !this.closed && !this.hasPendingOwnerStop(node.id) && this.store.superTargets().get(push.company)?.id === node.id && state.sessionId === node.id &&
         state.selection.providerId === node.providerId && sameWorkspace(state.workspaceDir, node.workspace) &&
         !state.interaction && !scheduledRetry(state) && (!admission || admission.valid());
       const admit = (veto?: () => void) => {
@@ -335,7 +402,7 @@ export class AgentDelivery {
   private valid(edge: GraphEdge, report: Report) {
     return !this.closed && (this.reports.get(edge.id) === report || this.localInFlight.get(edge.id)?.report === report)
       && this.generations.get(edge.id) === report.generation
-      && !this.graph.nodes.find(n => n.id === edge.from)?.userStopped && (!report.source.deref() || report.source.deref()?.sessionId === edge.to);
+      && !this.stopped(edge.from) && (!report.source.deref() || report.source.deref()?.sessionId === edge.to);
   }
   hasQueuedPush(ids: ReadonlySet<string>): boolean {
     return [...this.busy].some(([parent, child]) => ids.has(parent) || ids.has(child)) ||
@@ -378,7 +445,7 @@ export class AgentDelivery {
       const wasActive = !!(state.runtime?.active || state.currentProc && !state.cliDone);
       const valid = () => {
         try {
-          return !this.closed && this.approvals.get(source) === head &&
+          return !this.closed && !this.hasPendingOwnerStop(node.id) && this.approvals.get(source) === head &&
             state.sessionId === node.id && state.selection.providerId === node.providerId &&
             sameWorkspace(state.workspaceDir, node.workspace) && !state.interaction && !scheduledRetry(state) &&
             this.deps.states().filter(current => current.sessionId === sessionId).length === 1 &&
@@ -396,7 +463,7 @@ export class AgentDelivery {
   }
   private async flushParent(parent: string) {
     if (this.busy.has(parent)) return;
-    const node = this.graph.nodes.find(n => n.id === parent); if (!node || node.userStopped) return;
+    const node = this.graph.nodes.find(n => n.id === parent); if (!node || node.userStopped || this.hasPendingOwnerStop(parent)) return;
     const live = this.deps.states().find(s => s.sessionId === parent); if (live && (live.interaction || scheduledRetry(live))) return;
     let selected = this.graph.edges.flatMap(edge => {
       const report = this.reports.get(edge.id); if (!report) return [];
@@ -477,8 +544,12 @@ export class AgentDelivery {
         this.store.recordReverse(ids, selected.some(i => i.report.error) ? 'Child error report' : question ? 'Child question report' : 'Child turn report', question);
       }
     } catch (error) {
-      // A veto at the frame after local consumption (SP-A6): the report is a queue entry again, not a Retry candidate.
-      if (locallyConsumed && error instanceof HubWriteRefused && FRAME_VETOES.has(error.code)) this.requeueVetoed(selected, retireRetry);
+      // A veto at the frame after local consumption (SP-A6): the report is a queue entry again, not a Retry candidate. So
+      // after a runtime Stop before the write (SP-A6 A6-2), typed at its source; a validator's cancellation keeps A6-1's
+      // Retry owner, and a report that an owner Stop dropped stays dropped (requeueVetoed needs the consumed entry).
+      if (locallyConsumed && (error instanceof HubWriteRefused && FRAME_VETOES.has(error.code) || error instanceof StoppedBeforeTurnWrite)) {
+        this.requeueVetoed(selected, retireRetry);
+      }
       // No blind retry of an ambiguously submitted native input. A proven non-write still owes its facts, and those
       // received during the send: they go out together as a new operation, as they would with the switch off.
       if (operationKey && provenUnwritten(error)) this.keepUnwritten(selected, true);
@@ -521,9 +592,10 @@ export class AgentDelivery {
   // candidate is retired in the same synchronous step, so the report has one owner.
   private requeueVetoed(selected: { edge: GraphEdge; report: Report }[], retireRetry?: () => void) {
     if (this.reports.size + selected.length > this.limits.reports || !selected.every(({ edge, report }) =>
-      !this.reports.has(edge.id) && this.valid(edge, report))) return;
+      !this.reports.has(edge.id) && this.valid(edge, report))) return false;
     for (const { edge, report } of selected) this.reports.set(edge.id, report);
     retireRetry?.();
+    return true;
   }
   stats() { return { reports: this.reports.size, bytes: [...this.reports.values()].reduce((n, r) => n + 256 + Buffer.byteLength(r.question ?? ''), 0), timers: this.timer ? 1 : 0, active: this.busy.size }; }
   dispose() {
@@ -533,6 +605,7 @@ export class AgentDelivery {
     this.superInbox = undefined;
     this.unsubscribe(); if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.timerDue = undefined;
     this.reports.clear(); this.localInFlight.clear(); this.approvals.clear(); this.superPushes.length = 0; this.generations.clear(); this.lastAttempt.clear();
+    this.pendingOwnerStops.clear();
     for (const owned of this.owners.values()) owned.release(true);
     this.owners.clear();
   }

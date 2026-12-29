@@ -11,6 +11,63 @@ const { AgentGraphService, agentGraphService, handleAgentGraphRequest } = requir
 const node = id => ({ id, providerId: 'claude', role: 'work', title: id, workspace: dir, company: 'inventory', goal: 'stock', createdAt: 1, updatedAt: 1 });
 const socket = () => { const ws = new EventEmitter(); ws.readyState = 1; ws.bufferedAmount = 0; ws.frames = []; ws.send = text => ws.frames.push(JSON.parse(text)); return ws; };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+test('an unwritten Codex terminal reaches the panel with a locked graph and a pending forward', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { getOrCreateChannel, destroyChannel } = require('../out/backend/channel');
+  const workspace = path.join(dir, 'unwritten-terminal');
+  fs.mkdirSync(workspace);
+  const store = new AgentGraph(path.join(workspace, 'graph.sqlite'));
+  const parent = 'codex:inventory-parent', child = 'codex:inventory-child';
+  store.link(parent, child, 'delegates', [
+    { ...node(parent), providerId: 'codex', workspace, role: 'orchestrator' },
+    { ...node(child), providerId: 'codex', workspace },
+  ]);
+  store.recordForward(parent, child, 'Check the inventory');
+  assert.equal(store.snapshot().edges[0].forward.awaitingReply, true);
+  const service = new AgentGraphService(store);
+  const channel = getOrCreateChannel(workspace);
+  try {
+    const ws = socket();
+    channel.addClient(ws, true);
+    const state = channel.getClientState(ws);
+    state.sessionId = child;
+    state.selection.providerId = 'codex';
+    state.broadcast(JSON.stringify({ type: 'thinking_start' }));
+    const competing = new DatabaseSync(store.file);
+    let writeError;
+    try {
+      competing.exec('BEGIN IMMEDIATE');
+      try {
+        state.broadcast(JSON.stringify({ type: 'done', interrupted: true, unwritten: true }));
+      } catch (error) {
+        writeError = error;
+      } finally {
+        competing.exec('ROLLBACK');
+      }
+    } finally {
+      competing.close();
+    }
+    const terminals = ws.frames.filter(frame => frame.type === 'done');
+    assert.equal(terminals.length, 1, 'panel must get exactly one terminal: ' + (writeError?.message ?? 'no exception'));
+    assert.equal(writeError, undefined);
+    assert.equal(terminals[0].interrupted, true);
+    assert.equal(terminals[0].unwritten, true);
+    assert.equal(store.snapshot().edges[0].forward.awaitingReply, true, 'unwritten terminal is not a forward reply');
+
+    state.broadcast(JSON.stringify({ type: 'thinking_start' }));
+    state.broadcast(JSON.stringify({ type: 'done' }));
+    assert.equal(store.snapshot().edges[0].forward.awaitingReply, false, 'a written turn still resolves a forward');
+
+    assert.equal(channel.replayHistory(ws), true);
+    const replay = ws.frames.findLast(frame => frame.type === 'sessionLoaded');
+    assert.equal(replay?.id, child);
+    assert.deepEqual(replay.messages.map(message => message.outcome), ['stopped', 'success'],
+      'replay keeps the unwritten turn stopped and reports the written turn as successful');
+  } finally {
+    service.dispose();
+    destroyChannel(workspace);
+  }
+});
 test('S2-I3 filtered unrelated events and status reads do not list native history repeatedly', async () => {
   const store = new AgentGraph(path.join(dir, 'titles.sqlite')); store.putNodes([node('cold')]); let calls = 0;
   const service = new AgentGraphService(store, () => [], async () => { calls++; return []; }); const ws = socket(), unrelated = createSessionState(dir); unrelated.sessionId = 'outside';
