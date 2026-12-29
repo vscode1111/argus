@@ -620,16 +620,50 @@ export function findClaudeGlobalSession(sessionId: string): GlobalSessionSummary
 // that carries a `cwd` string.
 function readCwd(files: Array<{ full: string; mtime: number }>): string | null {
   for (const { full } of files) {
-    let content: string;
-    try { content = fs.readFileSync(full, 'utf8'); } catch { continue; }
-    for (const line of content.split(/\r?\n/)) {
-      if (!line) continue;
-      let o: { cwd?: unknown };
-      try { o = JSON.parse(line); } catch { continue; }
-      if (typeof o.cwd === 'string' && o.cwd) return o.cwd;
-    }
+    const cwd = readFirstCwd(full);
+    if (cwd) return cwd;
   }
   return null;
+}
+
+const CWD_CHUNK_BYTES = 64 * 1024;
+
+// Reads only up to the first record with a `cwd`, normally in the first kilobyte. This runs
+// synchronously on every ?session= connection, and reading a whole 100 MB transcript there
+// blocked the daemon for up to a second per connection.
+function readFirstCwd(full: string): string | null {
+  let fd: number;
+  try { fd = fs.openSync(full, 'r'); } catch { return null; }
+  try {
+    const chunk = Buffer.alloc(CWD_CHUNK_BYTES);
+    let partial: Buffer[] = [];
+    for (;;) {
+      const size = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (!size) return cwdOf(Buffer.concat(partial));
+      let from = 0;
+      for (let at = chunk.indexOf(10); at !== -1 && at < size; at = chunk.indexOf(10, from)) {
+        const cwd = cwdOf(Buffer.concat([...partial, chunk.subarray(from, at)]));
+        if (cwd) return cwd;
+        partial = [];
+        from = at + 1;
+      }
+      // Copied: the chunk buffer is reused by the next read.
+      if (from < size) partial.push(Buffer.from(chunk.subarray(from, size)));
+    }
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function cwdOf(line: Buffer): string | null {
+  try {
+    const { cwd } = JSON.parse(line.toString('utf8')) as { cwd?: unknown };
+    return typeof cwd === 'string' && cwd ? cwd : null;
+  } catch {
+    return null;
+  }
 }
 
 // A tool_result's content can be a string or an array of content blocks; flatten
