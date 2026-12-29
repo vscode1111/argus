@@ -10,7 +10,7 @@ import { startIdleQueue } from './detachedSend';
 import { watchSession } from './sessionWatch';
 import { agentGraphService, handleAgentGraphRequest } from './agentGraphRequests';
 import { agentRetryPending, notifyAgentGraph, observeAgentGraph, onAgentGraphChange } from './agentGraphLive';
-import { AgentDelivery, installAgentDelivery, stopAgentDelivery, manualAgentInput } from './agentDelivery';
+import { AgentDelivery, installAgentDelivery, stopAgentDelivery, manualAgentInput, pendingOwnerStopId, resumeAgentDelivery } from './agentDelivery';
 import { selectionFor, records, sameWorkspace } from './providers/store';
 import { handleProviderRequest } from './providers/requests';
 import { abortPendingStop } from './providers/claudeExecution';
@@ -297,7 +297,7 @@ export function attachClientHandlers(
 
   let mutations = Promise.resolve();
   let selectionBlocked = false;
-  const ordered = new Set(['send', 'steer', 'retry', 'stop', 'forceError', 'newSession', 'resumeSession', 'refreshSession', 'reserveAgentTurn', 'releaseAgentTurn', 'linkAgents', 'updateAgentScope', 'switchProvider', 'configureSession', 'queueSessionConfiguration', 'switchModel', 'switchEffort', 'switchThinking', 'saveProviderDefault', 'providerResponse', 'toolAnswer']);
+  const ordered = new Set(['send', 'steer', 'retry', 'stop', 'resumeAgentDelivery', 'forceError', 'newSession', 'resumeSession', 'refreshSession', 'reserveAgentTurn', 'releaseAgentTurn', 'linkAgents', 'updateAgentScope', 'switchProvider', 'configureSession', 'queueSessionConfiguration', 'switchModel', 'switchEffort', 'switchThinking', 'saveProviderDefault', 'providerResponse', 'toolAnswer']);
   const workerMutations = new Set([...ordered, 'deleteSession']);
   // With the interlock on, an owner Stop also fences on arrival every admission already waiting
   // on the Hub (row 11), so a mutation queued ahead of it cannot hold the Stop past the write.
@@ -306,6 +306,8 @@ export function attachClientHandlers(
   const retargeting = new Set(['newSession', 'resumeSession', 'refreshSession', 'switchProvider']);
   let retargetsQueued = 0;
   const hostDenied = (agentToken: unknown) => agentToken === undefined && !!hooks.hostWorkerControl && !hooks.hostWorkerControl();
+  const deliveryOwner = (agentToken?: unknown) => ws.readyState === 1 && isUiClient(ws) && agentToken === undefined &&
+    !hooks.strictTarget && !hostDenied(undefined) && !selectionBlocked && !retargetsQueued && !channel.getViewingSessionId(ws);
   const fenceStopOnArrival = (data: Buffer) => {
     let msg: { agentToken?: unknown; expectedSessionId?: unknown; expectedWorkspace?: unknown };
     try { msg = JSON.parse(data.toString()); } catch { return; }
@@ -336,6 +338,7 @@ export function attachClientHandlers(
       expectedInteractionId?: string;
       expectedSessionId?: string;
       expectedWorkspace?: string;
+      stopAttemptId?: string;
       requestId?: unknown;
       selectionRequestId?: unknown;
       text?: string;
@@ -374,7 +377,7 @@ export function attachClientHandlers(
     }
     if (msg.type === 'watchSession') { await watchSession(ws, msg); return; }
     if (await handleAgentCommand(ws, channel, msg as unknown as Record<string, unknown>, agentGraphService().store, st => { if (!st.sendLog) initChannelSession(st, model); }, !!hooks.strictTarget)) return;
-    const guarded = new Set(['send', 'steer', 'retry', 'stop', 'clear', 'forceError', 'toolAnswer', 'providerResponse', 'queueSessionConfiguration', 'configureSession', 'renameSession', 'deleteSession', 'switchModel', 'switchEffort', 'switchThinking', 'switchProvider']);
+    const guarded = new Set(['send', 'steer', 'retry', 'stop', 'resumeAgentDelivery', 'clear', 'forceError', 'toolAnswer', 'providerResponse', 'queueSessionConfiguration', 'configureSession', 'renameSession', 'deleteSession', 'switchModel', 'switchEffort', 'switchThinking', 'switchProvider']);
     let controlledState = s;
     const expectedTarget = channel.getViewingSessionId(ws) ?? s.sessionId;
     const slotAdmission = msg.type === 'send' ? workerSlotInputGuard(ws, s, msg.agentToken, msg.mode) : undefined;
@@ -440,7 +443,7 @@ export function attachClientHandlers(
       if (ws.readyState === 1) ws.send(JSON.stringify(reply));
       return;
     }
-    if (selectionBlocked && ['send', 'steer', 'retry', 'stop', 'clear', 'forceError', 'toolAnswer', 'providerResponse', 'configureSession', 'queueSessionConfiguration', 'switchProvider', 'switchModel', 'switchEffort', 'switchThinking'].includes(msg.type)) {
+    if (selectionBlocked && ['send', 'steer', 'retry', 'stop', 'resumeAgentDelivery', 'clear', 'forceError', 'toolAnswer', 'providerResponse', 'configureSession', 'queueSessionConfiguration', 'switchProvider', 'switchModel', 'switchEffort', 'switchThinking'].includes(msg.type)) {
       ws.send(JSON.stringify({ type: 'providerNotice', requestId: msg.requestId, error: true, message: 'Select a conversation before continuing.' })); return;
     }
     if (await handleProviderRequest(ws, channel, msg, st => { if (!st.sendLog) initChannelSession(st, model); }, checkControl, () => controlAdmission?.admitted(), invalidateDeletedSessionLoads)) return;
@@ -451,6 +454,10 @@ export function attachClientHandlers(
 
     if (msg.type === 'webviewReady') {
       ws.send(JSON.stringify(selectionMessage(s)));
+      if (deliveryOwner() && pendingOwnerStopId(s) &&
+          (hasApprovalHost(ws) || !agentGraphService().isExpandedWorker(s.sessionId))) {
+        sendDeliveryResumeNotice(s, ws, 'Automatic delivery is paused after Stop.');
+      }
       // Deep link (?session=): replay is deferred to here so it is sent after React
       // mounts and registers its message listener. addClient uses skipReplay=true for
       // live-attaches precisely so this handler owns the first replay.
@@ -814,7 +821,7 @@ export function attachClientHandlers(
       if (hubInterlockEnabled() && !hubControlAllowed(ws, s, msg)) return;
       try {
         if (!hubInterlockEnabled()) stopAgentDelivery(s);
-        else stopDeliveryForStop(s);
+        else stopDeliveryForStop(s, deliveryOwner(msg.agentToken) ? ws : undefined);
         s.runtime?.cancelConfiguration?.('Conversation stopped');
         if (!s.errorRetry?.cancel(true)) await (s.runtime ?? runtime(s)).stop();
         if (msg.requestId && ws.readyState === 1) ws.send(JSON.stringify({ type: 'sessionStopAccepted', requestId: msg.requestId, sessionId }));
@@ -822,6 +829,16 @@ export function attachClientHandlers(
         if (!msg.requestId) throw error;
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'providerNotice', requestId: msg.requestId, code: 'graph_stop_failed',
           error: true, message: 'Unable to stop the session' }));
+      }
+    } else if (msg.type === 'resumeAgentDelivery') {
+      if (!hubInterlockEnabled() || !deliveryOwner(msg.agentToken) || !msg.expectedSessionId ||
+          !msg.expectedWorkspace || typeof msg.stopAttemptId !== 'string') return;
+      try {
+        const resumed = resumeAgentDelivery(s, msg.stopAttemptId);
+        ws.send(JSON.stringify({ type: 'providerNotice', requestId: msg.requestId, error: !resumed,
+          message: resumed ? 'Automatic delivery resumed.' : 'This Stop is no longer current.' }));
+      } catch {
+        sendDeliveryResumeNotice(s, ws, 'Could not resume automatic delivery.', msg.stopAttemptId);
       }
     } else if (msg.type === 'newSession') {
       selectionBlocked = false;
@@ -1010,8 +1027,19 @@ function hubControlAllowed(ws: WebSocket, s: SessionState, msg: { agentToken?: u
   return true;
 }
 // With the interlock on, a delivery bookkeeping failure must not keep the provider Stop from running.
-function stopDeliveryForStop(s: SessionState): void {
-  try { stopAgentDelivery(s); } catch (error) { s.sendLog('error', `Stop: agent delivery cleanup failed: ${(error as Error).message}`); }
+function stopDeliveryForStop(s: SessionState, owner?: WebSocket): void {
+  try { stopAgentDelivery(s); } catch (error) {
+    s.sendLog('error', `Stop: agent delivery cleanup failed: ${(error as Error).message}`);
+    if (owner && pendingOwnerStopId(s)) sendDeliveryResumeNotice(s, owner, 'Could not save Stop. Automatic delivery is paused.');
+  }
+}
+function sendDeliveryResumeNotice(s: SessionState, ws: WebSocket, message: string, expectedAttempt?: string): void {
+  const stopAttemptId = pendingOwnerStopId(s);
+  const resumeDelivery = stopAttemptId && s.sessionId && (!expectedAttempt || expectedAttempt === stopAttemptId)
+    ? { expectedSessionId: s.sessionId, expectedWorkspace: s.workspaceDir, stopAttemptId } : undefined;
+  if (ws.readyState === 1) {
+    try { ws.send(JSON.stringify({ type: 'providerNotice', error: true, message, resumeDelivery })); } catch { /* closing */ }
+  }
 }
 // The connection list names the session behind every socket; a hidden one is left unnamed.
 function withoutHiddenSessions(clients: ClientInfo[]): ClientInfo[] {

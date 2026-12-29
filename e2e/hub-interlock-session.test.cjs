@@ -64,7 +64,8 @@ before(async () => {
   const rpc = {
     pid: 4343, start: async () => { const gate = startGate; startGate = undefined; if (gate) await gate.promise; }, dispose: () => {}, respond() {}, reject() {},
     request: async (method, input, beforeWrite, afterWrite, onResult) => {
-      atCodexFrame?.(method);
+      const frameHold = atCodexFrame?.(method);
+      if (frameHold) await frameHold;
       beforeWrite?.();
       calls.push({ method, input });
       if (method === 'thread/resume' && resumeGate) {
@@ -1224,13 +1225,19 @@ for (const queued of [false, true]) {
     fixture.delivery.deps.send = async (...args) => { args[0].errorRetry?.beginTurn(); return deliver(...args); };
     // The socket Stop reaches this scheduler, as the installed one would be reached.
     const stopDelivery = agentDelivery.stopAgentDelivery;
+    const pendingStopId = agentDelivery.pendingOwnerStopId;
+    const resumeDelivery = agentDelivery.resumeAgentDelivery;
     agentDelivery.stopAgentDelivery = s => fixture.delivery.stop(s);
+    agentDelivery.pendingOwnerStopId = s => fixture.delivery.pendingStopId(s);
+    agentDelivery.resumeAgentDelivery = (s, attempt) => fixture.delivery.resume(s, attempt);
     const logs = [], sendLog = state.sendLog;
     state.sendLog = (level, message) => { logs.push(message); sendLog(level, message); };
     const gate = validateGate = deferred();
     let lock;
     t.after(() => {
       agentDelivery.stopAgentDelivery = stopDelivery; state.sendLog = sendLog; validateGate = undefined; gate.resolve();
+      agentDelivery.pendingOwnerStopId = pendingStopId;
+      agentDelivery.resumeAgentDelivery = resumeDelivery;
       if (lock) lock.close();
     });
     await request(ws, { type: 'getSessionControl' }, 'sessionControl');
@@ -1268,6 +1275,18 @@ for (const queued of [false, true]) {
     const stoppedAt = Date.now();
     while (Date.now() - stoppedAt < 8000 && !starts().length) { await fixture.flush(); await settle(100); }
     assert.deepEqual([starts().length, fixture.delivery.stats().reports], [0, 0], 'the stopped conversation started a report turn');
+
+    const notice = await reply(ws, frame => !!frame.resumeDelivery, 'the owner resume action');
+    assert.equal(notice.resumeDelivery.expectedSessionId, parent);
+    const resume = { type: 'resumeAgentDelivery', ...notice.resumeDelivery };
+    const wrongSession = await request(ws, { ...resume, expectedSessionId: 'codex:another-session' }, 'providerNotice');
+    assert.equal(wrongSession.code, 'agent_forbidden');
+    const staleAttempt = await request(ws, { ...resume, stopAttemptId: randomUUID() }, 'providerNotice');
+    assert.equal(staleAttempt.error, true);
+    assert.equal(fixture.delivery.pendingStopId(state), notice.resumeDelivery.stopAttemptId);
+    const resumed = await request(ws, resume, 'providerNotice');
+    assert.equal(resumed.error, false);
+    assert.equal(fixture.delivery.pendingStopId(state), undefined);
   });
 }
 
@@ -1514,6 +1533,14 @@ for (const provider of ['Codex', 'Claude']) {
     for (let i = 0; i < 2; i++) { await finish(); await fixture.flush(); await settle(60); }
     assert.deepEqual(texts(), [], 'a scheduler flush wrote the report without Retry');
     const copies = [await shown()];
+    if (codex) {
+      const lifecycle = socket.seen.slice(eventMark).filter(frame => frame.type === 'thinking_start' || frame.type === 'done');
+      assert.deepEqual(lifecycle.map(frame => frame.type), ['thinking_start', 'done'],
+        'the frame refusal must end the announced turn before the owner retries');
+      assert.equal(lifecycle[1].interrupted, true);
+      assert.equal(lifecycle[1].unwritten, true, 'the terminal frame cannot report a completed provider turn');
+      assert.equal(runtimeOf(state), initial, 'the refused frame keeps the same runtime for Retry');
+    }
     send(socket, { type: 'retry' });
     await until(() => texts().length === 1, 'manual Retry wrote the report');
     copies.push(await shown());
@@ -1525,6 +1552,74 @@ for (const provider of ['Codex', 'Claude']) {
     assert.deepEqual(copies, codex ? [1, 1] : [0, 1], 'copies shown before and after the owner Retry');
   });
 }
+
+test('SP-A6h the refused Codex report ends before a successor starts', async t => {
+  const ws = await panel('report-terminal-order');
+  const initial = await firstTurn(ws, 'Count the shelf stock');
+  await complete(initial);
+  const state = initial.state;
+  enableUnbound(state.sessionId);
+  const fixture = retryGuardDelivery(t, state, true);
+  await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+  const eventMark = ws.seen.length;
+  const wireMark = calls.length;
+  const starts = () => calls.slice(wireMark).filter(frame => frame.method === 'turn/start');
+  const lifecycle = () => ws.seen.slice(eventMark).filter(frame => frame.type === 'thinking_start' || frame.type === 'done');
+
+  const releaseFrame = deferred();
+  const successor = 'Recount the shelf stock';
+  const sendInput = initial.send;
+  const snapshot = fixture.graph.snapshot;
+  let entered = false, failRead = false, failedReads = 0, successorEntered = false;
+  atCodexFrame = method => {
+    if (method !== 'turn/start' || entered) return;
+    entered = true;
+    return releaseFrame.promise.then(() => { failRead = true; });
+  };
+  fixture.graph.snapshot = function (...args) {
+    if (failRead) {
+      failRead = false;
+      failedReads++;
+      throw Error('Fixture final graph read failed once');
+    }
+    return snapshot.apply(this, args);
+  };
+  initial.send = function (input, ...args) {
+    const pending = sendInput.call(this, input, ...args);
+    if (input.text === successor) successorEntered = true;
+    return pending;
+  };
+  t.after(() => {
+    atCodexFrame = undefined;
+    fixture.graph.snapshot = snapshot;
+    initial.send = sendInput;
+    releaseFrame.resolve();
+  });
+
+  fixture.delivery.observe(fixture.child, { type: 'done' });
+  const flushing = fixture.flush();
+  await until(() => entered, 'the report reached its held final frame');
+  send(ws, { type: 'send', mode: 'plan', text: successor });
+  await until(() => successorEntered, 'the successor queued on the held runtime');
+  assert.equal(starts().length, 0, 'neither input writes while the final frame is held');
+
+  releaseFrame.resolve();
+  await flushing;
+  // A send already waiting on the refused start inherits its cancellation on the base and candidate.
+  await until(() => ws.seen.slice(eventMark).some(frame => frame.type === 'providerNotice' && frame.error),
+    'the queued successor receives the inherited refusal');
+  assert.deepEqual([failedReads, starts().length], [1, 0]);
+  assert.deepEqual(lifecycle().map(frame => frame.type), ['thinking_start', 'done'],
+    'the refused report must end before any successor start');
+  assert.equal(lifecycle()[1].unwritten, true);
+
+  send(ws, { type: 'send', mode: 'plan', text: successor });
+  await until(() => starts().length === 1 && initial.activeTurnId, 'the successor writes after the refused terminal');
+  await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+  assert.equal(starts()[0].input.input[0].text, successor);
+  assert.deepEqual(lifecycle().map(frame => frame.type), ['thinking_start', 'done', 'thinking_start']);
+  await complete(initial);
+});
 
 // SP-A6 slice A6-1. A Claude report consumed locally and then vetoed at stdin goes back to the queue and its Retry
 // candidate is retired: after the thaw it is delivered exactly once, by the scheduler, and Retry resends nothing. An

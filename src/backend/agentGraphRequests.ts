@@ -35,7 +35,9 @@ export class AgentGraphService {
     private readTitles = (providerId: string, workspace: string, ids: readonly string[]) => provider(providerId).listTitles(workspace, ids)) {
     this.stored = store.snapshot({ projectSuper: true });
     this.unsubscribe = [store.onChange(() => { this.stored = store.snapshot({ projectSuper: true }); this.schedule(); }), onAgentGraphChange((state, event) => {
-      if (state?.sessionId && (event?.type === 'done' || event?.type === 'error' || event?.type === 'interaction' && event.request)
+      // A pre-write terminal ends the panel's staged turn without answering a forward.
+      if (state?.sessionId && (event?.type === 'done' && event.unwritten !== true ||
+        event?.type === 'error' || event?.type === 'interaction' && event.request)
         && this.stored.edges.some(e => e.to === state.sessionId && e.forward?.awaitingReply)) store.resolveForward(state.sessionId);
       if (event?.type === 'sessionRenamed' && typeof event.id === 'string') {
         if (!this.knownIds.has(event.id)) return;

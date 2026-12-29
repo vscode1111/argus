@@ -175,7 +175,7 @@ export class AgentGraph {
     }
   }
   private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void, afterPersist?: () => void,
-    wrapRollback?: (error: unknown) => Error, onPublishFailure?: () => void): T {
+    wrapRollback?: (error: unknown) => Error, onPublishFailure?: () => void, onCommitted?: (value: T) => void): T {
     let changed = false;
     const value = this.database(db => {
       db.exec('BEGIN IMMEDIATE');
@@ -202,6 +202,7 @@ export class AgentGraph {
         throw !committing && wrapRollback ? wrapRollback(error) : error;
       }
     });
+    onCommitted?.(value);
     if (changed) this.publishChange(onPublishFailure);
     return value;
   }
@@ -395,13 +396,16 @@ export class AgentGraph {
       } finally { db.exec('ROLLBACK'); }
     }, true);
   }
-  setUserStopped(id: string, stopped: boolean): void {
+  setUserStopped(id: string, stopped: boolean, committed?: () => void): void {
     id = sessionId(id); if (typeof stopped !== 'boolean') throw Error('invalid_graph_stop');
     this.write(graph => {
       const node = graph.nodes.find(n => n.id === id);
-      if (!node) return;
+      if (!node) return false;
       if (stopped && this.sealedVersion) node.stopGeneration = (node.stopGeneration ?? 0) + 1;
       if (!!node.userStopped !== stopped) node.userStopped = stopped;
+      return true;
+    }, undefined, undefined, undefined, undefined, found => {
+      if (found || !stopped) committed?.();
     });
   }
   supersedeIdle(id: string): void {

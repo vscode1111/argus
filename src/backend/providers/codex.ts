@@ -23,6 +23,9 @@ import { commitHubWrite, hubInterlockEnabled, HubStartRefused, HubWriteRefused, 
 // Correction 5: reports whose original start had its native write accepted, whether or not its reply has come yet.
 const writtenReports = new WeakSet<object>();
 
+// The frame refusal still publishes the report's staged start for an owner Retry.
+class ReportFrameCancelled extends AdmissionCancelled {}
+
 function nativeId(id: string): string {
   if (!/^codex:[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('Invalid conversation id');
   return id.slice(6);
@@ -688,6 +691,10 @@ export class CodexSession implements AgentSession {
         if (admission?.detached || admission?.approvalNotice) this.state.lastMessage = previousMessage;
         this.relayTransition = undefined;
         if (this.idleTimer) clearTimeout(this.idleTimer);
+        if (error instanceof ReportFrameCancelled) {
+          this.completionNotificationBody = null;
+          this.emit({ type: 'done', interrupted: true, unwritten: true });
+        }
         throw error;
       }
       this.fail(error as Error);
@@ -902,8 +909,12 @@ export class CodexSession implements AgentSession {
           this.rpc.observeProviderEnd?.(hubGate);
         }
         // Revalidate the captured report at the frame, check its authority, then admit it.
-        if (automaticUnbound) consume();
-        else localVeto?.();
+        if (automaticUnbound) {
+          try { consume(); } catch (error) {
+            if (error instanceof AdmissionCancelled && !(error instanceof StoppedBeforeTurnWrite)) throw new ReportFrameCancelled();
+            throw error;
+          }
+        } else localVeto?.();
         this.longBuild?.begin();
         return;
       }

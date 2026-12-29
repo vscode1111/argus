@@ -509,11 +509,12 @@ function applyMsg(entry: SessionEntry, p: Record<string, unknown>): void {
         const blocks = [...entry.snapshot.blocks];
         const content = blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('');
         const hasBg = typeof p.pendingBackgroundTasks === 'number' && (p.pendingBackgroundTasks as number) > 0;
+        const wasUnwrittenStop = p.unwritten === true && p.interrupted === true;
         entry.history.push({
           id: nextMsgId(), role: 'assistant', content,
           thinking: entry.snapshot.thinking || undefined,
           blocks: blocks.length > 0 ? blocks : undefined,
-          outcome: hasBg ? 'background_waiting' : 'success',
+          outcome: hasBg ? 'background_waiting' : wasUnwrittenStop ? 'stopped' : 'success',
           bgTasksPending: hasBg ? p.pendingBackgroundTasks as number : undefined,
           bgTasksSince: hasBg ? p.backgroundTasksSince as number | undefined : undefined,
         });
