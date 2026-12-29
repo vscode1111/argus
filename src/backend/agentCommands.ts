@@ -154,7 +154,11 @@ export function authorizeAgent(store: AgentGraph, token: unknown, state: Session
   throw Error('agent_forbidden');
 }
 export function cancelAgentClaim(ws: WebSocket) { bySocket.get(ws)?.close(); }
-/** Task launches that ended without a bind. Retry and the automatic retries can still resend their prompt. */
+/**
+ * Task launches that ended without a bind. Retry and the automatic retries can still resend their prompt. A resend is
+ * matched by its text, not by the `lastMessage` object: Codex replaces `lastMessage` with a copy on every send, retries
+ * included, and the error retry keeps its own copy of the input. A later successful bind of the same session retires it.
+ */
 const endedLaunches = new WeakMap<SessionState, { launch: Reservation; prompt: string }>();
 const refusedTaskBinds = new WeakSet<Reservation>();
 /**
@@ -673,6 +677,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
           : store.bindWorker(company, goal, key, parent, child, r.revision!, slotBinding
             ? { binding: slotBinding, admit: (scope, graph, archived) => admitSlots(scope, graph, archived, r) } : undefined);
         r.bound = true;
+        endedLaunches.delete(state);
         ownWorker(r);
         store.recordForward(parent.id, child.id, 'Parent input');
         r.off?.(); watchSettlement(r, channel);
