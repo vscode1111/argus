@@ -4,7 +4,7 @@ import { getCliLaunchCount, resetCliLaunchCount } from './providers/claudeExecut
 import { runtime, providerForSession, restoreSelection, selectionMessage, installRuntimeOwnership } from './providers/registry';
 import { agentIdentity } from './agentIdentity';
 import { beginPendingInput } from './agentPendingInputs';
-import { handleAgentCommand, authorizeAgent, agentClaimAllowsConfiguration, cancelAgentClaim, agentCaller, disposeAgentCommands, borrowSessionEntry, reservedAgentTurnAdmission, isAgentTurnReserved, workerSlotInputGuard } from './agentCommands';
+import { handleAgentCommand, authorizeAgent, agentClaimAllowsConfiguration, cancelAgentClaim, agentCaller, disposeAgentCommands, borrowSessionEntry, reservedAgentTurnAdmission, isAgentTurnReserved, workerSlotInputGuard, reservedLaunchCheck } from './agentCommands';
 import { hasApprovalHost, isProtectedApproval, managedApprovalAvailable, projectApprovalHistory, registerApprovalHost } from './managedApproval';
 import { startIdleQueue } from './detachedSend';
 import { watchSession } from './sessionWatch';
@@ -415,7 +415,7 @@ export function attachClientHandlers(
     if (['newSession', 'resumeSession', 'switchProvider', 'clear'].includes(msg.type) || msg.type === 'send' && msg.text?.trim() === '/clear') cancelAgentClaim(ws);
     const admitReservedTurn = msg.type === 'send' || (msg.type === 'providerResponse' && s.interaction && !s.interaction.async && s.interaction.id === msg.id)
       ? reservedAgentTurnAdmission(ws, s, msg.agentToken, msg.type) : undefined;
-    const controlAdmission = !admitReservedTurn && msg.agentToken === undefined && !hooks.strictTarget && msg.expectedSessionId === undefined && msg.expectedWorkspace === undefined && msg.type !== 'steer' && msg.expectedInteractionId === undefined ? undefined : { valid: () => { try { checkControl();
+    const controlAdmission = !admitReservedTurn && !slotAdmission && msg.agentToken === undefined && !hooks.strictTarget && msg.expectedSessionId === undefined && msg.expectedWorkspace === undefined && msg.type !== 'steer' && msg.expectedInteractionId === undefined ? undefined : { valid: () => { try { checkControl();
       if (msg.expectedInteractionId !== undefined && (typeof msg.expectedInteractionId !== 'string' || !controlledState.interaction?.async || controlledState.interaction.id !== msg.expectedInteractionId)) return false;
       return msg.type !== 'steer' || !!(controlledState.runtime?.active || controlledState.currentProc && !controlledState.cliDone) && !controlledState.interaction && !controlledState.errorRetry?.pending && !controlledState.watchdog?.state.retrying; } catch { return false; } }, admitted: () => {
       admitReservedTurn?.();
@@ -1041,6 +1041,9 @@ function handleSend(s: SessionState, msg: TurnInput, manual = false, admission?:
   });
 }
 async function sendSession(s: SessionState, msg: TurnInput, admission?: SendAdmission): Promise<void> {
+  // Before the provider writes, check an open task launch or a retry of the prompt from an unbound launch.
+  const launch = reservedLaunchCheck(s, msg._silent && !msg._askResume ? msg.text ?? '' : undefined);
+  if (launch) { const inner = admission; admission = { ...inner, valid: () => launch() && (inner?.valid() ?? true), admitted: () => inner?.admitted() }; }
   const finish = beginPendingInput(s);
   try {
     if (admission && !admission.valid()) throw Error('Input is no longer eligible for this session');

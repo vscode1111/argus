@@ -408,6 +408,10 @@ export class AgentGraph {
     id = sessionId(id);
     return this.database(db => !!db.prepare('SELECT 1 FROM graph_transfer_enrollment WHERE sessionId=?').get(id), true);
   }
+  isCompanySuperRegistered(company: string, id: string): boolean {
+    return this.database(db => !!db.prepare('SELECT 1 FROM graph_super_registration WHERE company=? AND sessionId=?')
+      .get(company, sessionId(id)), true);
+  }
   superTargets(): Map<string, GraphNode> {
     return this.database(db => {
       db.exec('BEGIN');
