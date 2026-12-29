@@ -260,8 +260,7 @@ export async function deliver(sessionId: string, message: PushMessage, log: (msg
 export function notifyPush(state: PushState, event: Record<string, unknown>): void {
   try {
     if (event.type !== 'done' && event.type !== 'tool_start') return;
-    if (!readConfig().notifyOnComplete) return;
     const message = pushMessageFor(state, event);
-    if (message && state.sessionId) void deliver(state.sessionId, message, console.log);
+    if (message && state.sessionId && readConfig().notifyOnComplete) void deliver(state.sessionId, message, console.log);
   } catch { /* a push problem must never disturb the session */ }
 }

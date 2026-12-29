@@ -9,7 +9,7 @@ import { AppServerRpc, ProviderRequestError, object, array, string, type JsonObj
 import { reportRetryMessage, stageInputEvents, unpublishedReportRetries } from './nativeInput';
 import { records, sessionRecord, saveSession, forgetSession, sameWorkspace, physicalWorkspaceIdentity } from './store';
 import type { ProviderInteraction, ProviderModel, ProviderSelection } from '../../shared/provider';
-import { readConfig } from '../config';
+import { readConfig, readWatchdogConfig } from '../config';
 import { noteCodexUsage } from '../sessionStats';
 import { readHistoryItems } from './codexHistory';
 import { vpnMode } from '../providerVpn';
@@ -495,7 +495,7 @@ export class CodexSession implements AgentSession {
 
   private armIdleTimer(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    const config = readConfig();
+    const config = readWatchdogConfig();
     const longBuild = this.longBuild;
     if (!this.busy || this.terminalStorage || this.interactions.size || this.stopping || !config.watchdogEnabled) return;
     this.idleTimer = setTimeout(() => {

@@ -635,7 +635,10 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
 
   httpServer.on('upgrade', (req: IncomingMessage, socket, head) => {
     if (!runtimeReady) { socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
-    if (!req.url?.startsWith('/agent')) return;
+    if (!req.url?.startsWith('/agent')) {
+      socket.destroy();
+      return;
+    }
     if (!originAllowed(req.headers.origin ?? '')) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();

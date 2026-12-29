@@ -7,6 +7,7 @@ import { resolveCodexBinary } from './executable';
 import { noteCliLaunch } from '../cliLaunchCount';
 import { readServerVersion } from '../version';
 import { agentEnvironment } from '../agentEnvironment';
+import { inWatchdogConfigBatch } from '../config';
 import type { SessionState } from '../sessionState';
 import type { HubWriteGate } from '../hubInterlock';
 import { providerCommand, providerNetworkEnvironment, vpnMode } from '../providerVpn';
@@ -102,7 +103,7 @@ export class AppServerRpc {
     if (supervisor !== undefined) recordTrustedProviderLaunch(this.proc, command.binary);
     if (this.proc.pid) noteCliLaunch('codex');
     this.proc.stdout.setEncoding('utf8');
-    this.proc.stdout.on('data', (chunk: string) => {
+    this.proc.stdout.on('data', (chunk: string) => inWatchdogConfigBatch(() => {
       this.buffer += chunk;
       let end: number;
       while ((end = this.buffer.indexOf('\n')) >= 0) {
@@ -114,7 +115,7 @@ export class AppServerRpc {
         catch { this.fail(new Error('Invalid provider protocol message')); break; }
       }
       if (this.buffer.length > MAX_PROVIDER_FRAME_CHARS) this.fail(new Error('Provider frame exceeds the size limit'));
-    });
+    }));
     // Never relay raw stderr: runtimes may include private configuration in diagnostics.
     this.proc.stderr.resume();
     this.proc.on('error', () => this.fail(new Error(mode !== 'normal' ? 'Cannot start Codex through the protected route launcher.' : 'Cannot start Codex. Install its CLI or set ARGUS_CODEX_BIN on the server.')));
