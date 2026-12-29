@@ -4,6 +4,7 @@ import {
 } from './hubInterlock';
 import type { HubInterlockStore, JournalOwner, JournalRecord, LegacyRecovery, ManagedNode, PilotReservation } from './hubInterlockStore';
 import { OWNER_LOST } from './hubInterlockStore';
+import { recoverDeadTurns } from './hubDeadTurns';
 import type { HubDisposition, HubLookup, HubProjectionApi, ProjectedBinding } from './hubService';
 
 // M2b adapter for a migrated company, S3a scope (design "Controller and proxy compatibility"). It maps the controller's
@@ -224,6 +225,7 @@ export class HubAdapter {
       });
     };
     store.retryTransitions();
+    const running = await recoverDeadTurns(store, company);
     for (const record of store.unsettled(company)) {
       const { opKey } = record;
       const repair = record.state === 'acknowledged' && record.outcome === OWNER_LOST;
@@ -277,7 +279,7 @@ export class HubAdapter {
       }
       if (current?.state === 'intent' || current?.state === 'admitted') {
         if (state !== 'terminal' || !nativeTurn || !outcome || current.nativeTurn && current.nativeTurn !== nativeTurn) {
-          throw new AdapterError('hub_dispatch_pending');
+          throw Object.assign(new AdapterError('hub_dispatch_pending'), { previousTurn: running.find(turn => turn.opKey === opKey) });
         }
         current = store.markTerminal(opKey, outcome, nativeTurn);
       }

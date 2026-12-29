@@ -128,6 +128,8 @@ export interface RawProc {
 
 /** Every process on the machine, plus the CLIs picked out of it. */
 interface Snapshot {
+  /** When the listing began; also the start time given to a process whose own is unreadable. */
+  at: number;
   all: Map<number, RawProc>;
   clis: RawProc[];
 }
@@ -212,7 +214,7 @@ async function collect(): Promise<Snapshot | string> {
     const procs = IS_WIN
       ? parseWindows(await execText('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_PS]), now)
       : parsePosix(await execText('ps', ['-eo', 'pid=,ppid=,etime=,time=,rss=,comm=,args=']), now);
-    return { all: new Map(procs.map(p => [p.pid, p])), clis: procs.filter(p => (p.name === CLI_NAME || p.name === (IS_WIN ? CODEX_IMAGE_WIN : CODEX_PROC_POSIX) || p.name === (IS_WIN ? ANTIGRAVITY_IMAGE_WIN : ANTIGRAVITY_PROC_POSIX))) };
+    return { at: now, all: new Map(procs.map(p => [p.pid, p])), clis: procs.filter(p => (p.name === CLI_NAME || p.name === (IS_WIN ? CODEX_IMAGE_WIN : CODEX_PROC_POSIX) || p.name === (IS_WIN ? ANTIGRAVITY_IMAGE_WIN : ANTIGRAVITY_PROC_POSIX))) };
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
   }
@@ -233,6 +235,44 @@ function sample(): Promise<Snapshot | string> {
     return value;
   }).finally(() => { inFlight = null; });
   return inFlight;
+}
+
+export type ProcessTable = Snapshot;
+/** One provider CLI process, told apart from a later process that reuses its PID. */
+export interface ProviderProcess { pid: number; startedAt: number; name: string }
+
+// `ps` reports the age in whole seconds, so two readings of one process can differ by about a second.
+const START_TOLERANCE_MS = 2_000;
+
+/** A fresh listing, or undefined when it failed or is visibly incomplete (it lacks this very process). */
+export async function processTable(): Promise<ProcessTable | undefined> {
+  await invalidateProcessSamples();
+  const snap = await sample();
+  return typeof snap !== 'string' && snap.all.has(process.pid) ? snap : undefined;
+}
+
+/** The CLI started by `launcher`: that process or its descendant, not a CLI which the CLI itself started. */
+export function findProviderProcess(table: ProcessTable, launcher: number): ProviderProcess | undefined {
+  const clis = new Set(table.clis.map(proc => proc.pid));
+  const found = table.clis.filter(proc => {
+    const seen = new Set<number>();
+    for (let current: RawProc | undefined = proc; current && !seen.has(current.pid); current = table.all.get(current.ppid)) {
+      if (current !== proc && clis.has(current.pid)) return false;
+      if (current.pid === launcher) return true;
+      seen.add(current.pid);
+    }
+    return false;
+  });
+  if (found.length !== 1 || found[0].startedAt === table.at) return undefined;
+  const { pid, startedAt, name } = found[0];
+  return { pid, startedAt, name };
+}
+
+/** Whether `expected` is still running. An unreadable start time counts as the same process. */
+export function sameProcess(table: ProcessTable, expected: ProviderProcess): boolean {
+  const proc = table.all.get(expected.pid);
+  return !!proc && proc.name === expected.name
+    && (proc.startedAt === table.at || Math.abs(proc.startedAt - expected.startedAt) <= START_TOLERANCE_MS);
 }
 
 // A machine-wide stop can complete while an older OS sample is still in flight.
@@ -357,12 +397,16 @@ function isAlive(pid: number): boolean {
 // Windows the kill itself carries an image-name filter so that even if the pid died and
 // was recycled in the moment between the two, the OS refuses to kill the stranger that
 // inherited it (verified against a node.exe decoy - taskkill declined and it survived).
-export async function killCliProcess(pid: number): Promise<KillProcessResult> {
+// `startedAt`, when given, also refuses a CLI that has since taken over the PID.
+export async function killCliProcess(pid: number, startedAt?: number): Promise<KillProcessResult> {
   if (!Number.isInteger(pid) || pid <= 0) return { pid, killed: false, error: 'invalid pid' };
 
   const snap = await sample();
   if (typeof snap === 'string') return { pid, killed: false, error: snap };
   const target = snap.clis.find(p => p.pid === pid);
+  if (startedAt !== undefined && !(target && sameProcess(snap, { pid, startedAt, name: target.name }))) {
+    return { pid, killed: false, error: 'the process has already ended' };
+  }
   if (!target) return { pid, killed: false, error: 'not an allowed running CLI process' };
 
   try {

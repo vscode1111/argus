@@ -608,9 +608,9 @@ export function attachClientHandlers(
     } else if (msg.type === 'killCliProcess') {
       // The pid is validated against the live listing inside killCliProcess - a client
       // must not be able to name an arbitrary process for the server to terminate.
-      const raw = (msg as { pid?: number }).pid;
+      const { pid: raw, startedAt } = msg as { pid?: number; startedAt?: unknown };
       const pid = typeof raw === 'number' ? raw : -1;
-      killCliProcess(pid).then((result) => {
+      killCliProcess(pid, typeof startedAt === 'number' ? startedAt : undefined).then((result) => {
         ws.send(JSON.stringify({ type: 'cliProcessKilled', ...result }));
       }).catch((err) => {
         ws.send(JSON.stringify({ type: 'cliProcessKilled', pid, killed: false, error: (err as Error)?.message ?? String(err) }));
@@ -1065,7 +1065,8 @@ function handleSend(s: SessionState, msg: TurnInput, manual = false, admission?:
     admitted: () => { admission?.admitted(); manualAgentInput(s); } } : admission;
   void sendSession(s, msg, inputAdmission).then(() => written?.(), error => {
     refused?.();
-    s.broadcast(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Provider failed' }));
+    s.broadcast(JSON.stringify({ type: 'providerNotice', error: true, message: error instanceof Error ? error.message : 'Provider failed',
+      previousTurn: (error as { previousTurn?: unknown })?.previousTurn }));
   });
 }
 async function sendSession(s: SessionState, msg: TurnInput, admission?: SendAdmission): Promise<void> {

@@ -3,6 +3,7 @@ import type { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import type { Database } from './agentGraph';
 import { inImmediateTransaction, withDurableLedger } from './durableSqlite';
+import type { ProviderProcess } from './processes';
 
 const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string, options: { readOnly: boolean }) => Database };
 
@@ -68,11 +69,13 @@ export interface JournalRecord {
 }
 /** The process and interlock instance that reserved an operation. Recovery never touches a live owner's rows. */
 export interface JournalOwner { pid: number; instance: string }
+/** An intent or admitted row written by another daemon process, with the provider process recorded for it. */
+export interface ForeignDispatch { opKey: string; ownerPid: number; ownerInstance: string; createdAt: number; provider: ProviderProcess }
 export interface PilotReservation { company: string; generation: number; identity: IdentityRecord; caller?: IdentityRecord; cancellation?: number }
 export interface LegacyRecovery { operationId: string; binding: string; revision: number; digest: string }
 export interface OutstandingOperation { operationKey: string; sessionId: string; state: JournalState; operationId?: string }
 export interface ExistingDisposition { state: string; version?: number; nativeTurn?: string; outcome?: string }
-/** Outcome of an intent or admitted row whose process ended with an earlier boot (recoverDeadDispatches). */
+/** Outcome of an intent or admitted row whose provider process is gone (recoverDeadDispatches, finishDeadDispatch). */
 export const OWNER_LOST = 'owner_lost';
 /**
  * Runs inside the intent transaction, after the write lock is held, with the identity
@@ -243,6 +246,9 @@ const SCHEMA = `
   );
   CREATE TABLE IF NOT EXISTS hub_dispatch_intent (
     op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), cancel_generation INTEGER NOT NULL, created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS hub_dispatch_provider (
+    op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), pid INTEGER NOT NULL, started_at INTEGER NOT NULL, name TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS hub_existing_disposition (
     op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), disposition TEXT NOT NULL
@@ -984,6 +990,8 @@ export class HubInterlockStore {
     // Close follows stdio delivery, so a correlated terminal frame can settle first.
     this.providerWatches.set(opKey, forget);
     proc.once('close', end);
+    const { recordTurnProcess } = require('./hubDeadTurns') as typeof import('./hubDeadTurns');
+    void recordTurnProcess(this, opKey, proc);
   }
 
   recordProviderResult(opKey: string, outcome: string, nativeTurn: string | undefined, report: (row: JournalRecord) => void): void {
@@ -1279,6 +1287,37 @@ export class HubInterlockStore {
         AND owner_instance<>? AND updated_at<?`).all(self.instance, bootedAt) as { op_key: string }[];
       for (const row of rows) this.finishLostDispatch(db, row.op_key);
       return rows.length;
+    });
+  }
+  /** The provider process that runs this turn; see recordTurnProcess. */
+  recordProvider(opKey: string, provider: ProviderProcess): void {
+    this.transaction(db => {
+      const row = selectJournal(db, opKey);
+      if (row?.state !== 'intent' && row?.state !== 'admitted') return;
+      db.prepare('INSERT OR REPLACE INTO hub_dispatch_provider VALUES(?,?,?,?)').run(opKey, provider.pid, provider.startedAt, provider.name);
+    });
+  }
+  foreignDispatches(company: string): ForeignDispatch[] {
+    const startedAt = Date.now() - process.uptime() * 1000;
+    return this.database(db => (db.prepare(`SELECT j.op_key, j.owner_pid, j.owner_instance, j.created_at, p.pid, p.started_at, p.name
+      FROM hub_dispatch_journal j JOIN hub_journal_company c ON c.op_key=j.op_key JOIN hub_dispatch_provider p ON p.op_key=j.op_key
+      WHERE c.company=? AND j.state IN ('intent','admitted') AND (j.owner_pid<>? OR j.created_at<?) ORDER BY j.op_key`)
+      .all(key(company, 'company'), process.pid, startedAt) as { op_key: string; owner_pid: number; owner_instance: string;
+        created_at: number; pid: number; started_at: number; name: string }[])
+      .map(row => ({ opKey: row.op_key, ownerPid: row.owner_pid, ownerInstance: row.owner_instance, createdAt: row.created_at,
+        provider: { pid: row.pid, startedAt: row.started_at, name: row.name } })));
+  }
+  /**
+   * The current-boot counterpart of recoverDeadDispatches: both the daemon that wrote the row and the provider process that
+   * ran the turn are gone. The row must still be the one that was checked.
+   */
+  finishDeadDispatch(opKey: string, ownerInstance: string, provider: ProviderProcess): void {
+    this.transaction(db => {
+      const row = selectJournal(db, opKey);
+      if (row?.state !== 'intent' && row?.state !== 'admitted' || row.ownerInstance !== ownerInstance) return;
+      if (!db.prepare('SELECT 1 FROM hub_dispatch_provider WHERE op_key=? AND pid=? AND started_at=?')
+        .get(opKey, provider.pid, provider.startedAt)) return;
+      this.finishLostDispatch(db, opKey);
     });
   }
   /** The detached send this operation carried, if any. */

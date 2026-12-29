@@ -36,7 +36,8 @@ import { ensurePushSubscription, dropPushSubscription } from './utils/webPush';
 import { NewConversationContext, type NewConversation } from './contexts/NewConversationContext';
 
 type ResumeDelivery = { expectedSessionId: string; expectedWorkspace: string; stopAttemptId: string };
-type ProviderNotice = { message: string; error: boolean; resumeDelivery?: ResumeDelivery };
+type ProviderNotice = { message: string; error: boolean; resumeDelivery?: ResumeDelivery;
+  previousTurn?: { pid: number; startedAt: number } };
 
 function playCompletionSound(): void {
   try {
@@ -243,7 +244,17 @@ function AppInner() {
         const { expectedSessionId, expectedWorkspace, stopAttemptId } = data.resumeDelivery ?? {};
         const resumeDelivery = typeof expectedSessionId === 'string' && typeof expectedWorkspace === 'string' &&
           typeof stopAttemptId === 'string' ? { expectedSessionId, expectedWorkspace, stopAttemptId } : undefined;
-        setProviderNotice({ message: String(data.message || ''), error: data.error === true, resumeDelivery });
+        const { pid, startedAt } = data.previousTurn ?? {};
+        const previousTurn = typeof pid === 'number' && typeof startedAt === 'number' ? { pid, startedAt } : undefined;
+        setProviderNotice({ message: String(data.message || ''), error: data.error === true, resumeDelivery, previousTurn });
+      }
+      if (data?.type === 'cliProcessKilled') {
+        setProviderNotice(notice => {
+          if (!notice?.previousTurn || notice.previousTurn.pid !== data.pid) return notice;
+          return data.killed || data.error === 'the process has already ended'
+            ? { message: 'The previous turn was stopped. Send your message again.', error: false }
+            : { ...notice, message: `Could not stop the previous turn: ${data.error ?? 'unknown error'}` };
+        });
       }
       if (data?.type === 'providerSelection') setProviderNotice(null);
       if (data?.type === 'sessionLoaded') {
@@ -794,6 +805,9 @@ function AppInner() {
           resumeDelivery.expectedSessionId === canonicalSessionId(sessionId) &&
           <button className={`${action.button} ${action.secondary}`} type="button"
             onClick={() => postMessage({ type: 'resumeAgentDelivery', ...resumeDelivery })}>Resume automatic delivery</button>}
+        {providerNotice.previousTurn && state.wsConnected &&
+          <button className={`${action.button} ${action.secondary}`} type="button"
+            onClick={() => postMessage({ type: 'killCliProcess', ...providerNotice.previousTurn })}>Stop previous turn</button>}
         <button className={noticeStyles.dismiss} type="button" aria-label="Dismiss provider notice" title="Dismiss notice" onClick={() => setProviderNotice(null)}>&times;</button>
       </div>}
       {historyOpen && <SessionHistoryModal currentPath={state.workspacePath} currentId={sessionId ?? undefined} activeIds={activeIds} onResumeWorkspaceSession={resumeWorkspaceSession} onDeleteSession={(workspace, id) => previewCache.current.delete(workspace, id)} onClose={() => setHistoryOpen(false)} />}
