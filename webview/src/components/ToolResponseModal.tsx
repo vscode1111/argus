@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import modal from './shared/modal.module.css';
 import tc from './ToolCall.module.css';
+import styles from './ToolResponseModal.module.css';
+import { Markdown } from '../utils/markdown';
 
 interface Props {
   title: string;
@@ -12,22 +14,43 @@ interface Props {
   onClose: () => void;
 }
 
-/** The response pretty-printed when the whole of it is a JSON object or array; otherwise undefined. */
-export function formatJsonResponse(content: string): string | undefined {
+/** The parsed response when the whole of it is a JSON object or array; otherwise undefined. */
+export function parseJsonResponse(content: string): { value: unknown } | undefined {
   const trimmed = content.trim();
   if (!/^[[{]/.test(trimmed)) return;
-  try {
-    const formatted = JSON.stringify(JSON.parse(trimmed), null, 2);
-    return formatted === trimmed ? undefined : formatted;
-  } catch { return; }
+  try { return { value: JSON.parse(trimmed) }; } catch { return; }
 }
 
-/** A tool's full response as selectable text: formatted when it is JSON, with the literal text one click away. */
+// A string that reads as prose (several lines or a long passage) is shown as rendered Markdown.
+const isProse = (value: string) => value.includes('\n') || value.length > 160;
+
+function JsonValue({ value }: { value: unknown }): React.ReactElement {
+  if (typeof value === 'string' && isProse(value)) {
+    return <div className={styles.prose} data-json-prose><Markdown breaks>{value}</Markdown></div>;
+  }
+  if (value === null || typeof value !== 'object') return <span className={styles.literal}>{JSON.stringify(value)}</span>;
+  const entries: Array<[string | undefined, unknown]> = Array.isArray(value) ? value.map(item => [undefined, item]) : Object.entries(value);
+  const [open, close] = Array.isArray(value) ? ['[', ']'] : ['{', '}'];
+  if (!entries.length) return <span className={styles.punct}>{open + close}</span>;
+  return <>
+    <span className={styles.punct}>{open}</span>
+    <div className={styles.children}>
+      {entries.map(([key, item], index) => <div key={key ?? index} className={styles.entry}>
+        {key !== undefined && <><span className={styles.key}>{JSON.stringify(key)}</span><span className={styles.punct}>: </span></>}
+        <JsonValue value={item} />
+        {index < entries.length - 1 && <span className={styles.punct}>,</span>}
+      </div>)}
+    </div>
+    <span className={styles.punct}>{close}</span>
+  </>;
+}
+
+/** A tool's full response: a JSON document as a tree with prose strings rendered as Markdown, the literal text one click away. */
 export function ToolResponseModal({ title, content, previewKey, onClose }: Props) {
   useEscapeKey(onClose);
   const overlay = useRef<HTMLDivElement>(null);
-  const text = useRef<HTMLPreElement>(null);
-  const formatted = useMemo(() => formatJsonResponse(content), [content]);
+  const text = useRef<HTMLElement>(null);
+  const json = useMemo(() => parseJsonResponse(content), [content]);
   const [raw, setRaw] = useState(false);
   // Focus moves into the response, so keys scroll it and cannot reach the opener behind the
   // overlay, and returns on close. Everything else on the page is inert meanwhile: a question
@@ -55,17 +78,19 @@ export function ToolResponseModal({ title, content, previewKey, onClose }: Props
         <div className={modal.header}>
           <div className={modal.titleRow}><span className={modal.title} title={title}>{title}</span></div>
           <div className={modal.actions}>
-            {formatted !== undefined && (
+            {json && (
               <button type="button" className={modal.btnOpen} aria-pressed={!raw} onClick={() => setRaw(value => !value)}
-                title={raw ? 'Show the response as formatted JSON' : 'Show the response exactly as received'}>
-                {raw ? 'Format JSON' : 'Raw'}
+                title={raw ? 'Show the response formatted, with text fields rendered as Markdown' : 'Show the response exactly as received'}>
+                {raw ? 'Formatted' : 'Raw'}
               </button>
             )}
             <button className={modal.close} aria-label="Close" onClick={onClose}>×</button>
           </div>
         </div>
         <div className={modal.body}>
-          <pre ref={text} className={tc.responseText} tabIndex={0}>{formatted !== undefined && !raw ? formatted : content}</pre>
+          {json && !raw
+            ? <div ref={text as React.RefObject<HTMLDivElement>} className={`${tc.responseText} ${styles.tree}`} tabIndex={0}><JsonValue value={json.value} /></div>
+            : <pre ref={text as React.RefObject<HTMLPreElement>} className={tc.responseText} tabIndex={0}>{content}</pre>}
         </div>
       </div>
     </div>,
