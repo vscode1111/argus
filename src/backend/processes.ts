@@ -244,10 +244,14 @@ export interface ProviderProcess { pid: number; startedAt: number; name: string 
 // `ps` reports the age in whole seconds, so two readings of one process can differ by about a second.
 const START_TOLERANCE_MS = 2_000;
 
-/** A fresh listing, or undefined when it failed or is visibly incomplete (it lacks this very process). */
-export async function processTable(): Promise<ProcessTable | undefined> {
-  await invalidateProcessSamples();
-  const snap = await sample();
+/**
+ * A listing no older than `maxAgeMs` (fresh by default), or undefined when it failed or is visibly incomplete (it lacks
+ * this very process). A kill clears the cache, so a reuse never hides a process that was just stopped.
+ */
+export async function processTable(maxAgeMs = 0): Promise<ProcessTable | undefined> {
+  const reusable = maxAgeMs > 0 && cached && typeof cached.value !== 'string' && Date.now() - cached.value.at <= maxAgeMs;
+  if (!reusable) await invalidateProcessSamples();
+  const snap = reusable ? cached!.value : await sample();
   return typeof snap !== 'string' && snap.all.has(process.pid) ? snap : undefined;
 }
 

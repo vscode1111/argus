@@ -356,6 +356,8 @@ export class HubInterlockStore {
       SELECT b.identity_key,i.binding_generation FROM hub_binding b JOIN hub_identity i ON i.key=b.identity_key
       WHERE i.company=b.company AND i.binding_generation IS NOT NULL AND
         (i.state='managed' AND i.version<7 OR i.state='pending' AND i.prior_state='managed' AND i.version<8)`);
+    db.exec(`DELETE FROM hub_dispatch_provider WHERE op_key NOT IN
+      (SELECT op_key FROM hub_dispatch_journal WHERE state IN ('intent','admitted'))`);
     db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
     const row = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
     const lostState = storeIdentityLost(marker, row);
@@ -857,6 +859,8 @@ export class HubInterlockStore {
     db.prepare(`UPDATE hub_dispatch_journal SET state=?, native_turn=COALESCE(?,native_turn), outcome=COALESCE(?,outcome),
       units=COALESCE(?,units), version=version+1, updated_at=? WHERE op_key=?`)
       .run(to, extra.nativeTurn ?? null, extra.outcome ?? null, extra.units ?? null, Date.now(), opKey);
+    // The provider record serves only a turn that may still run; see recordTurnProcess.
+    if (to !== 'intent' && to !== 'admitted') db.prepare('DELETE FROM hub_dispatch_provider WHERE op_key=?').run(opKey);
     return selectJournal(db, opKey)!;
   }
   /** The authorization reply was lost or timed out: nothing is written, the Hub is asked later (row 13). */

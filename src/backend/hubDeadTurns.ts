@@ -16,6 +16,10 @@ const known = new WeakMap<ChildProcess, ProviderProcess>();
 /**
  * Records which process runs a dispatched turn, so that a later daemon can tell whether the turn may still be running.
  * The daemon itself holds only the launcher, usually a shell whose end proves nothing about the CLI below it.
+ * For Codex the process passed in is the session's long-lived app-server, not a per-turn CLI: after a daemon crash the
+ * row stays "running" for as long as that app-server lives, and "Stop previous turn" ends the whole app-server (the
+ * thread can be resumed). This relies on the app-server exiting on stdin EOF once the old daemon is gone, the same path
+ * as the graceful stop in providers/rpc.ts (`this.proc.stdin.end()`).
  */
 export async function recordTurnProcess(store: HubInterlockStore, opKey: string, proc: ChildProcess,
   read: ReadProcesses = processTable, delays = IDENTIFY_DELAYS_MS): Promise<void> {
@@ -44,8 +48,12 @@ export async function recordTurnProcess(store: HubInterlockStore, opKey: string,
  * Finishes the rows of a daemon that is gone once the recorded provider process is gone too. Returns the turns that may
  * still run. A row with no recorded process, or an unreadable process list, is left alone.
  */
+// A refused send is often retried at once; a few seconds of reuse spares a full process listing per retry. Recording a
+// turn's process still reads fresh, and a kill clears the cache.
+const RECOVERY_SAMPLE_MAX_AGE_MS = 3_000;
+
 export async function recoverDeadTurns(store: HubInterlockStore, company: string,
-  read: ReadProcesses = processTable): Promise<PreviousTurn[]> {
+  read: ReadProcesses = () => processTable(RECOVERY_SAMPLE_MAX_AGE_MS)): Promise<PreviousTurn[]> {
   const rows = store.foreignDispatches(company);
   if (!rows.length) return [];
   const table = await read();

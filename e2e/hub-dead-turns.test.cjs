@@ -233,7 +233,7 @@ test('a restart in the middle of a turn: the refusal names the live process, and
 
   await assert.rejects(admit, error => {
     assert.equal(error.code, 'hub_dispatch_pending');
-    assert.match(error.message, new RegExp(`still running \\(${provider.name}, PID ${provider.pid}\\)`));
+    assert.match(error.message, new RegExp(`still running in this session \\(${provider.name}, PID ${provider.pid}\\)`));
     assert.deepEqual(error.previousTurn, provider);
     return true;
   });
@@ -251,4 +251,46 @@ test('a restart in the middle of a turn: the refusal names the live process, and
   gate.close();
   assert.deepEqual([state(store), store.journal('op:turn').outcome], ['acknowledged', 'owner_lost']);
   assert.deepEqual(facts.filter(fact => fact.operationKey === 'op:turn').map(fact => [fact.state, fact.outcome]), [['terminal', 'owner_lost']]);
+  assert.equal(providerRows(store), 0, 'the finished turn leaves no provider record');
+});
+
+const providerRows = store => store.database(db => db.prepare('SELECT COUNT(*) AS n FROM hub_dispatch_provider').get().n);
+
+test('a provider record lives only while its turn may run, and an old store drops leftovers on open', async () => {
+  const store = newStore();
+  openTurn(store);
+  assert.equal(providerRows(store), 1);
+  await recover(store);
+  assert.equal(state(store), 'terminal');
+  assert.equal(providerRows(store), 0, 'leaving intent/admitted deletes the record');
+
+  // A store written before the pruning keeps a record of a finished turn; the next open removes it.
+  store.database(db => db.prepare('INSERT INTO hub_dispatch_provider VALUES(?,?,?,?)').run('op:turn', CLI.pid, CLI.startedAt, CLI.name));
+  assert.equal(providerRows(store), 1);
+  assert.equal(providerRows(new HubInterlockStore(store.file)), 0);
+});
+
+test('the refusal names another session whose turn blocks the company', async () => {
+  const store = newStore();
+  const previous = { pid: 4242, startedAt: 7_000, name: 'claude.exe' };
+  const reconcilePilot = async () => {
+    throw Object.assign(new Error('pending'), { code: 'hub_dispatch_pending', previousTurn: { ...previous, session: 'claude:otherworker-1' } });
+  };
+  const hub = { lookup: async () => undefined, report: async () => {}, admit: async () => { throw Error('not reached'); } };
+  const interlock = new HubInterlock({ store, hub, evidenceOf: () => ({ kind: 'none' }), pilotCompany: COMPANY, reconcilePilot });
+  const input = { text: 'continue', mode: 'edit' };
+  interlock.tagPrincipal(input, 'owner-ui');
+  await assert.rejects(() => interlock.route({ sessionId: SUPER, runtime: undefined, selection: SELECTION }, input, { active: false }).admit(),
+    error => {
+      assert.match(error.message, /still running in session otherwor \(claude\.exe, PID 4242\)$/);
+      assert.deepEqual(error.previousTurn, previous, 'the client still gets only the process to stop');
+      return true;
+    });
+});
+
+test('recovery reuses a listing for a few seconds, recording and a default read stay fresh', async () => {
+  const first = await processTable(3_000);
+  assert.ok(first);
+  assert.equal(await processTable(3_000), first, 'a retry inside the window reuses the listing');
+  assert.notEqual(await processTable(), first, 'the default read is fresh');
 });

@@ -279,7 +279,8 @@ export class HubAdapter {
       }
       if (current?.state === 'intent' || current?.state === 'admitted') {
         if (state !== 'terminal' || !nativeTurn || !outcome || current.nativeTurn && current.nativeTurn !== nativeTurn) {
-          throw Object.assign(new AdapterError('hub_dispatch_pending'), { previousTurn: running.find(turn => turn.opKey === opKey) });
+          throw Object.assign(new AdapterError('hub_dispatch_pending'), {
+            previousTurn: (turn => turn && { ...turn, session: record.identityKey })(running.find(turn => turn.opKey === opKey)) });
         }
         current = store.markTerminal(opKey, outcome, nativeTurn);
       }

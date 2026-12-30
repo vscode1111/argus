@@ -622,10 +622,12 @@ export class HubInterlock {
     if (target.pilotGeneration !== undefined && this.reconcilePilot) {
       try { await this.reconcilePilot(); }
       catch (error) {
-        const { code = 'hub_dispatch_pending', previousTurn } = error as { code?: string; previousTurn?: ProviderProcess };
+        const { code = 'hub_dispatch_pending', previousTurn } = error as { code?: string; previousTurn?: ProviderProcess & { session?: string } };
         if (!previousTurn) refuse(code, 'Pilot operations could not be reconciled');
-        const { pid, startedAt, name } = previousTurn;
-        throw Object.assign(new HubStartRefused(code, `A turn started before Argus restarted is still running (${name}, PID ${pid})`),
+        const { pid, startedAt, name, session } = previousTurn;
+        // The blocking row may belong to another session of the company; name it so the Stop button is not a guess.
+        const where = !session ? '' : session === identity.record.key ? ' in this session' : ` in session ${session.replace(/^[a-z]+:/, '').slice(0, 8)}`;
+        throw Object.assign(new HubStartRefused(code, `A turn started before Argus restarted is still running${where} (${name}, PID ${pid})`),
           { previousTurn: { pid, startedAt, name } });
       }
     }
