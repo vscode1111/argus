@@ -1,7 +1,7 @@
 // Hub-local interlock wiring in session.ts, over a real server with a scripted Codex transport:
 // Stop ordering against queued sends, the Stop rule for every handler that ends work, and
 // sessions the Hub has not committed staying out of every listing, attach and replay path.
-const { test, before, after } = require('node:test');
+const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -120,6 +120,12 @@ async function until(predicate, label, ms = 5000) {
   }
 }
 const settle = (ms = 150) => new Promise(r => setTimeout(r, ms));
+// Keep row-owned scopes until their teardown has read them, then reclaim them before the next row.
+beforeEach(() => {
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+  const db = new (require('node:sqlite').DatabaseSync)(graph.file);
+  try { db.prepare("DELETE FROM graph_scopes WHERE goal LIKE 'rl-%-task'").run(); } finally { db.close(); }
+});
 function deferred() { let resolve; const promise = new Promise(ok => { resolve = ok; }); return { promise, resolve }; }
 function socketUrl(params) {
   const url = new URL(`ws://127.0.0.1:${server.port}/agent`);
@@ -520,26 +526,1834 @@ test('SP-S6 scoped reads expose legacy goals and archives and fail closed on unr
   assert.equal(graph.readScope(pilotCompany, 'receiving'), undefined);
 });
 
-for (const metadata of [true, false]) test(`SP-S6 an ordinary registration cannot replace the pilot super (node metadata ${metadata})`, async t => {
-  const parent = await panel('ordinary-super-replacement');
+// SP-S7.1a: in a pilot company an ordinary super registers in its own slot. The company slot, the one table the Hub
+// reads for supers, keeps the pilot super; the schema version does not change.
+function registrationRows(file) {
+  const db = new (require('node:sqlite').DatabaseSync)(file, { readOnly: true });
+  try {
+    const rows = table => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)
+      ? db.prepare(`SELECT company, sessionId FROM ${table} ORDER BY company`).all().map(row => ({ ...row })) : [];
+    return { pilot: rows('graph_super_registration'), ordinary: rows('graph_super_registration_ordinary'),
+      schema: db.prepare('SELECT schema_version FROM graph_meta').get().schema_version };
+  } finally { db.close(); }
+}
+async function ordinaryRegistration(t, label, metadata = true) {
+  const parent = await panel(label);
   const runtime = await firstTurn(parent, 'Prepare receiving');
   await complete(runtime);
-  isolatedPilot(t, metadata);
+  const authority = isolatedPilot(t, metadata);
   const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
   const { handleAgentCommand } = require(path.join(out, 'backend/agentCommands'));
-  const graph = new AgentGraph(path.join(dir, `pilot-registration-${metadata}.sqlite`));
+  const file = path.join(dir, `${label}-${metadata}.sqlite`);
+  const graph = new AgentGraph(file);
   const id = runtime.state.sessionId;
   graph.putNodes([pilotSuper, id].map(sessionId => ({ id: sessionId, company: pilotCompany, providerId: 'codex',
     workspace: dir, role: 'orchestrator', goal: 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 })));
   graph.registerSuper(pilotCompany, pilotSuper, 'codex', dir);
+  const before = registrationRows(file);
   const frames = [];
   const ws = { readyState: 1, send: raw => frames.push(JSON.parse(raw)) };
   await handleAgentCommand(ws, { getClientState: () => runtime.state }, { type: 'registerAgentSuper',
     requestId: 'ordinary-super', company: pilotCompany, goal: 'receiving', agentToken: runtime.state.agentScopeToken }, graph, () => {});
-  assert.equal(frames[0].error?.code, 'hub_s3b_only');
-  assert.equal(graph.isRegisteredSuper(pilotSuper), true);
-  assert.equal(graph.isRegisteredSuper(id), false);
+  assert.deepEqual([frames[0].ok, frames[0].sessionId], [true, id], JSON.stringify(frames[0]));
+  const caller = { id, providerId: 'codex', workspace: runtime.state.workspaceDir };
+  return { authority, graph, file, id, runtime, before, caller, handleAgentCommand };
+}
+
+for (const metadata of [true, false]) test(`SP-S7.1a an ordinary registration takes its own slot and never replaces the pilot super (node metadata ${metadata})`, {
+  skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build',
+}, async t => {
+  const { graph, file, id, before } = await ordinaryRegistration(t, 'ordinary-super-slot', metadata);
+  const after = registrationRows(file);
+  assert.deepEqual(before.pilot, [{ company: pilotCompany, sessionId: pilotSuper }]);
+  assert.deepEqual(after.pilot, before.pilot);
+  assert.deepEqual(after.ordinary, [{ company: pilotCompany, sessionId: id }]);
+  assert.equal(after.schema, before.schema);
+  // The Hub's own reader still sees exactly one super for the company: the pilot super.
+  const { readArgusGraph } = require(path.join(process.env.HUB_S3A_BUILD_DIR, 'argus-graph.js'));
+  assert.deepEqual([...readArgusGraph(file).supers], [[pilotCompany, pilotSuper]]);
+  assert.deepEqual([graph.isRegisteredSuper(pilotSuper), graph.isRegisteredSuper(id)], [true, true]);
+  assert.equal(graph.snapshot().nodes.find(node => node.id === pilotSuper).role, 'super');
 });
+
+test('SP-S7.1a an ordinary super launches an ordinary goal and never a pilot goal', async t => {
+  const { authority, graph, runtime, caller, handleAgentCommand } = await ordinaryRegistration(t, 'ordinary-super-launch');
+  graph.updateScope(pilotCompany, 'receiving', scopeData, 0);
+  const frames = [];
+  const ws = { readyState: 1, send: raw => frames.push(JSON.parse(raw)) };
+  let moves = 0;
+  const channel = { getClientState: () => runtime.state, moveToNewSession: () => { moves++; throw Error('synthetic_new_entry_boundary'); } };
+  const worker = { role: 'orchestrator', providerId: 'codex', workspace: dir, title: 'Receiving', profile: 'normal', model: '', effort: '', sessionId: null };
+  await handleAgentCommand(ws, channel, { type: 'reserveAgentTurn', requestId: 'launch', company: pilotCompany, goal: 'receiving',
+    key: 'task', fresh: true, worker, agentToken: runtime.state.agentToken, scopeToken: runtime.state.agentScopeToken }, graph, () => {});
+  assert.deepEqual([moves, frames.at(-1).error?.code], [1, 'synthetic_new_entry_boundary'], 'the launch check passed');
+  // A pilot goal is refused inside the launch check itself, so a goal bound after the command gate is still refused.
+  const { pilotScope } = require(path.join(out, 'backend/hubInterlock'));
+  const pilotGoalOf = pilotScope(authority, pilotCompany).goal;
+  graph.updateScope(pilotCompany, pilotGoal, scopeData, 0);
+  assert.throws(() => graph.requireTaskLaunch(pilotCompany, pilotGoal, caller, undefined, pilotGoalOf), /hub_s3b_only/);
+  const revision = graph.snapshot().storeRevision;
+  const child = { id: 'codex:pilot-goal-task', company: pilotCompany, goal: pilotGoal, providerId: 'codex', workspace: dir,
+    role: 'orchestrator', title: 'Task', createdAt: 1, updatedAt: 1 };
+  assert.throws(() => graph.bindTaskOrchestrator(pilotCompany, pilotGoal, 'task', caller, child, worker,
+    graph.readScope(pilotCompany, pilotGoal).revision, pilotGoalOf), /hub_s3b_only/);
+  assert.equal(graph.snapshot().storeRevision, revision);
+  // Without a pilot reading an ordinary super launches nothing; with it the ordinary goal passes.
+  assert.throws(() => graph.requireTaskLaunch(pilotCompany, 'receiving', caller), /hub_s3b_only/);
+  assert.doesNotThrow(() => graph.requireTaskLaunch(pilotCompany, 'receiving', caller, undefined, pilotGoalOf));
+});
+
+test('SP-S7.1a an old binary sees no ordinary super; replacement and removal keep the pilot slot', {
+  skip: !process.env.ARGUS_OLD_INTERLOCK_OUT && 'Set ARGUS_OLD_INTERLOCK_OUT to the 1bbb427 build',
+}, async t => {
+  const { graph, file, id, caller } = await ordinaryRegistration(t, 'ordinary-super-lifecycle');
+  graph.updateScope(pilotCompany, 'receiving', scopeData, 0);
+  // A binary that predates the ordinary slot treats the ordinary super as unregistered: fail closed.
+  const { AgentGraph: OldGraph } = require(path.join(process.env.ARGUS_OLD_INTERLOCK_OUT, 'backend/agentGraph'));
+  const old = new OldGraph(file);
+  assert.deepEqual([old.isRegisteredSuper(id), old.isRegisteredSuper(pilotSuper)], [false, true]);
+  assert.throws(() => old.requireTaskLaunch(pilotCompany, 'receiving', caller), /graph_task_super_required/);
+  // A second ordinary candidate replaces the first by today's rules; the pilot super stays put even when it asks.
+  const second = 'codex:ordinary-second';
+  graph.putNodes([{ id: second, company: pilotCompany, providerId: 'codex', workspace: dir, role: 'orchestrator',
+    goal: 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 }]);
+  graph.registerSuper(pilotCompany, second, 'codex', dir, undefined, () => true);
+  graph.registerSuper(pilotCompany, pilotSuper, 'codex', dir, undefined, () => true);
+  assert.deepEqual(registrationRows(file).pilot, [{ company: pilotCompany, sessionId: pilotSuper }]);
+  assert.deepEqual(registrationRows(file).ordinary, [{ company: pilotCompany, sessionId: second }]);
+  assert.deepEqual(graph.snapshot().nodes.filter(node => [id, second, pilotSuper].includes(node.id)).map(node => [node.id, node.role]).sort(),
+    [[pilotSuper, 'super'], [second, 'orchestrator'], [id, 'orchestrator']].sort());
+  graph.removeNode(second);
+  assert.deepEqual(registrationRows(file).ordinary, []);
+  assert.equal(graph.isRegisteredSuper(second), false);
+  assert.deepEqual(registrationRows(file).pilot, [{ company: pilotCompany, sessionId: pilotSuper }]);
+});
+
+// SP-S7.1a correction 1: the slot choice in every cell where its answer differs from e056092 or a neighbor. One
+// standalone registration through the real handler; the graph, the company and the authority state vary per row.
+async function slotRegistration(t, label, { mode, holder, company = pilotCompany, goal = 'inventory', prepare } = {}) {
+  const ws = await panel(label);
+  const runtime = await firstTurn(ws, 'Prepare receiving');
+  await complete(runtime);
+  const authority = isolatedPilot(t);
+  if (mode) authority.setCompanyMode(pilotCompany, mode, 2);
+  const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
+  const { handleAgentCommand } = require(path.join(out, 'backend/agentCommands'));
+  const file = path.join(dir, `${label}-${randomUUID()}.sqlite`);
+  const graph = new AgentGraph(file);
+  const id = runtime.state.sessionId;
+  graph.putNodes([id, ...(holder ? [holder] : [])].map(sessionId => ({ id: sessionId, company, providerId: 'codex', workspace: dir,
+    role: 'orchestrator', goal: sessionId === id ? goal : 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 })));
+  if (holder) graph.registerSuper(company, holder, 'codex', dir);
+  prepare?.(authority, id);
+  const before = registrationRows(file), revision = graph.snapshot().storeRevision;
+  const frames = [];
+  await handleAgentCommand({ readyState: 1, send: raw => frames.push(JSON.parse(raw)) }, { getClientState: () => runtime.state },
+    { type: 'registerAgentSuper', requestId: label, company, agentToken: runtime.state.agentScopeToken }, graph, () => {});
+  return { id, graph, file, before, revision, rows: registrationRows(file), reply: frames[0].ok ? 'ok' : frames[0].error?.code };
+}
+const hubSupers = file => [...require(path.join(process.env.HUB_S3A_BUILD_DIR, 'argus-graph.js')).readArgusGraph(file).supers];
+const hubReader = { skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build' };
+
+test('SP-S7.1a a coordinator the pilot is importing cannot take the ordinary slot', hubReader, async t => {
+  // A pending import before its binding row exists: pilotScope().session misses it, the candidate check does not.
+  for (const mode of ['frozen', 'hub']) {
+    const { reply, before, rows, file } = await slotRegistration(t, `ordinary-pending-import-${mode}`, { mode: mode === 'hub' ? undefined : mode,
+      holder: pilotSuper, prepare: (authority, id) => {
+        authority.recordFirst(id, 'plain');
+        authority.beginTransition(id, 'import', `ordinary-pending-import-${mode}`, pilotCompany);
+        assert.equal(authority.identity(id).state, 'pending');
+        assert.equal(authority.companyBindings(pilotCompany).some(binding => binding.identityKey === id), false);
+      } });
+    assert.deepEqual({ reply, rows, hub: hubSupers(file) }, { reply: 'hub_s3b_only', rows: before, hub: [[pilotCompany, pilotSuper]] }, mode);
+  }
+});
+
+// Every candidate state between a pending identity and a bound one, against an empty company slot in hub and frozen
+// mode, where no incumbent refusal can hide a candidate routed to the company slot.
+const launchBound = (authority, id) => {
+  const launch = randomUUID();
+  authority.beginTransition(`launch:${launch}`, 'launch', launch, pilotCompany);
+  authority.bindLaunchSession(`launch:${launch}`, id);
+  return launch;
+};
+const launchAborted = (authority, id) => { const launch = launchBound(authority, id); authority.resolveTransition(`launch:${launch}`, launch, 'abort'); };
+const managedElsewhere = (authority, id) => {
+  const adopt = `adopt-${randomUUID()}`;
+  authority.recordFirst(id, 'plain');
+  authority.beginTransition(id, 'adopt', adopt, 'inventory');
+  authority.resolveTransition(id, adopt, 'commit', { bindingGeneration: 1,
+    node: { role: 'work', nodeKey: `node-${randomUUID().slice(0, 8)}`, workspace: dir, team: 'stock' } });
+};
+const protectedCandidates = {
+  'pending import': (authority, id) => { authority.recordFirst(id, 'plain'); authority.beginTransition(id, 'import', `import-${randomUUID()}`, pilotCompany); },
+  'pending adopt (transition)': (authority, id) => { authority.recordFirst(id, 'plain'); authority.beginTransition(id, 'adopt', `adopt-${randomUUID()}`, pilotCompany); },
+  'launch bound, pending': (authority, id) => { launchBound(authority, id); },
+  'launch quarantined (hidden)': (authority, id) => { authority.quarantineLaunchSession(`launch:${randomUUID()}`, id); },
+  'launch committed, then released (launch ID)': (authority, id) => {
+    const launch = launchBound(authority, id), release = `release-${randomUUID()}`;
+    authority.resolveTransition(`launch:${launch}`, launch, 'commit', { bindingGeneration: 1 });
+    authority.beginTransition(id, 'release', release, pilotCompany);
+    authority.resolveTransition(id, release, 'commit');
+  },
+  'launch aborted, owner revealed (launch ID)': (authority, id) => { launchAborted(authority, id); authority.ownerRevealLaunch(id, authority.identity(id).version); },
+  'managed in another company (binding generation)': managedElsewhere,
+  'pending release in another company (managed prior state)': (authority, id) => {
+    managedElsewhere(authority, id);
+    authority.beginTransition(id, 'release', `release-${randomUUID()}`, 'inventory');
+  },
+  // The fence A8-a leaves after an import an older build began from unknown (written as e2e/hub-ordinary.test.cjs does).
+  'retained fence (unknown prior state)': (authority, id) => {
+    authority.recordFirst(id, 'unknown');
+    const db = new (require('node:sqlite').DatabaseSync)(authority.file);
+    try { db.prepare("UPDATE hub_identity SET state='unknown', prior_state='unknown' WHERE key=?").run(id); } finally { db.close(); }
+    assert.deepEqual([authority.identity(id).state, authority.identity(id).priorState], ['unknown', 'unknown']);
+  },
+};
+for (const [state, prepare] of Object.entries(protectedCandidates)) test(`SP-S7.1a a candidate not disjoint from the pilot takes neither slot: ${state}`, hubReader, async t => {
+  for (const mode of ['hub', 'frozen']) {
+    const { id, graph, file, before, rows, reply } = await slotRegistration(t, `protected-${mode}`, { mode: mode === 'hub' ? undefined : mode, prepare });
+    assert.deepEqual([reply, rows, hubSupers(file), graph.snapshot().nodes.find(node => node.id === id).role],
+      ['hub_s3b_only', before, [], 'orchestrator'], `${state}, ${mode}`);
+  }
+});
+
+// A failed identity read inside the registration write refuses and writes nothing. The command gate reads the
+// candidate's identity once; the write reads it twice (pilot.session, then the record).
+for (const failAt of [2, 3]) test(`SP-S7.1a a failed identity read inside the registration write refuses (read ${failAt})`, async t => {
+  let reads = 0;
+  const { before, rows, reply } = await slotRegistration(t, `ordinary-readfail-${failAt}`, { prepare: (authority, id) => {
+    const original = authority.identity.bind(authority);
+    t.mock.method(authority, 'identity', key => { if (key === id && ++reads === failAt) throw Error('fixture identity read failure'); return original(key); });
+  } });
+  assert.deepEqual([reply, rows, reads], ['hub_identity_unavailable', before, failAt]);
+});
+
+// Call 1 of each read is the command gate's; the later calls are made inside the registration write.
+for (const [method, failAt] of [['companyMode', 2], ['companyMode', 3], ['companyBindings', 2]]) {
+  test(`SP-S7.1a a failed ${method} read inside the registration write refuses (call ${failAt})`, async t => {
+    let calls = 0;
+    const { before, rows, reply } = await slotRegistration(t, `ordinary-${method}-${failAt}`, { prepare: authority => {
+      const original = authority[method].bind(authority);
+      t.mock.method(authority, method, (...args) => { if (++calls === failAt) throw Error('fixture store read failure'); return original(...args); });
+    } });
+    assert.deepEqual([reply, rows, calls], ['hub_identity_unavailable', before, failAt]);
+  });
+}
+
+test('SP-S7.1a the pilot scope is read again inside the registration write', async t => {
+  // A team binding for the candidate's goal lands between the command gate and the registration's write.
+  const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
+  const { before, rows, reply } = await slotRegistration(t, 'ordinary-late-team', { prepare: authority => {
+    const original = AgentGraph.prototype.registerSuper;
+    AgentGraph.prototype.registerSuper = function (...args) {
+      const worker = 'codex:ordinary-late-worker', adopt = `adopt-${randomUUID()}`;
+      authority.recordFirst(worker, 'plain');
+      authority.beginTransition(worker, 'adopt', adopt, pilotCompany);
+      authority.resolveTransition(worker, adopt, 'commit', { bindingGeneration: 1,
+        node: { role: 'work', nodeKey: 'ordinary-late', team: 'inventory', workspace: dir, parent: 'super' } });
+      return original.apply(this, args);
+    };
+    t.after(() => { AgentGraph.prototype.registerSuper = original; });
+  } });
+  assert.deepEqual([reply, rows], ['hub_s3b_only', before]);
+});
+
+test('SP-S7.1a a coordinator whose own goal is a pilot goal never takes the ordinary slot', hubReader, async t => {
+  const { file, before, rows, reply } = await slotRegistration(t, 'ordinary-pilot-goal', { goal: pilotGoal });
+  assert.deepEqual([reply, rows, hubSupers(file)], ['hub_s3b_only', before, []]);
+});
+
+test('SP-S7.1a in hub mode a registration never takes an empty company slot', hubReader, async t => {
+  const { id, graph, file, rows, reply } = await slotRegistration(t, 'ordinary-empty-slot');
+  assert.deepEqual([reply, rows.pilot, rows.ordinary, hubSupers(file), graph.superTargets().size],
+    ['ok', [], [{ company: pilotCompany, sessionId: id }], [], 0]);
+});
+
+test('SP-S7.1a in frozen mode a registration is refused and the company slot keeps a holder that is not imported yet', hubReader, async t => {
+  // Q1 (b), until a staged-import check exists: an ordinary-only super registers only in hub mode or legacy.
+  const holder = 'codex:frozen-slot-holder';
+  const { file, before, rows, reply } = await slotRegistration(t, 'ordinary-frozen-slot', { mode: 'frozen', holder });
+  assert.deepEqual([reply, rows, hubSupers(file)], ['hub_s3b_only', before, [[pilotCompany, holder]]]);
+});
+
+test('SP-S7.1a another company registers in the company slot while the pilot runs', async t => {
+  const { id, rows, reply } = await slotRegistration(t, 'ordinary-other-company', { company: 'inventory' });
+  assert.deepEqual([reply, rows.pilot, rows.ordinary], ['ok', [{ company: 'inventory', sessionId: id }], []]);
+});
+
+const pilotSuperNode = () => ({ id: pilotSuper, company: pilotCompany, role: 'orchestrator', providerId: 'codex', workspace: dir,
+  goal: 'inventory', title: 'Inventory', createdAt: 1, updatedAt: 1 });
+function serviceGraphWithPilotSuper() {
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+  if (!graph.snapshot().nodes.some(node => node.id === pilotSuper)) graph.putNodes([pilotSuperNode()]);
+  graph.registerSuper(pilotCompany, pilotSuper, 'codex', dir);
+  return graph;
+}
+
+test('SP-S7.1a an ordinary registration keeps the session a coordinator of its own scopes', async t => {
+  const parent = await panel('ordinary-keeps-role');
+  const runtime = await firstTurn(parent, 'Prepare receiving');
+  await complete(runtime);
+  isolatedPilot(t);
+  const graph = serviceGraphWithPilotSuper();
+  const id = runtime.state.sessionId, token = runtime.state.agentScopeToken, goal = 'ordinary-keeps-role';
+  const workerId = 'codex:ordinary-keeps-role-worker';
+  graph.putNodes([{ id, company: pilotCompany, goal, role: 'orchestrator', providerId: 'codex', workspace: dir, title: 'Coordinator', createdAt: 1, updatedAt: 1 },
+    { id: workerId, company: pilotCompany, goal, role: 'work', providerId: 'codex', workspace: dir, title: 'Worker', createdAt: 1, updatedAt: 1 }]);
+  graph.updateScope(pilotCompany, goal, { ...scopeData, orchestratorConfiguration: { sessionId: id },
+    workers: { worker: { role: 'work', providerId: 'codex', model: '', effort: '', workspace: dir, title: 'Worker', profile: 'normal', sessionId: workerId } } }, 0);
+  graph.link(id, workerId, 'delegates');
+  t.after(() => graph.unlink(id, workerId, 'delegates'));
+  const scopeOf = async () => {
+    const response = await fetch(`http://127.0.0.1:${server.port}/agent/scope`, { headers: { Authorization: `Bearer ${token}` } });
+    const body = await response.json();
+    return [response.status, body.status, body.role, body.goal];
+  };
+  const lifecycle = async type => { const result = await request(parent, { type, company: pilotCompany, goal, agentToken: token }, 'agentGraph'); return result.ok ? 'ok' : result.error?.code; };
+  const view = async () => ({ scope: await scopeOf(), archive: await lifecycle('archiveAgentScope'), unarchive: await lifecycle('unarchiveAgentScope'),
+    role: graph.snapshot().nodes.find(node => node.id === id).role, projected: graph.snapshot({ projectSuper: true }).nodes.find(node => node.id === id).role });
+  const coordinator = { scope: [200, 'verified', 'orchestrator', goal], archive: 'ok', unarchive: 'ok', role: 'orchestrator', projected: 'orchestrator' };
+  assert.deepEqual(await view(), coordinator);
+  const registered = await request(parent, { type: 'registerAgentSuper', company: pilotCompany, agentToken: token }, 'agentGraph');
+  assert.equal(registered.ok, true, JSON.stringify(registered));
+  assert.equal(registrationRows(graph.file).ordinary.some(row => row.sessionId === id), true);
+  // The role projection for the ordinary super belongs to S7.1b; until then the session keeps its coordinator view.
+  assert.deepEqual(await view(), coordinator);
+});
+
+async function ordinarySuperOnServer(t, label) {
+  const parent = await panel(`${label}-parent`);
+  const runtime = await firstTurn(parent, 'Prepare receiving');
+  await complete(runtime);
+  const authority = isolatedPilot(t);
+  const graph = serviceGraphWithPilotSuper();
+  const id = runtime.state.sessionId;
+  graph.putNodes([{ id, company: pilotCompany, goal: `${label}-coordination`, role: 'orchestrator', providerId: 'codex', workspace: dir,
+    title: 'Coordination', createdAt: 1, updatedAt: 1 }]);
+  const registered = await request(parent, { type: 'registerAgentSuper', company: pilotCompany, agentToken: runtime.state.agentScopeToken }, 'agentGraph');
+  assert.equal(registered.ok, true, JSON.stringify(registered));
+  const rows = registrationRows(graph.file);
+  assert.deepEqual([rows.pilot.map(row => row.sessionId), rows.ordinary.map(row => row.sessionId)], [[pilotSuper], [id]]);
+  return { authority, runtime, graph, id };
+}
+// Reserve, link, first input, native ID and graph binding of a Claude task orchestrator under the ordinary super `id`.
+// Answers the reservation's refusal code, or 'ok' once the task is bound.
+async function launchTask(t, label, runtime, graph, id, goal) {
+  const fields = { company: pilotCompany, goal };
+  const taskWs = await panel(label);
+  const worker = { role: 'orchestrator', providerId: 'claude', model: '', effort: '', workspace: dir, title: 'Task', profile: 'normal', sessionId: null };
+  const credentials = { agentToken: runtime.state.agentToken, scopeToken: runtime.state.agentScopeToken };
+  const reserved = await request(taskWs, { ...fields, key: 'task', worker, ...credentials, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+  if (!reserved.ok) return reserved.error?.code;
+  const { selection } = await request(taskWs, { type: 'getSessionControl' }, 'sessionControl');
+  if (selection.providerId !== 'claude' || selection.model !== '' || selection.effort !== '') {
+    const configured = await request(taskWs, { type: 'configureSession', ...credentials, providerId: 'claude', model: '', effort: '' }, 'sessionConfigured');
+    assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
+  }
+  const linked = await request(taskWs, { ...fields, key: 'task', worker, ...credentials, type: 'linkAgents', child: null, parent: id,
+    expectedRevision: graph.readScope(pilotCompany, goal).revision }, 'agentGraph');
+  assert.equal(linked.pending, true, JSON.stringify(linked));
+  const fake = fakeClaudeSpawn(t);
+  send(taskWs, { type: 'send', agentToken: runtime.state.agentToken, mode: 'edit', text: 'Plan the receiving task' });
+  await until(() => fake.writes.length === 1, 'task input');
+  fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+  const registration = await reply(taskWs, f => f.type === 'agentRegistration', 'task registration');
+  assert.equal(registration.ok, true, JSON.stringify(registration));
+  const snapshot = graph.snapshot();
+  assert.deepEqual([graph.readScope(pilotCompany, goal).data.workers.task?.sessionId,
+    snapshot.edges.some(edge => edge.from === id && edge.to === registration.sessionId && edge.kind === 'delegates'),
+    snapshot.nodes.find(node => node.id === registration.sessionId)?.role], [registration.sessionId, true, 'orchestrator']);
+  graph.unlink(id, registration.sessionId, 'delegates');
+  fake.finish();
+  await reply(taskWs, f => f.type === 'done', 'task completion');
+  return 'ok';
+}
+
+test('SP-S7.1a an ordinary super launches a task orchestrator into an ordinary goal through the server', async t => {
+  const { runtime, graph, id } = await ordinarySuperOnServer(t, 'ordinary-launch');
+  graph.updateScope(pilotCompany, 'ordinary-launch-task', scopeData, 0);
+  assert.equal(await launchTask(t, 'ordinary-launch-task', runtime, graph, id, 'ordinary-launch-task'), 'ok');
+});
+
+test('SP-S7.1a an ordinary-only super launches no task orchestrator while frozen and launches again after the thaw', async t => {
+  // Q1 (b), until a staged-import check exists: an ordinary-only task launch needs a positive hub-mode read.
+  const { authority, runtime, graph, id } = await ordinarySuperOnServer(t, 'ordinary-freeze');
+  const goal = 'ordinary-freeze-task';
+  graph.updateScope(pilotCompany, goal, scopeData, 0);
+  authority.setCompanyMode(pilotCompany, 'frozen', 2);
+  const before = graph.snapshot();
+  assert.equal(await launchTask(t, 'ordinary-freeze-frozen', runtime, graph, id, goal), 'hub_s3b_only');
+  const after = graph.snapshot();
+  assert.deepEqual([after.storeRevision, after.nodes.length, after.edges.length, graph.readScope(pilotCompany, goal).data.workers],
+    [before.storeRevision, before.nodes.length, before.edges.length, {}]);
+  authority.setCompanyMode(pilotCompany, 'hub', 3);
+  assert.equal(await launchTask(t, 'ordinary-freeze-thawed', runtime, graph, id, goal), 'ok');
+});
+
+test('SP-S7.1a an ordinary-only super launches no task orchestrator in legacy', async t => {
+  // The ordinary row stays as Q4 (a)'s standing slot; a launch from it is refused before anything is reserved.
+  const { authority, runtime, graph, id } = await ordinarySuperOnServer(t, 'ordinary-legacy');
+  const goal = 'ordinary-legacy-task';
+  graph.updateScope(pilotCompany, goal, scopeData, 0);
+  authority.setCompanyMode(pilotCompany, 'legacy', 2);
+  const before = JSON.stringify(graph.snapshot());
+  assert.equal(await launchTask(t, 'ordinary-legacy-task', runtime, graph, id, goal), 'hub_s3b_only');
+  assert.equal(JSON.stringify(graph.snapshot()), before);
+  assert.deepEqual(registrationRows(graph.file).ordinary.map(row => row.sessionId), [id]);
+});
+
+// One launch, stepwise, with the pilot company frozen just before the link, the first input or the bind. Each stage
+// must refuse with nothing written and no native write, then the thaw restores the launch.
+async function stagedLaunch(t, label, { authority, runtime, graph, id }, goal, { at, tokenless = false }) {
+  const freeze = () => authority.setCompanyMode(pilotCompany, 'frozen', 2);
+  const thaw = () => authority.setCompanyMode(pilotCompany, 'hub', 3);
+  const state = () => JSON.stringify([graph.snapshot(), registrationRows(graph.file)]);
+  const fields = { company: pilotCompany, goal }, seen = {};
+  const taskWs = await panel(label);
+  const worker = { role: 'orchestrator', providerId: 'claude', model: '', effort: '', workspace: dir, title: 'Task', profile: 'normal', sessionId: null };
+  const credentials = { agentToken: runtime.state.agentToken, scopeToken: runtime.state.agentScopeToken };
+  const reserved = await request(taskWs, { ...fields, key: 'task', worker, ...credentials, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+  assert.equal(reserved.ok, true, JSON.stringify(reserved));
+  const { selection } = await request(taskWs, { type: 'getSessionControl' }, 'sessionControl');
+  if (selection.providerId !== 'claude' || selection.model !== '' || selection.effort !== '') {
+    const configured = await request(taskWs, { type: 'configureSession', ...credentials, providerId: 'claude', model: '', effort: '' }, 'sessionConfigured');
+    assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
+  }
+  const link = () => request(taskWs, { ...fields, key: 'task', worker, ...credentials, type: 'linkAgents', child: null, parent: id,
+    expectedRevision: graph.readScope(pilotCompany, goal).revision }, 'agentGraph');
+  if (at === 'link') {
+    freeze();
+    const before = state(), linked = await link();
+    Object.assign(seen, { frozen: linked.pending ? 'pending' : linked.error?.code, unchanged: state() === before });
+    thaw();
+    if (linked.pending) return seen;
+  }
+  const linked = await link();
+  assert.equal(linked.pending, true, JSON.stringify(linked));
+  const fake = fakeClaudeSpawn(t);
+  const input = async () => {
+    const writes = fake.writes.length, mark = taskWs.seen.length;
+    send(taskWs, { type: 'send', ...(tokenless ? {} : { agentToken: runtime.state.agentToken }), mode: 'edit', text: 'Plan the receiving task' });
+    await until(() => fake.writes.length > writes || taskWs.seen.slice(mark).some(f => f.type === 'providerNotice'), 'input answer');
+    await settle();
+    const notice = taskWs.seen.slice(mark).find(f => f.type === 'providerNotice');
+    return fake.writes.length > writes ? 'written' : `refused:${notice?.code}`;
+  };
+  if (at === 'input') {
+    freeze();
+    const before = state(), answer = await input();
+    Object.assign(seen, { frozen: answer, frozenWrites: fake.writes.length, unchanged: state() === before });
+    thaw();
+    if (answer === 'written') { fake.finish(); return seen; }
+  }
+  seen.input = await input();
+  seen.writes = fake.writes.length;
+  let before;
+  if (at === 'bind') { freeze(); before = state(); }
+  fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+  const registration = await reply(taskWs, f => f.type === 'agentRegistration', 'task registration');
+  if (at === 'bind') {
+    await settle();
+    Object.assign(seen, { frozen: registration.ok ? 'ok' : registration.error?.code, unchanged: state() === before, kills: fake.kills.length });
+    thaw();
+    if (registration.ok) graph.unlink(id, registration.sessionId, 'delegates');
+    return seen;
+  }
+  seen.registration = registration.ok ? 'ok' : registration.error?.code;
+  const snapshot = graph.snapshot();
+  seen.bound = [graph.readScope(pilotCompany, goal).data.workers.task?.sessionId === registration.sessionId,
+    snapshot.edges.some(edge => edge.from === id && edge.to === registration.sessionId && edge.kind === 'delegates'),
+    snapshot.nodes.find(node => node.id === registration.sessionId)?.role];
+  if (registration.ok) graph.unlink(id, registration.sessionId, 'delegates');
+  fake.finish();
+  await reply(taskWs, f => f.type === 'done', 'task completion');
+  return seen;
+}
+const launched = { input: 'written', writes: 1, registration: 'ok', bound: [true, true, 'orchestrator'] };
+
+test('SP-S7.1a a freeze before the link refuses the link of an ordinary-only task launch', async t => {
+  const owner = await ordinarySuperOnServer(t, 'ordinary-stage-link');
+  owner.graph.updateScope(pilotCompany, 'ordinary-stage-link-task', scopeData, 0);
+  assert.deepEqual(await stagedLaunch(t, 'ordinary-stage-link-task', owner, 'ordinary-stage-link-task', { at: 'link' }),
+    { frozen: 'hub_s3b_only', unchanged: true, ...launched });
+});
+
+for (const tokenless of [false, true]) test(`SP-S7.1a a freeze before the first input refuses it with no native write (${tokenless ? 'local panel' : 'agent token'})`, async t => {
+  const label = `ordinary-stage-input-${tokenless ? 'panel' : 'token'}`;
+  const owner = await ordinarySuperOnServer(t, label);
+  owner.graph.updateScope(pilotCompany, `${label}-task`, scopeData, 0);
+  assert.deepEqual(await stagedLaunch(t, `${label}-task`, owner, `${label}-task`, { at: 'input', tokenless }),
+    { frozen: 'refused:agent_forbidden', frozenWrites: 0, unchanged: true, ...launched });
+});
+
+test('SP-S7.1a a freeze before the bind refuses the binding and stops the child', async t => {
+  const owner = await ordinarySuperOnServer(t, 'ordinary-stage-bind');
+  const goal = 'ordinary-stage-bind-task';
+  owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+  assert.deepEqual(await stagedLaunch(t, goal, owner, goal, { at: 'bind' }),
+    { input: 'written', writes: 1, frozen: 'graph_assignment_failed', unchanged: true, kills: 1 });
+  assert.equal(await launchTask(t, 'ordinary-stage-bind-again', owner.runtime, owner.graph, owner.id, goal), 'ok');
+});
+
+// A task launch ends its launch check once the child has its native session ID: the bind checks the same authority in
+// its own write, and later inputs reach the running child. Owners in the company slot, with the interlock active.
+async function companySuperOnServer(t, label, company, mode) {
+  const parent = await panel(`${label}-parent`);
+  const runtime = await firstTurn(parent, 'Prepare receiving');
+  await complete(runtime);
+  const authority = isolatedPilot(t);
+  if (mode) authority.setCompanyMode(pilotCompany, mode, 2);
+  const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store;
+  const id = runtime.state.sessionId;
+  graph.putNodes([{ id, company, goal: `${label}-coordination`, role: 'orchestrator', providerId: 'codex', workspace: dir,
+    title: 'Coordination', createdAt: 1, updatedAt: 1 }]);
+  const registered = await request(parent, { type: 'registerAgentSuper', company, agentToken: runtime.state.agentScopeToken }, 'agentGraph');
+  assert.equal(registered.ok, true, JSON.stringify(registered));
+  // Leave no company slot row behind for the rows that count them.
+  t.after(() => { const db = new (require('node:sqlite').DatabaseSync)(graph.file); try { db.prepare('DELETE FROM graph_super_registration WHERE sessionId=?').run(id); } finally { db.close(); } });
+  const rows = registrationRows(graph.file);
+  assert.deepEqual([rows.pilot.some(row => row.company === company && row.sessionId === id), rows.ordinary.some(row => row.sessionId === id)], [true, false]);
+  return { authority, runtime, graph, id, company };
+}
+const launchModels = { codex: { model: 'scub-model', effort: '' }, claude: { model: '', effort: '' } };
+const launchWorker = provider => ({ role: 'orchestrator', providerId: provider, ...launchModels[provider], workspace: dir, title: 'Task', profile: 'normal', sessionId: null });
+// Reserve, configure and link one task orchestrator exactly as the controller does.
+async function linkedTask(label, { runtime, graph, id, company }, goal, provider) {
+  const fields = { company, goal }, taskWs = await panel(label), worker = launchWorker(provider);
+  const credentials = { agentToken: runtime.state.agentToken, scopeToken: runtime.state.agentScopeToken };
+  const reserved = await request(taskWs, { ...fields, key: 'task', worker, ...credentials, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+  assert.equal(reserved.ok, true, JSON.stringify(reserved));
+  const configured = await request(taskWs, { type: 'configureSession', ...credentials, providerId: provider, ...launchModels[provider] }, 'sessionConfigured');
+  assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
+  const linked = await request(taskWs, { ...fields, key: 'task', worker, ...credentials, type: 'linkAgents', child: null, parent: id,
+    expectedRevision: graph.readScope(company, goal).revision }, 'agentGraph');
+  assert.equal(linked.pending, true, JSON.stringify(linked));
+  return taskWs;
+}
+const launchNotices = (ws, mark) => ws.seen.slice(mark).filter(f => f.type === 'providerNotice').map(f => `${f.code ?? ''}:${f.message}`);
+const launchSaid = (ws, mark) => ws.seen.slice(mark).filter(f => ['providerNotice', 'error', 'agentRegistration'].includes(f.type))
+  .map(f => f.type === 'agentRegistration' ? `registration:${f.ok ? 'ok' : f.error?.code}` : `${f.type}:${f.code ?? f.message ?? f.text}`);
+const launchOwners = {
+  'company super of another company, pilot in hub mode': (t, label) => companySuperOnServer(t, label, 'inventory'),
+  'company super of the pilot company in legacy': (t, label) => companySuperOnServer(t, label, pilotCompany, 'legacy'),
+};
+for (const [who, make] of Object.entries(launchOwners)) {
+  test(`SP-S7.1a a Codex task child starts its first turn and a second input reaches the running turn (${who})`, async t => {
+    const label = `launch-codex-${who.split(' ').slice(-2).join('-')}`, owner = await make(t, label), goal = `${label}-task`;
+    owner.graph.updateScope(owner.company, goal, scopeData, 0);
+    const taskWs = await linkedTask(label, owner, goal, 'codex');
+    const before = calls.length, mark = taskWs.seen.length;
+    send(taskWs, { type: 'send', agentToken: owner.runtime.state.agentToken, mode: 'plan', text: 'Plan the receiving task' });
+    await until(() => taskWs.seen.slice(mark).some(f => f.type === 'providerNotice') || calls.slice(before).some(c => c.method === 'turn/start'), 'first input answer');
+    await settle();
+    const native = calls.slice(before).map(c => c.method), notices = launchNotices(taskWs, mark);
+    const registration = taskWs.seen.slice(mark).find(f => f.type === 'agentRegistration');
+    const bound = owner.graph.readScope(owner.company, goal).data.workers.task?.sessionId;
+    let followUp;
+    if (native.includes('turn/start')) {
+      const again = calls.length, mark2 = taskWs.seen.length;
+      send(taskWs, { type: 'send', agentToken: owner.runtime.state.agentToken, mode: 'plan', text: 'One more fact' });
+      await until(() => calls.slice(again).some(c => c.method === 'turn/steer') || taskWs.seen.slice(mark2).some(f => f.type === 'providerNotice'), 'second input answer');
+      await settle(50);
+      followUp = [calls.slice(again).map(c => c.method), launchNotices(taskWs, mark2)];
+      await complete(runtimes.find(r => r.state.sessionId === bound));
+    }
+    if (bound) owner.graph.unlink(owner.id, bound, 'delegates');
+    assert.deepEqual([registration?.ok, !!bound && bound === registration?.sessionId, native, notices, followUp],
+      [true, true, ['thread/start', 'turn/start'], [], [['turn/steer'], []]]);
+  });
+  test(`SP-S7.1a a Claude task child takes one message during its first turn from the agent token, the launching panel and the owner's tab (${who})`, async t => {
+    const label = `launch-claude-${who.split(' ').slice(-2).join('-')}`, owner = await make(t, label), goal = `${label}-task`;
+    owner.graph.updateScope(owner.company, goal, scopeData, 0);
+    const taskWs = await linkedTask(label, owner, goal, 'claude'), fake = fakeClaudeSpawn(t);
+    send(taskWs, { type: 'send', agentToken: owner.runtime.state.agentToken, mode: 'edit', text: 'Plan the receiving task' });
+    await until(() => fake.writes.length === 1, 'task input');
+    fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+    const registration = await reply(taskWs, f => f.type === 'agentRegistration', 'task registration');
+    const ownerTab = await open({ session: registration.sessionId }, UI_ORIGIN);
+    await settle();
+    const follow = async (ws, extra) => {
+      const writes = fake.writes.length, mark = ws.seen.length;
+      send(ws, { type: 'send', ...extra, mode: 'edit', text: 'One more fact' });
+      await until(() => fake.writes.length > writes || launchNotices(ws, mark).length > 0, 'second input answer');
+      await settle(50);
+      return [fake.writes.length - writes, launchNotices(ws, mark)];
+    };
+    const seen = [registration.ok, await follow(taskWs, { agentToken: owner.runtime.state.agentToken }), await follow(taskWs, {}), await follow(ownerTab, {})];
+    owner.graph.unlink(owner.id, registration.sessionId, 'delegates');
+    fake.finish();
+    await reply(taskWs, f => f.type === 'done', 'task completion');
+    assert.deepEqual(seen, [true, [1, []], [1, []], [1, []]]);
+  });
+}
+
+// The same launch through the agent token or the local panel; the owner and the super write during the first turn.
+async function launchWithMidTurnInputs(t, label, owner, goal, provider, token) {
+  const steps = {}, taskWs = await linkedTask(label, owner, goal, provider), { runtime, graph, id, company } = owner;
+  const fake = provider === 'claude' ? fakeClaudeSpawn(t) : undefined;
+  const wire = () => fake ? fake.writes.length : calls.length;
+  const codexSince = mark => calls.slice(mark).filter(call => call.input?.threadId !== runtime.threadId);
+  const wireSince = mark => fake ? fake.writes.slice(mark).map(() => 'stdin') : codexSince(mark).map(call => call.method);
+  const deliveredText = mark => fake
+    ? fake.writes.slice(mark).flatMap(frame => JSON.parse(frame).message?.content?.map(block => block.text) ?? [])
+    : codexSince(mark).flatMap(call => call.input?.input?.map(block => block.text) ?? []);
+  const input = async (ws, text, useToken) => {
+    const mark = wire(), seen = ws.seen.length;
+    send(ws, { type: 'send', ...(useToken ? { agentToken: runtime.state.agentToken } : {}), mode: 'edit', text });
+    // No swallowed timeout: a message that never arrives fails the row.
+    await until(() => (fake ? wire() > mark : wireSince(mark).some(method => /^turn\//.test(method))) || ws.seen.slice(seen).some(f => f.type === 'providerNotice' && f.error), 'answer', 2000);
+    await settle(100);
+    const notice = ws.seen.slice(seen).find(f => f.type === 'providerNotice' && f.error);
+    return { frames: wireSince(mark), text: deliveredText(mark), notice: notice && (notice.code ?? notice.message) };
+  };
+  steps.input = await input(taskWs, 'Plan the receiving task', token);
+  if (fake && steps.input.frames.length) {
+    fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+    await reply(taskWs, f => f.type === 'agentRegistration', 'task registration');
+  }
+  const registration = taskWs.seen.find(f => f.type === 'agentRegistration');
+  steps.registration = registration ? registration.ok ? 'ok' : registration.error?.code : 'none';
+  const bound = graph.readScope(company, goal).data.workers.task?.sessionId;
+  steps.bound = !!bound && bound === registration?.sessionId;
+  if (!bound) return steps;
+  // A real Claude child writes a transcript; the owner's tab resolves the child's workspace from it.
+  if (fake) rltranscript(String(bound).replace(/^claude:/, ''));
+  const ownerTab = await open({ panel: `${label}-owner-${randomUUID()}`, session: bound }, UI_ORIGIN);
+  send(ownerTab, { type: 'webviewReady' });
+  await settle(100);
+  steps.ownerMidTurn = await input(ownerTab, 'Also count the returns', false);
+  steps.superMidTurn = await input(taskWs, 'Report the first count', true);
+  if (fake) fake.finish();
+  else {
+    const own = runtimes.find(r => r.state.sessionId === bound);
+    if (own.busy) own.receive('turn/completed', { threadId: own.threadId, turn: { id: own.activeTurnId, status: 'completed' } });
+  }
+  await settle(100);
+  if (graph.snapshot().edges.some(edge => edge.from === id && edge.to === bound)) graph.unlink(id, bound, 'delegates');
+  return steps;
+}
+const midTurnRow = (name, provider, token, make) => test(`SP-S7.1a a task launch with a ${provider} child from the ${token ? 'agent token' : 'local panel'} takes inputs during its first turn (${name})`, async t => {
+  const label = `midturn-${name.replace(/\W+/g, '-')}-${provider}-${token ? 'token' : 'panel'}`, owner = await make(t, label), goal = `${label}-task`;
+  owner.graph.updateScope(owner.company, goal, scopeData, 0);
+  const steps = await launchWithMidTurnInputs(t, label, owner, goal, provider, token);
+  assert.deepEqual({ registration: steps.registration, bound: steps.bound, started: steps.input.frames.includes(provider === 'claude' ? 'stdin' : 'turn/start'),
+    notice: steps.input.notice, ownerMidTurn: steps.ownerMidTurn?.notice, superMidTurn: steps.superMidTurn?.notice },
+  { registration: 'ok', bound: true, started: true, notice: undefined, ownerMidTurn: undefined, superMidTurn: undefined });
+  assert.deepEqual([steps.ownerMidTurn.frames.length, steps.superMidTurn.frames.length], [1, 1], JSON.stringify(steps));
+  assert.deepEqual([steps.input.text, steps.ownerMidTurn.text, steps.superMidTurn.text],
+    [['Plan the receiving task'], ['Also count the returns'], ['Report the first count']]);
+});
+for (const provider of ['codex', 'claude']) for (const token of [true, false]) {
+  midTurnRow('company super of another company', provider, token, (t, label) => companySuperOnServer(t, label, `other-${provider}-${token ? 'token' : 'panel'}`));
+}
+for (const provider of ['codex', 'claude']) midTurnRow('company super of scub111g in legacy', provider, true, (t, label) => companySuperOnServer(t, label, pilotCompany, 'legacy'));
+
+// An ordinary-only task launch whose first input was accepted in hub mode and failed before the child had a session ID.
+// Every entry that can still use the open reservation asks the launch authority again before the first native frame.
+async function failedFirstLaunch(t, label) {
+  const owner = await ordinarySuperOnServer(t, label), goal = `${label}-task`;
+  owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+  const taskWs = await linkedTask(label, { ...owner, company: pilotCompany }, goal, 'claude');
+  // The first process cannot start: a per-turn error, no native session, the message kept for Retry.
+  const fake = fakeClaudeSpawn(t), working = cp.spawn;
+  let broken = true;
+  cp.spawn = (...args) => { if (broken) throw Error('spawn UNKNOWN'); return working(...args); };
+  return { owner, goal, taskWs, fake, token: owner.runtime.state.agentToken, repair: () => { broken = false; } };
+}
+for (const mode of ['frozen', 'legacy']) for (const entry of ['send', 'retry', 'retry with the agent token']) {
+  test(`SP-S7.1a ${mode}: ${entry} on a reservation whose first input failed before a session ID writes nothing`, async t => {
+    const { owner, goal, taskWs, fake, token, repair } = await failedFirstLaunch(t, `failed-first-${mode}-${entry.replaceAll(' ', '-')}`);
+    send(taskWs, { type: 'send', agentToken: token, mode: 'edit', text: 'Plan the receiving task' });
+    await reply(taskWs, f => f.type === 'done', 'failed first turn');
+    owner.authority.setCompanyMode(pilotCompany, mode, 2);
+    repair();
+    send(taskWs, entry === 'send' ? { type: 'send', mode: 'edit', text: 'Plan the receiving task' } : { type: 'retry', ...(entry === 'retry' ? {} : { agentToken: token }) });
+    await settle(400);
+    const writes = fake.writes.length;
+    if (writes) {
+      fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+      await settle();
+    }
+    assert.deepEqual([writes, owner.graph.readScope(pilotCompany, goal).data.workers.task?.sessionId ?? 'none'], [0, 'none']);
+  });
+}
+test('SP-S7.1a frozen: the automatic error retry of a first input that failed before a session ID writes nothing', async t => {
+  const config = require(path.join(out, 'backend/config')), kept = config.readConfig(true);
+  assert.equal(config.writeConfig({ ...kept, watchdogEnabled: true, errorRetryPatterns: 'Failed to start Claude CLI', errorRetryMaxRetries: 1, errorRetryDelay: 1 }), true);
+  t.after(() => config.writeConfig(kept));
+  const { owner, goal, taskWs, fake, token, repair } = await failedFirstLaunch(t, 'failed-first-automatic');
+  send(taskWs, { type: 'send', agentToken: token, mode: 'edit', text: 'Plan the receiving task' });
+  await reply(taskWs, f => f.type === 'retry_status' && f.errorRetry, 'scheduled retry');
+  owner.authority.setCompanyMode(pilotCompany, 'frozen', 2);
+  repair();
+  const at = taskWs.seen.length;
+  await settle(1600);
+  const writes = fake.writes.length;
+  assert.ok(taskWs.seen.slice(at).some(f => f.type === 'providerNotice' && /Input is no longer eligible for this session/.test(f.message ?? '')), 'refusal notice');
+  if (writes) {
+    fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+    await settle();
+  }
+  assert.deepEqual([writes, owner.graph.readScope(pilotCompany, goal).data.workers.task?.sessionId ?? 'none'], [0, 'none']);
+});
+
+// The same with a freeze after the entry check: while the provider process starts, after a failed first input, during
+// an automatic error retry, or while a first Claude input runs without a session ID.
+async function frozenEntryLaunch(t, label, provider) {
+  const owner = await ordinarySuperOnServer(t, label), goal = `${label}-task`;
+  owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+  const taskWs = await linkedTask(label, { ...owner, company: pilotCompany }, goal, provider);
+  const fake = provider === 'claude' ? fakeClaudeSpawn(t) : undefined;
+  const wire = () => fake ? fake.writes.length : calls.length;
+  const since = mark => fake ? fake.writes.slice(mark).map(() => 'stdin') : calls.slice(mark).map(call => call.method);
+  const freeze = () => owner.authority.setCompanyMode(pilotCompany, 'frozen', 2);
+  const input = token => send(taskWs, { type: 'send', ...(token ? { agentToken: owner.runtime.state.agentToken } : {}), mode: 'edit', text: 'Plan the receiving task' });
+  const answered = async mark => { try { await until(() => taskWs.seen.slice(mark).some(f => ['providerNotice', 'error', 'agentRegistration'].includes(f.type)), 'answer', 2500); } catch { /* no answer */ } await settle(150); };
+  return { ...owner, taskWs, goal, fake, wire, since, freeze, input, answered };
+}
+for (const token of [true, false]) test(`SP-S7.1a a Codex task child frozen while its provider process starts writes no frame (${token ? 'agent token' : 'local panel'})`, async t => {
+  const l = await frozenEntryLaunch(t, `entry-start-${token ? 'token' : 'panel'}`, 'codex');
+  const gate = startGate = deferred(), frames = l.wire(), mark = l.taskWs.seen.length;
+  l.input(token);
+  await until(() => startGate === undefined, 'provider start');
+  l.freeze();
+  gate.resolve();
+  await l.answered(mark);
+  assert.deepEqual([l.since(frames), l.graph.readScope(pilotCompany, l.goal).data.workers.task?.sessionId ?? 'none'], [[], 'none']);
+});
+const failFirst = {
+  codex: async l => { const failed = Promise.reject(Error('fixture start failure')); failed.catch(() => {}); startGate = { promise: failed };
+    const mark = l.taskWs.seen.length; l.input(true); await until(() => l.taskWs.seen.slice(mark).some(f => f.type === 'error'), 'first failure'); await settle(100); },
+  claude: async l => { const mark = l.taskWs.seen.length; l.input(true); await until(() => l.fake.writes.length === 1, 'first write'); l.fake.proc.emit('close', 1);
+    await until(() => l.taskWs.seen.slice(mark).some(f => f.type === 'error'), 'first failure'); await settle(100); },
+};
+for (const provider of ['codex', 'claude']) for (const token of [true, false]) test(`SP-S7.1a ${provider}: Retry while frozen after a first input that failed without a session ID writes nothing (${token ? 'agent token' : 'local panel'})`, async t => {
+  const l = await frozenEntryLaunch(t, `entry-retry-${provider}-${token ? 'token' : 'panel'}`, provider);
+  await failFirst[provider](l);
+  l.freeze();
+  const frames = l.wire(), mark = l.taskWs.seen.length;
+  l.input(token);
+  await l.answered(mark);
+  const sent = l.since(frames), retryFrames = l.wire(), retryMark = l.taskWs.seen.length;
+  send(l.taskWs, { type: 'retry', ...(token ? { agentToken: l.runtime.state.agentToken } : {}) });
+  await l.answered(retryMark);
+  const retried = l.since(retryFrames);
+  if (l.fake && retried.length) {
+    l.fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+    await l.answered(retryMark);
+  }
+  assert.deepEqual([sent, retried, l.graph.readScope(pilotCompany, l.goal).data.workers.task?.sessionId ?? 'none'], [[], [], 'none']);
+});
+for (const provider of ['codex', 'claude']) test(`SP-S7.1a ${provider}: the automatic error retry while frozen after a first input that failed without a session ID writes nothing`, async t => {
+  const config = require(path.join(out, 'backend/config')), previousConfig = config.readConfig();
+  config.writeConfig({ ...previousConfig, errorRetryDelay: 1, errorRetryPatterns: 'fixture capacity' });
+  t.after(() => config.writeConfig(previousConfig));
+  const l = await frozenEntryLaunch(t, `entry-auto-${provider}`, provider);
+  const mark = l.taskWs.seen.length;
+  if (provider === 'codex') { const failed = Promise.reject(Error('fixture capacity')); failed.catch(() => {}); startGate = { promise: failed }; l.input(true); }
+  else { l.input(true); await until(() => l.fake.writes.length === 1, 'first write'); l.fake.proc.stderr.emit('data', Buffer.from('fixture capacity')); l.fake.proc.emit('close', 1); }
+  await until(() => l.taskWs.seen.slice(mark).some(f => f.type === 'retry_status' || f.type === 'error'), 'retry scheduled');
+  const scheduled = l.taskWs.seen.slice(mark).some(f => f.type === 'retry_status');
+  l.freeze();
+  const frames = l.wire(), after = l.taskWs.seen.length;
+  await settle(1800);
+  const written = l.since(frames), noticed = l.taskWs.seen.slice(after).some(f => f.type === 'providerNotice' && /Input is no longer eligible for this session/.test(f.message ?? ''));
+  for (const state of listAgentStates()) if (state.workspaceDir === dir) state.errorRetry?.cancel(false);
+  assert.deepEqual([scheduled, written, noticed], [true, [], true]);
+});
+test('SP-S7.1a a Claude task child frozen before its session ID takes no second send and no steer', async t => {
+  const l = await frozenEntryLaunch(t, 'entry-second', 'claude');
+  l.input(true);
+  await until(() => l.fake.writes.length === 1, 'first write');
+  l.freeze();
+  const sendMark = l.taskWs.seen.length, frames = l.wire();
+  l.input(false);
+  await l.answered(sendMark);
+  const second = l.since(frames), steerMark = l.taskWs.seen.length, steerFrames = l.wire();
+  send(l.taskWs, { type: 'steer', mode: 'edit', text: 'Also count the returns' });
+  await l.answered(steerMark);
+  const steer = l.since(steerFrames);
+  l.fake.proc.emit('close', 1);
+  await settle(100);
+  for (const state of listAgentStates()) state.errorRetry?.cancel(false);
+  assert.deepEqual([second, steer, launchSaid(l.taskWs, sendMark).filter(line => line.startsWith('registration'))], [[], [], []]);
+});
+
+// A local-panel Codex launch checks the authority again once its app server has started.
+for (const tokenless of [false, true]) for (const mode of ['frozen', 'legacy']) {
+  test(`SP-S7.1a ${mode} during the Codex app-server start refuses the first input from the ${tokenless ? 'local panel' : 'agent token'}`, async t => {
+    const label = `codex-start-${mode}-${tokenless ? 'panel' : 'token'}`, owner = await ordinarySuperOnServer(t, label), goal = `${label}-task`;
+    owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+    const taskWs = await linkedTask(label, { ...owner, company: pilotCompany }, goal, 'codex');
+    const gate = startGate = deferred(), before = calls.length;
+    send(taskWs, { type: 'send', ...(tokenless ? {} : { agentToken: owner.runtime.state.agentToken }), mode: 'plan', text: 'Plan the receiving task' });
+    await until(() => startGate === undefined, 'app-server start');
+    owner.authority.setCompanyMode(pilotCompany, mode, 2);
+    gate.resolve();
+    await settle(400);
+    assert.deepEqual([calls.slice(before).map(c => c.method), owner.graph.readScope(pilotCompany, goal).data.workers.task?.sessionId ?? 'none'], [[], 'none']);
+  });
+}
+
+// The same recheck covers a fresh worker reservation: its goal becoming a pilot goal during the app-server start refuses
+// the local panel's first input (the provider asks the slot guard again through the control admission).
+test('SP-S7.1a a pilot binding for the goal during the Codex app-server start refuses a worker\'s first input from the local panel', async t => {
+  const label = 'codex-start-worker', owner = await ordinarySuperOnServer(t, label), goal = `${label}-coordination`;
+  owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+  const fields = { company: pilotCompany, goal }, taskWs = await panel(label), worker = { ...launchWorker('codex'), role: 'work' };
+  const reserved = await request(taskWs, { ...fields, key: 'late', worker, agentToken: owner.runtime.state.agentToken, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+  assert.equal(reserved.ok, true, JSON.stringify(reserved));
+  const configured = await request(taskWs, { type: 'configureSession', agentToken: owner.runtime.state.agentToken, providerId: 'codex', ...launchModels.codex }, 'sessionConfigured');
+  assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
+  const linked = await request(taskWs, { ...fields, key: 'late', worker, agentToken: owner.runtime.state.agentToken, type: 'linkAgents', child: null, parent: owner.id,
+    expectedRevision: owner.graph.readScope(pilotCompany, goal).revision }, 'agentGraph');
+  assert.equal(linked.pending, true, JSON.stringify(linked));
+  const gate = startGate = deferred(), before = calls.length;
+  send(taskWs, { type: 'send', mode: 'plan', text: 'Count the returns' });
+  await until(() => startGate === undefined, 'app-server start');
+  const member = `codex:${label}-member`, adopt = `adopt-${randomUUID()}`;
+  owner.authority.recordFirst(member, 'plain');
+  owner.authority.beginTransition(member, 'adopt', adopt, pilotCompany);
+  owner.authority.resolveTransition(member, adopt, 'commit', { bindingGeneration: 1, node: { role: 'work', nodeKey: `${label}-member`, team: goal, workspace: dir, parent: 'super' } });
+  gate.resolve();
+  await settle(400);
+  assert.deepEqual([calls.slice(before).map(c => c.method), owner.graph.readScope(pilotCompany, goal).data.workers.late?.sessionId ?? 'none'], [[], 'none']);
+});
+
+// A failed pilot-scope read inside the launch predicate refuses as unavailable with nothing written.
+for (const method of ['companyMode', 'companyBindings']) test(`SP-S7.1a a failed ${method} read inside a task reservation refuses as unavailable`, async t => {
+  const { authority, runtime, graph } = await ordinarySuperOnServer(t, `launch-read-${method}`);
+  const goal = `launch-read-${method}-task`;
+  graph.updateScope(pilotCompany, goal, scopeData, 0);
+  const seen = [];
+  for (let call = 1; call <= 4; call++) {
+    let calls = 0;
+    const original = authority[method].bind(authority);
+    const mock = t.mock.method(authority, method, (...args) => { if (++calls === call) throw Error('fixture store read failure'); return original(...args); });
+    const before = JSON.stringify([graph.snapshot(), registrationRows(graph.file)]);
+    const taskWs = await panel(`launch-read-${method}-${call}`);
+    const answer = await request(taskWs, { company: pilotCompany, goal, key: 'task', agentToken: runtime.state.agentToken, scopeToken: runtime.state.agentScopeToken,
+      worker: launchWorker('claude'), type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+    mock.mock.restore();
+    seen.push([call <= calls ? answer.ok ? 'ok' : answer.error?.code : 'not read', before === JSON.stringify([graph.snapshot(), registrationRows(graph.file)])]);
+    if (answer.ok) taskWs.close();
+  }
+  assert.deepEqual(seen.filter(([code]) => code !== 'not read').map(([code, same]) => [code, same]),
+    seen.filter(([code]) => code !== 'not read').map(() => ['hub_identity_unavailable', true]));
+  assert.notEqual(seen[0][0], 'not read');
+});
+
+// A scope revision moved on, or a caller whose scope credential lapsed, after the link refuses the first input.
+const launchChanges = {
+  'the scope revision moved on': ({ graph }, goal) => {
+    const scope = graph.readScope(pilotCompany, goal);
+    assert.ok(graph.updateScope(pilotCompany, goal, scope.data, scope.revision).revision > scope.revision);
+  },
+  "the caller's scope credential was replaced": ({ runtime }) => {
+    const id = runtime.state.sessionId, token = runtime.state.agentScopeToken;
+    runtime.state.sessionId = undefined;
+    runtime.state.sessionId = id;
+    assert.notEqual(runtime.state.agentScopeToken, token);
+  },
+};
+for (const [change, apply] of Object.entries(launchChanges)) test(`SP-S7.1a ${change} after the link refuses the first input with no native write`, async t => {
+  const label = `launch-change-${change.replace(/\W+/g, '-')}`, owner = await ordinarySuperOnServer(t, label), goal = `${label}-task`;
+  owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+  const taskWs = await linkedTask(label, { ...owner, company: pilotCompany }, goal, 'claude'), fake = fakeClaudeSpawn(t);
+  apply(owner, goal);
+  const before = JSON.stringify([owner.graph.snapshot(), registrationRows(owner.graph.file)]), mark = taskWs.seen.length;
+  send(taskWs, { type: 'send', agentToken: owner.runtime.state.agentToken, mode: 'edit', text: 'Plan the receiving task' });
+  await until(() => fake.writes.length > 0 || taskWs.seen.slice(mark).some(f => f.type === 'providerNotice'), 'input answer');
+  await settle();
+  const writes = fake.writes.length;
+  if (writes) fake.finish();
+  assert.deepEqual([writes, launchNotices(taskWs, mark).map(line => line.split(':')[0]), JSON.stringify([owner.graph.snapshot(), registrationRows(owner.graph.file)]) === before],
+    [0, ['agent_forbidden'], true]);
+});
+
+// ---- Launch retries after a task launch ended without a bind (S7.1a correction 5): lifted from the two reviews. ----
+const rlfs = require('node:fs');
+const rlconfig = overrides => {
+  const config = require(path.join(out, 'backend/config')), kept = config.readConfig(true);
+  assert.equal(config.writeConfig({ ...kept, ...overrides }), true);
+  return () => config.writeConfig(kept);
+};
+// Client events that depend on timers or on other sessions, not on the launch itself.
+const rlnoise = new Set(['log', 'agentGraphSnapshot', 'agentGraphChanged', 'activeSessions', 'sessionList', 'clientCount', 'usage', 'accountUsage',
+  'providerUsage', 'bgTasks', 'clientsChanged', 'agentIdentityChanged', 'graphSnapshot', 'liveUsage']);
+const rltext = value => String(value).replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>').replace(/\b1[67]\d{11}\b/g, '<ts>');
+const rlevent = f => {
+  if (f.type === 'agentRegistration') return `agentRegistration:${f.ok ? 'ok' : f.error?.code}`;
+  if (f.type === 'providerNotice') return `providerNotice:${f.code ?? ''}:${f.error ? 'error' : ''}:${rltext(f.message)}`;
+  if (f.type === 'message') return `message:${f.message?.role}:${rltext(f.message?.content)}`;
+  if (f.type === 'error') return `error:${rltext(f.text)}`;
+  if (f.type === 'done') return `done${f.interrupted ? ':interrupted' : ''}`;
+  if (f.type === 'user_inject') return `user_inject:${rltext(f.text)}`;
+  if (f.type === 'retry_status') return `retry_status:${f.errorRetry ? 'error' : f.autoRetry !== undefined ? 'watchdog' : 'clear'}:${f.attempt}:${f.autoRetry ?? ''}`;
+  return f.type;
+};
+const rlevents = (ws, mark) => ws.seen.slice(mark).filter(f => !rlnoise.has(f.type)).map(rlevent);
+// One scripted CLI process per spawn. A kill ends the process that is running, as the OS call does, and its close follows.
+function rlfleet(t) {
+  const procs = [], writes = [], kills = [], switches = { broken: undefined };
+  const keepSpawn = cp.spawn, keepExec = cp.execFileSync;
+  cp.spawn = (_binary, args) => {
+    if (switches.broken) throw Error(switches.broken);
+    const proc = new EventEmitter();
+    proc.pid = 998001; proc.killed = false; proc.kill = () => true; proc.ended = false; proc.args = args;
+    proc.stdout = new EventEmitter(); proc.stderr = new EventEmitter();
+    proc.stdin = Object.assign(new EventEmitter(), { writable: true, end() {}, write: data => {
+      const text = String(data);
+      let shown = text;
+      try { const frame = JSON.parse(text); shown = frame.type === 'user' ? `user:${frame.message.content.map(b => b.text).join('|')}` : `${frame.type}:${frame.request?.subtype ?? ''}`; } catch { /* raw */ }
+      writes.push(`${args.includes('--resume') ? 'resumed' : 'new'}#${procs.indexOf(proc)}:${shown}`);
+      return true;
+    } });
+    procs.push(proc);
+    return proc;
+  };
+  cp.execFileSync = (binary, args, options) => {
+    if (binary === 'where') return process.execPath + '\r\n';
+    if (binary !== 'taskkill') return keepExec(binary, args, options);
+    if (Number(args[args.indexOf('/PID') + 1]) !== 998001) throw Error('test double refuses to terminate a process it did not create');
+    const live = procs.filter(p => !p.ended).at(-1);
+    kills.push(live ? procs.indexOf(live) : 'none');
+    if (live) { live.ended = true; setImmediate(() => live.emit('close', 1)); }
+    return '';
+  };
+  t.after(() => { cp.spawn = keepSpawn; cp.execFileSync = keepExec; });
+  const last = () => procs.filter(p => !p.ended).at(-1);
+  const say = line => last()?.stdout.emit('data', Buffer.from(JSON.stringify(line) + '\n'));
+  return { procs, writes, kills, switches, last,
+    init: () => { const id = randomUUID(); say({ type: 'system', subtype: 'init', session_id: id }); return id; },
+    finish: () => say({ type: 'result', subtype: 'success', is_error: false, result: '' }),
+    die: (code, stderr) => { const p = last(); if (stderr) p.stderr.emit('data', Buffer.from(stderr)); p.ended = true; p.emit('close', code); } };
+}
+// The provider side of one launch, the same for both providers: frames since a mark, a start failure, a turn end.
+const launchOwnerThreads = new Set();
+function rlwire(t, provider, ownerRuntime) {
+  if (ownerRuntime?.threadId) launchOwnerThreads.add(ownerRuntime.threadId);
+  const fleet = provider === 'claude' ? rlfleet(t) : undefined;
+  const mark = () => fleet ? fleet.writes.length : calls.length;
+  const since = from => fleet ? fleet.writes.slice(from) : calls.slice(from).filter(c => !launchOwnerThreads.has(c.input?.threadId)).map(c => c.method === 'turn/start' || c.method === 'turn/steer'
+    ? `${c.method}:${(c.input.input ?? []).map(b => b.text ?? '').join('|')}` : c.method);
+  return { fleet, mark, since };
+}
+const rlcalm = async (probe, ms = 250) => {
+  let last = -1, still = 0;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const now = probe();
+    still = now === last ? still + 25 : 0; last = now;
+    if (still >= ms) return;
+    await settle(25);
+  }
+};
+const rlbound = (owner, goal) => owner.graph.readScope(owner.company ?? pilotCompany, goal).data.workers.task?.sessionId;
+const rlunlink = (owner, id) => { if (id && owner.graph.snapshot().edges.some(e => e.from === owner.id && e.to === id && e.kind === 'delegates')) owner.graph.unlink(owner.id, id, 'delegates'); };
+const rlstate = ws => listAgentStates().find(s => s.workspaceDir === dir && rlclient.get(ws) === s);
+const rlclient = new WeakMap();
+// A real Claude child writes a transcript; a tab that opens the child by ID resolves its workspace from it.
+function rltranscript(uuid) {
+  const folder = path.join(process.env.HOME, '.claude', 'projects', path.resolve(dir).replace(/[^a-zA-Z0-9]/g, '-'));
+  rlfs.mkdirSync(folder, { recursive: true });
+  rlfs.writeFileSync(path.join(folder, `${uuid}.jsonl`), JSON.stringify({ type: 'user', uuid: randomUUID(), sessionId: uuid, cwd: dir,
+    timestamp: new Date().toISOString(), message: { role: 'user', content: 'Plan the receiving task' } }) + '\n');
+}
+
+// Every row records what reached the provider, then asserts the rule: nothing in frozen or legacy, once in hub mode.
+{
+  let n = 0;
+  const begin = async (t, provider) => {
+    const label = `rl-super-${++n}-${randomUUID().slice(0, 8)}`, owner = { ...(await ordinarySuperOnServer(t, label)), company: pilotCompany }, goal = `${label}-task`;
+    owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+    const wire = rlwire(t, provider, owner.runtime), taskWs = await linkedTask(label, owner, goal, provider), token = owner.runtime.state.agentToken;
+    let revision = 1;
+    const l = { label, owner, goal, wire, taskWs, token };
+    l.mode = mode => owner.authority.setCompanyMode(pilotCompany, mode, ++revision);
+    l.send = (message, useToken, ws = taskWs) => send(ws, { mode: 'edit', ...message, ...(useToken ? { agentToken: token } : {}) });
+    l.first = useToken => l.send({ type: 'send', text: 'Plan the receiving task' }, useToken);
+    l.calm = ms => rlcalm(() => wire.mark() + taskWs.seen.length, ms);
+    l.bound = () => rlbound(owner, goal) ?? 'none';
+    // The state object of the launched child: the one entry in this workspace whose last message is this row's prompt.
+    l.state = () => listAgentStates().filter(s => s.workspaceDir === dir && s.lastMessage?.text?.includes('Plan the receiving task')).at(-1);
+    l.flags = () => { const s = l.state(); return s && { hasId: !!s.sessionId, proc: !!s.currentProc, cliDone: s.cliDone, watchdogActive: s.watchdog?.state.active, watchdogRetrying: s.watchdog?.state.retrying, retryPending: !!s.errorRetry?.pending }; };
+    l.step = async (message, useToken, ws = taskWs) => {
+      const from = wire.mark(), at = ws.seen.length;
+      l.send(message, useToken, ws);
+      await l.calm();
+      return { frames: wire.since(from), events: rlevents(ws, at) };
+    };
+    // An input that starts the child, then its session ID and the bind.
+    l.lands = async run => {
+      const from = wire.mark(), at = taskWs.seen.length;
+      await run();
+      await l.calm();
+      if (wire.fleet && wire.mark() > from) { rltranscript(wire.fleet.init()); await l.calm(); }
+      return { frames: wire.since(from), events: rlevents(taskWs, at), bound: l.bound() !== 'none' };
+    };
+    l.quiet = () => { for (const s of listAgentStates()) if (s.workspaceDir === dir) { s.errorRetry?.cancel(false); if (s.watchdog) { s.watchdog.state.active = false; if (s.watchdog.state.retryTimer) clearTimeout(s.watchdog.state.retryTimer); } } };
+    t.after(() => { l.quiet(); if (l.bound() !== 'none') rlunlink(owner, l.bound()); });
+    return l;
+  };
+  const breakStart = l => { if (l.wire.fleet) l.wire.fleet.switches.broken = 'spawn UNKNOWN'; else { const failed = Promise.reject(Error('fixture start failure')); failed.catch(() => {}); startGate = { promise: failed }; } };
+  const repair = l => { if (l.wire.fleet) l.wire.fleet.switches.broken = undefined; };
+  const starts = frames => frames.filter(f => /^(thread\/start|new#|resumed#)/.test(f)).length;
+  const launchPrompt = 'Plan the receiving task';
+  const retryRefused = f => f.type === 'providerNotice' && f.message === 'Input is no longer eligible for this session';
+  const retryConfig = delay => rlconfig({ watchdogEnabled: true,
+    errorRetryPatterns: 'fixture start failure|spawn UNKNOWN|fixture capacity', errorRetryMaxRetries: 3, errorRetryDelay: delay });
+  const leaveLaunch = async l => {
+    breakStart(l);
+    l.first(true);
+    await reply(l.taskWs, f => f.type === 'retry_status' && f.errorRetry, 'scheduled launch retry');
+    repair(l);
+    const tab = await open({}, UI_ORIGIN);
+    const closed = new Promise(resolve => l.taskWs.once('close', resolve));
+    l.taskWs.close();
+    await closed;
+    return tab;
+  };
+  const runLeftover = async l => {
+    const from = l.wire.mark();
+    await until(() => l.wire.since(from).some(frame => frame.includes(launchPrompt)), 'hub retry of unbound launch');
+    if (l.wire.fleet) rltranscript(l.wire.fleet.init());
+    await until(() => !!l.state()?.sessionId, 'unbound native ID');
+    l.leftover = l.state();
+    assert.equal(l.bound(), 'none');
+  };
+  const failLeftover = l => {
+    if (l.wire.fleet) {
+      l.wire.fleet.die(1, 'fixture capacity');
+    } else {
+      const runtime = runtimes.findLast(r => r.state === l.leftover && r.busy);
+      assert.ok(runtime?.busy);
+      runtime.receive('turn/completed', { threadId: runtime.threadId, turn: {
+        id: runtime.activeTurnId, status: 'failed', error: { message: 'fixture capacity' },
+      } });
+    }
+  };
+  for (const provider of ['claude', 'codex']) for (const mode of ['frozen', 'legacy']) {
+    test(`SP-S7.1a launch GAP steer ${provider} ${mode}: a refused steer leaves launch retry guarded`, async t => {
+      t.after(retryConfig(2));
+      const l = await begin(t, provider), tab = await leaveLaunch(l);
+      l.mode(mode);
+      const from = l.wire.mark();
+      l.send({ type: 'steer', text: 'One more fact' }, false, tab);
+      await reply(tab, retryRefused, 'refused steer');
+      await until(() => tab.seen.filter(retryRefused).length === 2 || l.wire.since(from).length > 0,
+        'second refusal or provider write');
+      assert.deepEqual(l.wire.since(from), []);
+      assert.equal(tab.seen.filter(retryRefused).length, 2);
+      assert.equal(l.bound(), 'none');
+    });
+    test(`SP-S7.1a launch GAP inject ${provider} ${mode}: typed input cannot release the old prompt`, async t => {
+      t.after(retryConfig(1));
+      const l = await begin(t, provider), tab = await leaveLaunch(l);
+      await runLeftover(l);
+      l.mode(mode);
+      const from = l.wire.mark();
+      const question = 'Where is the receiving dock?';
+      l.send({ type: 'send', text: question }, false, tab);
+      await until(() => l.wire.since(from).some(f => f.includes(question)), 'typed provider frame');
+      const afterInput = l.wire.mark(), retainedPrompt = l.leftover.lastMessage?.text === launchPrompt;
+      failLeftover(l);
+      await until(() => tab.seen.some(retryRefused) || l.wire.since(afterInput).length > 0, 'retry outcome');
+      assert.equal(l.wire.since(afterInput).filter(f => f.includes(launchPrompt)).length, 0);
+      if (retainedPrompt) assert.ok(tab.seen.some(retryRefused));
+      else assert.equal(l.wire.since(afterInput).filter(f => f.includes(question)).length, 1);
+    });
+  }
+  for (const provider of ['claude', 'codex']) for (const mode of ['frozen', 'legacy', 'hub']) {
+    test(`SP-S7.1a launch GAP again ${provider} ${mode}: later retry after the unbound native ID`, async t => {
+      t.after(retryConfig(1));
+      const l = await begin(t, provider), tab = await leaveLaunch(l);
+      await runLeftover(l);
+      if (mode !== 'hub') l.mode(mode);
+      const from = l.wire.mark();
+      failLeftover(l);
+      if (mode === 'hub') await until(() => l.wire.since(from).some(f => f.includes(launchPrompt)), 'hub retry');
+      else {
+        await until(() => tab.seen.some(retryRefused) || l.wire.since(from).length > 0, 'retry after the native ID');
+        assert.ok(tab.seen.some(retryRefused));
+      }
+      assert.equal(l.wire.since(from).filter(f => f.includes(launchPrompt)).length, mode === 'hub' ? 1 : 0);
+      assert.equal(l.bound(), 'none');
+    });
+  }
+  test('SP-S7.1a launch GAP answer: a question follow-up still arrives in the leftover', async t => {
+    t.after(retryConfig(1));
+    const l = await begin(t, 'claude');
+    await leaveLaunch(l);
+    await runLeftover(l);
+    l.wire.fleet.finish();
+    await until(() => l.state()?.cliDone, 'completed leftover turn');
+    l.mode('frozen');
+    const from = l.wire.mark();
+    l.state().emitSyntheticSend(JSON.stringify({ type: 'send', mode: 'edit', text: 'The answer is the north dock',
+      _silent: true, _askResume: true }));
+    await until(() => l.wire.since(from).some(f => f.includes('The answer is the north dock')), 'answer frame');
+    assert.equal(l.wire.since(from).filter(f => f.includes('The answer is the north dock')).length, 1);
+  });
+  test('SP-S7.1a launch GAP unused: closing an unused reservation leaves no retry prompt', async t => {
+    const l = await begin(t, 'claude');
+    const released = await request(l.taskWs, { type: 'releaseAgentTurn' }, 'agentGraph');
+    assert.equal(released.ok, true);
+    assert.equal(l.wire.mark(), 0);
+    assert.equal(l.bound(), 'none');
+  });
+
+  // A. The bind refused after the mode change, then every way the child could be written again.
+  for (const mode of ['frozen', 'legacy']) {
+    test(`SP-S7.1a launch BIND codex | ${mode} while the native ID is on its way: no turn/start, and later inputs`, async t => {
+      const l = await begin(t, 'codex'), row = {};
+      atCodexFrame = method => { if (method === 'thread/start') { atCodexFrame = undefined; queueMicrotask(() => l.mode(mode)); } };
+      t.after(() => { atCodexFrame = undefined; });
+      row.first = await l.step({ type: 'send', text: 'Plan the receiving task' }, true);
+      row.bound = l.bound(); row.flags = l.flags();
+      // The refused bind stops the Codex child, as it stops a Claude child.
+      row.stopped = runtimes.find(r => r.state === l.state())?.closed;
+      row.tokenAgain = await l.step({ type: 'send', text: 'Plan the receiving task' }, true);
+      row.retryToken = await l.step({ type: 'retry' }, true);
+      row.retryPanel = await l.step({ type: 'retry' }, false);
+      assert.deepEqual([row.first.frames, row.bound, row.stopped], [['thread/start'], 'none', true], JSON.stringify(row));
+    });
+    test(`SP-S7.1a launch BIND claude | ${mode} before the native ID: the watchdog after the refused bind`, async t => {
+      t.after(rlconfig({ watchdogEnabled: true, watchdogTimeout: 1, watchdogAutoRetries: 2, watchdogRetryDelay: 1, watchdogDelayFactor: 1 }));
+      const l = await begin(t, 'claude'), row = {};
+      row.first = await l.step({ type: 'send', text: 'Plan the receiving task' }, true);
+      l.mode(mode);
+      const from = l.wire.mark(), at = l.taskWs.seen.length;
+      rltranscript(l.wire.fleet.init());
+      await l.calm();
+      row.refused = { events: rlevents(l.taskWs, at), kills: [...l.wire.fleet.kills], flags: l.flags(), frames: l.wire.since(from) };
+      try { await until(() => l.wire.mark() > from, 'watchdog write', 14000); } catch { /* the row records that nothing came */ }
+      await l.calm();
+      row.watchdog = { frames: l.wire.since(from), events: rlevents(l.taskWs, at), kills: [...l.wire.fleet.kills], procs: l.wire.fleet.procs.length };
+      row.bound = l.bound();
+      assert.deepEqual([row.refused.frames, row.watchdog.frames, row.bound], [[], [], 'none'], JSON.stringify(row));
+    });
+  }
+  test('SP-S7.1a launch BIND claude | frozen before the native ID, the launching socket closes on the refusal as the controller does', async t => {
+    t.after(rlconfig({ watchdogEnabled: true, watchdogTimeout: 1, watchdogAutoRetries: 2, watchdogRetryDelay: 1, watchdogDelayFactor: 1 }));
+    const l = await begin(t, 'claude'), row = {};
+    l.taskWs.on('message', raw => { const f = JSON.parse(raw.toString()); if (f.type === 'agentRegistration' && !f.ok) l.taskWs.close(); });
+    row.first = await l.step({ type: 'send', text: 'Plan the receiving task' }, true);
+    l.mode('frozen');
+    const from = l.wire.mark();
+    rltranscript(l.wire.fleet.init());
+    await settle(14000);
+    row.after = { frames: l.wire.since(from), kills: [...l.wire.fleet.kills], flags: l.flags() };
+    assert.deepEqual([row.after.frames, l.bound()], [[], 'none'], JSON.stringify(row));
+  });
+  test('SP-S7.1a launch BIND claude | frozen before the native ID, a second tab stays on the child when the launching socket closes', async t => {
+    t.after(rlconfig({ watchdogEnabled: true, watchdogTimeout: 1, watchdogAutoRetries: 2, watchdogRetryDelay: 1, watchdogDelayFactor: 1 }));
+    const l = await begin(t, 'claude'), row = {};
+    row.first = await l.step({ type: 'send', text: 'Plan the receiving task' }, true);
+    // No panel and no session: the tab joins the most recently active entry, which is the child.
+    const tab = await open({}, UI_ORIGIN);
+    await settle(50);
+    l.taskWs.on('message', raw => { const f = JSON.parse(raw.toString()); if (f.type === 'agentRegistration' && !f.ok) l.taskWs.close(); });
+    l.mode('frozen');
+    const from = l.wire.mark(), at = tab.seen.length;
+    rltranscript(l.wire.fleet.init());
+    try { await until(() => l.wire.mark() > from, 'watchdog write', 14000); } catch { /* recorded below */ }
+    row.after = { frames: l.wire.since(from), kills: [...l.wire.fleet.kills], tab: rlevents(tab, at) };
+    tab.close();
+    assert.deepEqual([row.after.frames, l.bound()], [[], 'none'], JSON.stringify(row));
+  });
+
+  // B. An automatic error retry whose reservation closed with the launching socket.
+  for (const provider of ['claude', 'codex']) for (const mode of ['frozen', 'legacy', 'hub']) {
+    test(`SP-S7.1a launch ORPHAN ${provider} | the launching socket closes during the countdown, then ${mode}`, async t => {
+      t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'fixture start failure|spawn UNKNOWN', errorRetryMaxRetries: 1, errorRetryDelay: 2 }));
+      const l = await begin(t, provider), row = {};
+      breakStart(l);
+      row.failed = await l.step({ type: 'send', text: 'Plan the receiving task' }, true);
+      repair(l);
+      const from = l.wire.mark();
+      l.taskWs.close();
+      await settle(100);
+      if (mode !== 'hub') l.mode(mode);
+      row.flags = l.flags();
+      await settle(3000);
+      row.after = { frames: l.wire.since(from), flags: l.flags() };
+      if (l.wire.fleet && l.wire.mark() > from) { rltranscript(l.wire.fleet.init()); await settle(200); }
+      row.bound = l.bound();
+      if (mode === 'hub') {
+        assert.equal(row.after.frames.filter(f => f.includes(launchPrompt)).length, 1, JSON.stringify(row));
+        assert.equal(row.bound, 'none');
+      } else assert.deepEqual([row.after.frames, row.bound], [[], 'none'], JSON.stringify(row));
+    });
+  }
+
+  // D. A first input refused or failed before the native ID, each retry while not in hub mode, then the thaw.
+  for (const provider of ['claude', 'codex']) for (const mode of ['frozen', 'legacy']) for (const useToken of [true, false]) {
+    const by = useToken ? 'agent token' : 'local panel';
+    test(`SP-S7.1a launch THAW ${provider} | ${mode}: Retry refused, then Retry after the thaw (${by})`, async t => {
+      const l = await begin(t, provider), row = {};
+      breakStart(l);
+      row.failed = await l.step({ type: 'send', text: 'Plan the receiving task' }, useToken);
+      repair(l);
+      l.mode(mode);
+      row.refused = await l.step({ type: 'retry' }, useToken);
+      row.flags = l.flags();
+      l.mode('hub');
+      row.thawed = await l.lands(async () => l.send({ type: 'retry' }, useToken));
+      assert.deepEqual([row.refused.frames, starts(row.thawed.frames), row.thawed.bound], [[], 1, true], JSON.stringify(row));
+    });
+    test(`SP-S7.1a launch THAW ${provider} | ${mode} during the automatic error retry, then Retry after the thaw (${by})`, async t => {
+      t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'fixture start failure|spawn UNKNOWN', errorRetryMaxRetries: 1, errorRetryDelay: 1 }));
+      const l = await begin(t, provider), row = {};
+      breakStart(l);
+      row.failed = await l.step({ type: 'send', text: 'Plan the receiving task' }, useToken);
+      repair(l);
+      l.mode(mode);
+      const from = l.wire.mark(), at = l.taskWs.seen.length;
+      await until(() => l.wire.since(from).length > 0 || l.taskWs.seen.slice(at).some(retryRefused), 'automatic retry', 6000);
+      await l.calm();
+      row.refused = { frames: l.wire.since(from), events: rlevents(l.taskWs, at), flags: l.flags() };
+      assert.ok(l.taskWs.seen.slice(at).some(retryRefused), JSON.stringify(row.refused));
+      l.mode('hub');
+      row.thawed = await l.lands(async () => l.send({ type: 'retry' }, useToken));
+      assert.deepEqual([row.refused.frames, starts(row.thawed.frames), row.thawed.bound], [[], 1, true], JSON.stringify(row));
+    });
+  }
+  // Hub mode throughout: the retries an ordinary super is allowed to have still work.
+  for (const provider of ['claude', 'codex']) for (const useToken of [true, false]) test(`SP-S7.1a launch HUB ${provider} | Retry in hub mode starts the child once and binds it (${useToken ? 'agent token' : 'local panel'})`, async t => {
+    const l = await begin(t, provider), row = {};
+    breakStart(l);
+    row.failed = await l.step({ type: 'send', text: 'Plan the receiving task' }, useToken);
+    repair(l);
+    row.again = await l.lands(async () => l.send({ type: 'retry' }, useToken));
+    assert.deepEqual([starts(row.again.frames), row.again.bound], [1, true], JSON.stringify(row));
+  });
+  for (const provider of ['claude', 'codex']) test(`SP-S7.1a launch HUB ${provider} | the automatic error retry in hub mode starts the child once and binds it`, async t => {
+    t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'fixture start failure|spawn UNKNOWN', errorRetryMaxRetries: 1, errorRetryDelay: 1 }));
+    const l = await begin(t, provider), row = {};
+    breakStart(l);
+    row.failed = await l.step({ type: 'send', text: 'Plan the receiving task' }, true);
+    repair(l);
+    const from = l.wire.mark();
+    row.again = await l.lands(async () => { await until(() => l.wire.since(from).length > 0, 'automatic retry', 6000); });
+    assert.deepEqual([l.wire.since(from).filter(f => /^(thread\/start|new#|resumed#)/.test(f)).length, row.again.bound], [1, true], JSON.stringify(row));
+  });
+
+  // F. The super itself becomes a pilot session after the first input failed; the mode stays hub.
+  const adoptSuper = l => {
+    const operation = `adopt-${randomUUID()}`;
+    if (!l.owner.authority.identity(l.owner.id)) l.owner.authority.recordFirst(l.owner.id, 'plain');
+    l.owner.authority.beginTransition(l.owner.id, 'adopt', operation, pilotCompany);
+    l.owner.authority.resolveTransition(l.owner.id, operation, 'commit', { bindingGeneration: 1, node: { role: 'work', nodeKey: `${l.label}-adopted`, team: `${l.label}-other-team`, workspace: dir, parent: 'super' } });
+  };
+  for (const entry of ['automatic', 'retry']) test(`SP-S7.1a launch PILOT claude | the super becomes a pilot session after the first input failed: ${entry} writes nothing`, async t => {
+    if (entry === 'automatic') t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'spawn UNKNOWN', errorRetryMaxRetries: 1, errorRetryDelay: 1 }));
+    const l = await begin(t, 'claude'), row = {};
+    breakStart(l);
+    row.failed = await l.step({ type: 'send', text: 'Plan the receiving task' }, true);
+    repair(l);
+    adoptSuper(l);
+    const from = l.wire.mark(), at = l.taskWs.seen.length;
+    if (entry === 'retry') l.send({ type: 'retry' }, false);
+    await settle(entry === 'retry' ? 400 : 1800);
+    row.after = { frames: l.wire.since(from), events: rlevents(l.taskWs, at) };
+    assert.deepEqual(row.after.frames, [], JSON.stringify(row));
+  });
+}
+
+// The company super rows run on both builds (is this older than the slice?); the ordinary super rows on the tree only.
+{
+  let n = 0;
+    const begin = async (t, provider, who) => {
+    const label = `rl-ended-${++n}-${randomUUID().slice(0, 8)}`;
+    const owner = who === 'ordinary' ? { ...(await ordinarySuperOnServer(t, label)), company: pilotCompany } : await companySuperOnServer(t, label, `rl-company-${randomUUID().slice(0, 8)}`);
+    const goal = `${label}-task`;
+    owner.graph.updateScope(owner.company, goal, scopeData, 0);
+    const wire = rlwire(t, provider, owner.runtime), panelId = `${label}-panel`;
+    const taskWs = await linkedTask(label, owner, goal, provider), token = owner.runtime.state.agentToken;
+    let revision = 1;
+    const l = { label, owner, goal, wire, taskWs, token, panelId, mode: mode => owner.authority.setCompanyMode(pilotCompany, mode, ++revision),
+      calm: ms => rlcalm(() => wire.mark() + taskWs.seen.length, ms), bound: () => rlbound(owner, goal) ?? 'none' };
+    l.state = () => listAgentStates().filter(s => s.workspaceDir === dir && s.lastMessage?.text?.includes('Plan the receiving task')).at(-1);
+    l.moveScope = () => { const scope = owner.graph.readScope(owner.company, goal); owner.graph.updateScope(owner.company, goal, scope.data, scope.revision); };
+    l.quiet = () => { for (const s of listAgentStates()) if (s.workspaceDir === dir) { s.errorRetry?.cancel(false); if (s.watchdog) { s.watchdog.state.active = false; if (s.watchdog.state.retryTimer) clearTimeout(s.watchdog.state.retryTimer); } } };
+    t.after(() => { l.quiet(); if (l.bound() !== 'none') rlunlink(owner, l.bound()); });
+    return l;
+  };
+  const watch = { watchdogEnabled: true, watchdogTimeout: 1, watchdogAutoRetries: 2, watchdogRetryDelay: 1, watchdogDelayFactor: 1 };
+  const prompt = { type: 'send', mode: 'edit', text: 'Plan the receiving task' };
+
+  for (const provider of ['claude', 'codex']) {
+    test(`SP-S7.1a launch COMPANY ${provider}: retry after close retains company-super behavior when the scope advances`, async t => {
+      t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'fixture start failure|spawn UNKNOWN',
+        errorRetryMaxRetries: 1, errorRetryDelay: 2 }));
+      const l = await begin(t, provider, 'company');
+      if (l.wire.fleet) l.wire.fleet.switches.broken = 'spawn UNKNOWN';
+      else {
+        const failed = Promise.reject(Error('fixture start failure'));
+        failed.catch(() => {});
+        startGate = { promise: failed };
+      }
+      send(l.taskWs, { ...prompt, agentToken: l.token });
+      await reply(l.taskWs, f => f.type === 'retry_status' && f.errorRetry, 'scheduled company retry');
+      if (l.wire.fleet) l.wire.fleet.switches.broken = undefined;
+      const tab = await open({}, UI_ORIGIN), from = l.wire.mark();
+      l.taskWs.close();
+      l.moveScope();
+      await until(() => l.wire.since(from).some(f => f.includes(prompt.text)) ||
+        tab.seen.some(f => f.type === 'providerNotice' && f.message === 'Input is no longer eligible for this session'), 'company retry outcome');
+      assert.equal(l.wire.since(from).filter(f => f.includes(prompt.text)).length, 1);
+      assert.equal(l.bound(), 'none');
+    });
+  }
+  test('SP-S7.1a launch COMPANY refused bind: the company super cannot resend the rejected prompt', async t => {
+    const l = await begin(t, 'claude', 'company');
+    send(l.taskWs, { ...prompt, agentToken: l.token });
+    await until(() => l.wire.mark() === 1, 'first write');
+    l.moveScope();
+    rltranscript(l.wire.fleet.init());
+    const registration = await reply(l.taskWs, f => f.type === 'agentRegistration', 'bind result');
+    assert.equal(registration.ok, false);
+    const from = l.wire.mark();
+    send(l.taskWs, { type: 'retry' });
+    await until(() => l.wire.since(from).length || l.taskWs.seen.some(f => f.type === 'providerNotice' &&
+      f.message === 'Input is no longer eligible for this session'), 'retry after bind refusal');
+    assert.deepEqual(l.wire.since(from), []);
+    assert.equal(l.bound(), 'none');
+  });
+
+  {
+    // The socket closes while the first process runs; the process fails later, and the countdown starts after the close.
+    for (const mode of ['frozen', 'legacy']) test(`SP-S7.1a launch ENDED ordinary | claude | the socket closes, ${mode}, then the first process fails with a retryable error`, async t => {
+      t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'fixture capacity', errorRetryMaxRetries: 1, errorRetryDelay: 1 }));
+      const l = await begin(t, 'claude', 'ordinary'), row = {};
+      send(l.taskWs, { ...prompt, agentToken: l.token });
+      await until(() => l.wire.mark() === 1, 'first write');
+      l.taskWs.close();
+      await settle(100);
+      l.mode(mode);
+      const from = l.wire.mark();
+      l.wire.fleet.die(1, 'fixture capacity');
+      await settle(2200);
+      row.frames = l.wire.since(from); row.bound = l.bound();
+      assert.deepEqual([row.frames, row.bound], [[], 'none'], JSON.stringify(row));
+    });
+    // A person's own inputs into what is left: after a refused bind, and from the launching panel after a reload.
+    test('SP-S7.1a launch ENDED ordinary | claude | frozen, refused bind, then a person clicks Retry in the launching panel', async t => {
+      const l = await begin(t, 'claude', 'ordinary'), row = {};
+      send(l.taskWs, { ...prompt, agentToken: l.token });
+      await until(() => l.wire.mark() === 1, 'first write');
+      l.mode('frozen');
+      rltranscript(l.wire.fleet.init());
+      await l.calm();
+      const from = l.wire.mark(), at = l.taskWs.seen.length;
+      send(l.taskWs, { type: 'retry' });
+      await l.calm();
+      row.retry = { frames: l.wire.since(from), events: rlevents(l.taskWs, at) };
+      assert.deepEqual(row.retry.frames, [], JSON.stringify(row));
+    });
+    test('SP-S7.1a launch ENDED ordinary | claude | the launching panel reloads after a failed first input, frozen, then a person clicks Retry', async t => {
+      const l = await begin(t, 'claude', 'ordinary'), row = {};
+      l.wire.fleet.switches.broken = 'spawn UNKNOWN';
+      send(l.taskWs, { ...prompt, agentToken: l.token });
+      await l.calm();
+      l.wire.fleet.switches.broken = undefined;
+      const id = new URL(l.taskWs.url).searchParams.get('panel');
+      l.taskWs.close();
+      await settle(100);
+      l.mode('frozen');
+      const again = await open({ panel: id }, UI_ORIGIN), from = l.wire.mark();
+      send(again, { type: 'webviewReady' });
+      await settle(150);
+      const at = again.seen.length;
+      send(again, { type: 'retry' });
+      await settle(500);
+      row.retry = { frames: l.wire.since(from), events: rlevents(again, at) };
+      assert.deepEqual(row.retry.frames, [], JSON.stringify(row));
+    });
+    // The agent token and the freeze: the same leftovers cannot be used by the super itself.
+    test('SP-S7.1a launch ENDED ordinary | claude | frozen, refused bind, then the super sends and retries with its token', async t => {
+      const l = await begin(t, 'claude', 'ordinary'), row = {};
+      send(l.taskWs, { ...prompt, agentToken: l.token });
+      await until(() => l.wire.mark() === 1, 'first write');
+      l.mode('frozen');
+      rltranscript(l.wire.fleet.init());
+      await l.calm();
+      const from = l.wire.mark(), at = l.taskWs.seen.length;
+      send(l.taskWs, { ...prompt, agentToken: l.token });
+      await settle(200);
+      send(l.taskWs, { type: 'retry', agentToken: l.token });
+      await settle(200);
+      send(l.taskWs, { type: 'steer', mode: 'edit', text: 'One more', agentToken: l.token });
+      await l.calm();
+      row.token = { frames: l.wire.since(from), events: rlevents(l.taskWs, at) };
+      assert.deepEqual(row.token.frames, [], JSON.stringify(row));
+    });
+  }
+}
+
+{
+  let n = 0;
+  for (const mode of ['frozen', 'legacy']) for (const entry of ['first input from the panel', 'automatic retry that started in hub mode']) {
+    test(`SP-S7.1a launch LATE codex | ${mode} | ${entry}, the socket closed, the app server still starting`, async t => {
+      const automatic = entry.startsWith('automatic');
+      if (automatic) t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'fixture start failure', errorRetryMaxRetries: 1, errorRetryDelay: 1 }));
+      const label = `rl-late-${++n}-${randomUUID().slice(0, 8)}`, owner = { ...(await ordinarySuperOnServer(t, label)), company: pilotCompany }, goal = `${label}-task`;
+      owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+      const taskWs = await linkedTask(label, owner, goal, 'codex'), from = calls.length;
+      t.after(() => { for (const s of listAgentStates()) if (s.workspaceDir === dir) s.errorRetry?.cancel(false); });
+      let gate;
+      if (automatic) {
+        const failed = Promise.reject(Error('fixture start failure')); failed.catch(() => {}); startGate = { promise: failed };
+        send(taskWs, { type: 'send', mode: 'edit', text: 'Plan the receiving task' });
+        await until(() => startGate === undefined, 'failed start');
+        await settle(50);
+        gate = startGate = deferred();
+        taskWs.close();
+      } else {
+        gate = startGate = deferred();
+        send(taskWs, { type: 'send', mode: 'edit', text: 'Plan the receiving task' });
+      }
+      await until(() => startGate === undefined, 'app-server start', 5000);
+      if (!automatic) taskWs.close();
+      await settle(100);
+      owner.authority.setCompanyMode(pilotCompany, mode, 2);
+      gate.resolve();
+      await rlcalm(() => calls.length, 400);
+      const row = { frames: calls.slice(from).map(c => c.method), bound: rlbound(owner, goal) ?? 'none' };
+      assert.deepEqual(row, { frames: [], bound: 'none' });
+    });
+  }
+  // The same with a reservation that was never linked: a local message, a retryable failure, the socket closes, the freeze.
+  for (const mode of ['frozen', 'legacy']) test(`SP-S7.1a launch LATE claude | ${mode} | a reservation that was never linked, the socket closed during the error countdown`, async t => {
+    t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'spawn UNKNOWN', errorRetryMaxRetries: 1, errorRetryDelay: 1 }));
+    const label = `rl-never-${++n}-${randomUUID().slice(0, 8)}`, owner = await ordinarySuperOnServer(t, label), goal = `${label}-task`;
+    owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+    t.after(() => { for (const s of listAgentStates()) if (s.workspaceDir === dir) s.errorRetry?.cancel(false); });
+    const wire = rlwire(t, 'claude'), taskWs = await panel(label), credentials = { agentToken: owner.runtime.state.agentToken, scopeToken: owner.runtime.state.agentScopeToken };
+    assert.equal((await request(taskWs, { company: pilotCompany, goal, key: 'task', worker: launchWorker('claude'), ...credentials, type: 'reserveAgentTurn', fresh: true }, 'agentGraph')).ok, true);
+    await request(taskWs, { type: 'configureSession', ...credentials, providerId: 'claude', ...launchModels.claude }, 'sessionConfigured');
+    wire.fleet.switches.broken = 'spawn UNKNOWN';
+    const at = taskWs.seen.length;
+    send(taskWs, { type: 'send', mode: 'edit', text: 'Plan the receiving task' });
+    await until(() => taskWs.seen.slice(at).some(f => f.type === 'retry_status'), 'retry scheduled');
+    wire.fleet.switches.broken = undefined;
+    taskWs.close();
+    await settle(100);
+    owner.authority.setCompanyMode(pilotCompany, mode, 2);
+    await settle(1800);
+    const row = { frames: wire.since(0), bound: rlbound({ ...owner, company: pilotCompany }, goal) ?? 'none' };
+    assert.deepEqual(row, { frames: [], bound: 'none' });
+  });
+}
+
+{
+  let n = 0;
+  // The leftover session is a plain one for a person: a new message is delivered while frozen, and so is its own Retry.
+  test('SP-S7.1a launch PLAIN claude | frozen, refused bind, then a person types something new and retries it', async t => {
+    const label = `rl-plain-${++n}-${randomUUID().slice(0, 8)}`, owner = { ...(await ordinarySuperOnServer(t, label)), company: pilotCompany }, goal = `${label}-task`, row = {};
+    owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+    const wire = rlwire(t, 'claude'), taskWs = await linkedTask(label, owner, goal, 'claude');
+    const step = async message => { const from = wire.mark(), at = taskWs.seen.length; send(taskWs, { mode: 'edit', ...message }); await rlcalm(() => wire.mark() + taskWs.seen.length); return { frames: wire.since(from), events: rlevents(taskWs, at) }; };
+    row.first = await step({ type: 'send', text: 'Plan the receiving task', agentToken: owner.runtime.state.agentToken });
+    owner.authority.setCompanyMode(pilotCompany, 'frozen', 2);
+    rltranscript(wire.fleet.init());
+    await rlcalm(() => taskWs.seen.length);
+    row.typed = await step({ type: 'send', text: 'What was this about?' });
+    row.again = await step({ type: 'retry' });
+    wire.fleet.finish();
+    assert.deepEqual([row.typed.frames.length, row.again.frames.length], [1, 1], JSON.stringify(row));
+  });
+}
+
+{
+  let n = 0;
+  for (const mode of ['frozen', 'legacy']) test(`SP-S7.1a launch BINDPANEL codex | ${mode} while the native ID is on its way, first input from the panel`, async t => {
+    const label = `rl-bindpanel-${++n}-${randomUUID().slice(0, 8)}`, owner = { ...(await ordinarySuperOnServer(t, label)), company: pilotCompany }, goal = `${label}-task`;
+    owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+    const taskWs = await linkedTask(label, owner, goal, 'codex'), from = calls.length, at = taskWs.seen.length;
+    atCodexFrame = method => { if (method === 'thread/start') { atCodexFrame = undefined; queueMicrotask(() => owner.authority.setCompanyMode(pilotCompany, mode, 2)); } };
+    t.after(() => { atCodexFrame = undefined; });
+    send(taskWs, { type: 'send', mode: 'edit', text: 'Plan the receiving task' });
+    await rlcalm(() => calls.length + taskWs.seen.length, 400);
+    const row = { frames: calls.slice(from).map(c => c.method), events: rlevents(taskWs, at), bound: rlbound(owner, goal) ?? 'none' };
+    assert.deepEqual([row.frames, row.bound], [['thread/start'], 'none'], JSON.stringify(row));
+  });
+}
+
+// They assert only that the launch works; the recorded frames and events are compared between the two builds.
+{
+  const owners = {
+    'other company, pilot hub': (t, l, c) => companySuperOnServer(t, l, c),
+    'pilot company, legacy': (t, l) => companySuperOnServer(t, l, pilotCompany, 'legacy'),
+  };
+  let n = 0;
+  const start = async (t, who, make, provider) => {
+    const label = `rl-diff-${++n}-${randomUUID().slice(0, 8)}`, owner = await make(t, label, `rl-company-${randomUUID().slice(0, 8)}`), goal = `${label}-task`;
+    owner.graph.updateScope(owner.company, goal, scopeData, 0);
+    const wire = rlwire(t, provider, owner.runtime), taskWs = await linkedTask(label, owner, goal, provider);
+    const token = owner.runtime.state.agentToken;
+    // One input through one entry: frames on the wire, events on the socket that sent it and on the launching socket.
+    const step = async (ws, message, useToken) => {
+      const from = wire.mark(), own = ws.seen.length, launch = taskWs.seen.length;
+      send(ws, { mode: 'edit', ...message, ...(useToken ? { agentToken: token } : {}) });
+      await rlcalm(() => wire.mark() + ws.seen.length + taskWs.seen.length);
+      return { frames: wire.since(from), events: rlevents(ws, own), ...(ws === taskWs ? {} : { launching: rlevents(taskWs, launch) }) };
+    };
+    return { label, owner, goal, wire, taskWs, token, step };
+  };
+  const finish = async (l, bound) => {
+    if (l.wire.fleet) l.wire.fleet.finish();
+    else { const own = runtimes.find(r => r.state.sessionId === bound); if (own?.busy) own.receive('turn/completed', { threadId: own.threadId, turn: { id: own.activeTurnId, status: 'completed' } }); }
+    await rlcalm(() => l.taskWs.seen.length);
+  };
+  for (const [who, make] of Object.entries(owners)) for (const provider of ['codex', 'claude']) for (const first of ['token', 'panel']) {
+    test(`SP-S7.1a launch DIFF launch | ${who} | ${provider} | first input from the ${first}`, async t => {
+      const l = await start(t, who, make, provider), row = {};
+      row.first = await l.step(l.taskWs, { type: 'send', text: 'Plan the receiving task' }, first === 'token');
+      if (provider === 'claude') {
+        // Claude has the prompt before it reports a session ID: inputs in that window.
+        row.beforeId = { token: await l.step(l.taskWs, { type: 'send', text: 'Early fact one' }, true), panel: await l.step(l.taskWs, { type: 'send', text: 'Early fact two' }, false),
+          steer: await l.step(l.taskWs, { type: 'steer', text: 'Early fact three' }, false), steerToken: await l.step(l.taskWs, { type: 'steer', text: 'Early fact four' }, true) };
+        const mark = l.taskWs.seen.length;
+        rltranscript(l.wire.fleet.init());
+        await rlcalm(() => l.taskWs.seen.length);
+        row.init = rlevents(l.taskWs, mark);
+      }
+      const bound = rlbound(l.owner, l.goal);
+      row.bound = !!bound;
+      assert.ok(bound, JSON.stringify(row));
+      const ownerTab = await open({ panel: `${l.label}-owner`, session: bound }, UI_ORIGIN);
+      send(ownerTab, { type: 'webviewReady' });
+      await rlcalm(() => ownerTab.seen.length);
+      row.midTurn = { token: await l.step(l.taskWs, { type: 'send', text: 'Fact one' }, true), panel: await l.step(l.taskWs, { type: 'send', text: 'Fact two' }, false),
+        ownerTab: await l.step(ownerTab, { type: 'send', text: 'Fact three' }, false), steerToken: await l.step(l.taskWs, { type: 'steer', text: 'Fact four' }, true),
+        steerPanel: await l.step(l.taskWs, { type: 'steer', text: 'Fact five' }, false), steerOwner: await l.step(ownerTab, { type: 'steer', text: 'Fact six' }, false) };
+      const end = l.taskWs.seen.length;
+      await finish(l, bound);
+      row.end = rlevents(l.taskWs, end);
+      row.nextTurn = await l.step(l.taskWs, { type: 'send', text: 'Second turn' }, true);
+      await finish(l, bound);
+      row.retryAfter = await l.step(ownerTab, { type: 'retry' }, false);
+      await finish(l, bound);
+      rlunlink(l.owner, bound);
+      const sent = row.first.frames.length > 0 && Object.values(row.midTurn).every(s => s.frames.length === 1);
+      assert.ok(sent, JSON.stringify(row));
+      const messages = ['Fact one', 'Fact two', 'Fact three', 'Fact four', 'Fact five', 'Fact six'];
+      assert.ok(Object.values(row.midTurn).every((step, index) => step.frames[0].endsWith(':' + messages[index])), JSON.stringify(row));
+    });
+  }
+  // A first input that fails before the child has a session ID, then each way to try again. It must start once and bind.
+  const fail = { codex: l => { const failed = Promise.reject(Error('fixture start failure')); failed.catch(() => {}); startGate = { promise: failed }; },
+    claude: l => { l.wire.fleet.switches.broken = 'spawn UNKNOWN'; } };
+  for (const [who, make] of Object.entries(owners)) for (const provider of ['codex', 'claude']) for (const again of ['retry panel', 'retry token', 'send panel', 'send token']) {
+    test(`SP-S7.1a launch DIFF again | ${who} | ${provider} | ${again}`, async t => {
+      const l = await start(t, who, make, provider), row = {};
+      fail[provider](l);
+      row.failed = await l.step(l.taskWs, { type: 'send', text: 'Plan the receiving task' }, true);
+      if (l.wire.fleet) l.wire.fleet.switches.broken = undefined;
+      const [type, by] = again.split(' ');
+      row.again = await l.step(l.taskWs, type === 'retry' ? { type } : { type, text: 'Plan the receiving task' }, by === 'token');
+      if (l.wire.fleet) { const mark = l.taskWs.seen.length; l.wire.fleet.init(); await rlcalm(() => l.taskWs.seen.length); row.init = rlevents(l.taskWs, mark); }
+      const bound = rlbound(l.owner, l.goal);
+      row.bound = !!bound;
+      const end = l.taskWs.seen.length;
+      if (bound) await finish(l, bound);
+      row.end = rlevents(l.taskWs, end);
+      rlunlink(l.owner, bound);
+      assert.deepEqual([row.bound, row.again.frames.filter(f => /^(turn\/start|new#|resumed#)/.test(f)).length], [true, 1], JSON.stringify(row));
+    });
+  }
+  // The automatic error retry of the same failure.
+  for (const [who, make] of Object.entries(owners)) for (const provider of ['codex', 'claude']) {
+    test(`SP-S7.1a launch DIFF automatic | ${who} | ${provider}`, async t => {
+      t.after(rlconfig({ watchdogEnabled: true, errorRetryPatterns: 'fixture start failure|spawn UNKNOWN', errorRetryMaxRetries: 2, errorRetryDelay: 1 }));
+      const l = await start(t, who, make, provider), row = {};
+      fail[provider](l);
+      row.failed = await l.step(l.taskWs, { type: 'send', text: 'Plan the receiving task' }, true);
+      if (l.wire.fleet) l.wire.fleet.switches.broken = undefined;
+      const from = l.wire.mark(), mark = l.taskWs.seen.length;
+      await until(() => l.wire.mark() > from, 'automatic retry', 5000);
+      await rlcalm(() => l.wire.mark() + l.taskWs.seen.length);
+      row.again = { frames: l.wire.since(from), events: rlevents(l.taskWs, mark) };
+      if (l.wire.fleet) { const at = l.taskWs.seen.length; l.wire.fleet.init(); await rlcalm(() => l.taskWs.seen.length); row.init = rlevents(l.taskWs, at); }
+      const bound = rlbound(l.owner, l.goal);
+      row.bound = !!bound;
+      const end = l.taskWs.seen.length;
+      if (bound) await finish(l, bound);
+      row.end = rlevents(l.taskWs, end);
+      rlunlink(l.owner, bound);
+      assert.deepEqual([row.bound, row.again.frames.filter(f => /^(turn\/start|new#|resumed#)/.test(f)).length], [true, 1], JSON.stringify(row));
+    });
+  }
+}
+
+// Recorded on both builds and compared: a launch input whose sender left before the frame.
+{
+  const owners = {
+    'other company, pilot hub': (t, l, c) => companySuperOnServer(t, l, c),
+    'pilot company, legacy': (t, l) => companySuperOnServer(t, l, pilotCompany, 'legacy'),
+  };
+  let n = 0;
+  for (const [who, make] of Object.entries(owners)) for (const first of ['token']) for (const event of ['the socket closes', 'a new conversation in the launching panel', 'nothing']) {
+    test(`SP-S7.1a launch INNER codex | ${who} | first input from the ${first} waits for the app server | ${event}`, async t => {
+      const label = `rl-inner-${++n}-${randomUUID().slice(0, 8)}`, owner = await make(t, label, `rl-company-${randomUUID().slice(0, 8)}`), goal = `${label}-task`, row = {};
+      owner.graph.updateScope(owner.company, goal, scopeData, 0);
+      const taskWs = await linkedTask(label, owner, goal, 'codex'), gate = startGate = deferred(), from = calls.length, at = taskWs.seen.length;
+      send(taskWs, { type: 'send', mode: 'edit', text: 'Plan the receiving task', ...(first === 'token' ? { agentToken: owner.runtime.state.agentToken } : {}) });
+      await until(() => startGate === undefined, 'app-server start');
+      if (event === 'the socket closes') taskWs.close();
+      if (event.startsWith('a new conversation')) send(taskWs, { type: 'newSession' });
+      await settle(150);
+      gate.resolve();
+      await rlcalm(() => calls.length + taskWs.seen.length, 300);
+      row.frames = calls.slice(from).map(c => c.method);
+      row.events = rlevents(taskWs, at);
+      row.bound = !!rlbound(owner, goal);
+      for (const r of runtimes.filter(r => r.busy && r.state.lastMessage?.text === 'Plan the receiving task')) r.receive('turn/completed', { threadId: r.threadId, turn: { id: r.activeTurnId, status: 'completed' } });
+      await settle(50);
+      rlunlink(owner, rlbound(owner, goal));
+      const written = event === 'nothing' ? ['thread/start', 'turn/start'] : [];
+      assert.deepEqual([row.frames, row.bound], [written, event === 'nothing'], JSON.stringify(row));
+    });
+  }
+}
+
+// An ordinary-only task launch accepted in hub mode. Its first input fails before a native session ID, so Argus schedules
+// an automatic retry. The launch's reservation then closes, the company leaves hub mode, and the retry timer fires. The
+// launch check in sendSession looks the reservation up when the retry starts; the expected number of native writes is zero.
+{
+  const rlConfig = () => require(path.join(out, 'backend/config'));
+  const rlSettings = (t, patch) => {
+    const config = rlConfig(), kept = config.readConfig(true);
+    assert.equal(config.writeConfig({ ...kept, ...patch }), true);
+    t.after(() => { config.writeConfig(kept); for (const state of listAgentStates()) state.errorRetry?.cancel(false); });
+  };
+  const rlSaid = (ws, mark) => ws.seen.slice(mark).filter(f => ['providerNotice', 'error', 'retry_status', 'agentRegistration', 'done'].includes(f.type))
+    .map(f => f.type === 'agentRegistration' ? `registration:${f.ok ? 'ok' : f.error?.code}` : f.type === 'retry_status' ? 'retry_status' : `${f.type}:${f.code ?? f.message ?? f.text ?? ''}`);
+  const denied = ws => ws.seen.some(f => f.type === 'providerNotice' && f.message === 'Input is no longer eligible for this session');
+  async function rlLaunch(t, label, provider) {
+    const owner = await ordinarySuperOnServer(t, label), goal = `${label}-task`;
+    owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+    const taskWs = await linkedTask(label, { ...owner, company: pilotCompany }, goal, provider);
+    const fake = provider === 'claude' ? fakeClaudeSpawn(t) : undefined;
+    const wire = () => fake ? fake.writes.length : calls.length;
+    const since = mark => fake ? fake.writes.slice(mark).map(() => 'stdin') : calls.slice(mark).map(call => call.method);
+    const input = () => send(taskWs, { type: 'send', agentToken: owner.runtime.state.agentToken, mode: 'edit', text: 'Plan the receiving task' });
+    const bound = () => owner.graph.readScope(pilotCompany, goal).data.workers.task?.sessionId ?? 'none';
+    return { ...owner, goal, taskWs, fake, wire, since, input, bound };
+  }
+  const rlClose = {
+    'the launching connection closes': async l => { l.taskWs.close(); await settle(200); },
+    'the launching panel starts another conversation': async l => { send(l.taskWs, { type: 'newSession' }); await settle(200); },
+    'the launching connection releases its reservation': async l => { const answer = await request(l.taskWs, { type: 'releaseAgentTurn' }, 'agentGraph'); assert.equal(answer.ok, true); await settle(100); },
+  };
+  // What an unbound child does next: its session ID arrives, and the task still has no orchestrator.
+  const rlAfter = async (l, seen) => {
+    if (!l.fake || !seen.written.length) return;
+    l.fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+    await settle(150);
+  };
+  for (const provider of ['claude', 'codex']) for (const [how, close] of Object.entries(rlClose)) for (const mode of ['frozen', 'legacy']) {
+    test(`SP-S7.1a launch ORPHAN ${provider} ${mode}: the automatic error retry writes nothing after ${how}`, async t => {
+      rlSettings(t, { watchdogEnabled: true, errorRetryPatterns: 'fixture capacity', errorRetryMaxRetries: 1, errorRetryDelay: 2 });
+      const l = await rlLaunch(t, `rl-orphan-${provider}-${mode}-${Object.keys(rlClose).indexOf(how)}`, provider);
+      const mark = l.taskWs.seen.length;
+      if (provider === 'codex') { const failed = Promise.reject(Error('fixture capacity')); failed.catch(() => {}); startGate = { promise: failed }; l.input(); }
+      else { l.input(); await until(() => l.fake.writes.length === 1, 'first write'); l.fake.proc.stderr.emit('data', Buffer.from('fixture capacity')); l.fake.proc.emit('close', 1); }
+      await reply(l.taskWs, f => f.type === 'retry_status' && f.errorRetry, 'scheduled retry');
+      const frames = l.wire(), seen = { said: rlSaid(l.taskWs, mark) };
+      const tab = await open({}, UI_ORIGIN);
+      await close(l);
+      l.authority.setCompanyMode(pilotCompany, mode, 2);
+      seen.beforeRetry = l.since(frames);
+      await until(() => denied(tab) || l.since(frames).length > 0, 'orphan retry outcome');
+      seen.written = l.since(frames);
+      await rlAfter(l, seen);
+      seen.bound = l.bound();
+      assert.deepEqual([seen.beforeRetry, seen.written, denied(tab), seen.bound], [[], [], true, 'none']);
+    });
+  }
+  // The watchdog's own retry: no CLI event before the timeout, the process is killed and the input is sent again.
+  for (const [how, close] of Object.entries(rlClose)) test(`SP-S7.1a launch ORPHAN claude frozen: the watchdog retry writes nothing after ${how}`, async t => {
+    rlSettings(t, { watchdogEnabled: true, watchdogTimeout: 1, watchdogAutoRetries: 1, watchdogRetryDelay: 1, watchdogDelayFactor: 1 });
+    const l = await rlLaunch(t, `rl-orphan-watchdog-${Object.keys(rlClose).indexOf(how)}`, 'claude');
+    const mark = l.taskWs.seen.length;
+    l.input();
+    await until(() => l.fake.writes.length === 1, 'first write');
+    await until(() => l.taskWs.seen.slice(mark).some(f => f.type === 'retry_status' && f.autoRetry), 'watchdog retry scheduled', 9000);
+    l.fake.proc.emit('close', null);
+    const frames = l.wire(), seen = {};
+    await close(l);
+    l.authority.setCompanyMode(pilotCompany, 'frozen', 2);
+    seen.beforeRetry = l.since(frames);
+    await settle(1700);
+    seen.written = l.since(frames);
+    await rlAfter(l, seen);
+    seen.bound = l.bound();
+    assert.deepEqual([seen.beforeRetry, seen.written], [[], []]);
+  });
+  // The company leaves hub mode after the prompt was written: the bind refuses and kills the child. Nothing may send the
+  // prompt a second time, whether the launching connection stays or not.
+  for (const mode of ['frozen', 'legacy']) test(`SP-S7.1a launch REBOUND claude ${mode}: no automatic retry sends the prompt again after a refused bind`, async t => {
+    rlSettings(t, { watchdogEnabled: true, watchdogTimeout: 1, watchdogAutoRetries: 1, watchdogRetryDelay: 1, watchdogDelayFactor: 1 });
+    const l = await rlLaunch(t, `rl-rebound-${mode}`, 'claude');
+    const mark = l.taskWs.seen.length;
+    l.input();
+    await until(() => l.fake.writes.length === 1, 'first write');
+    l.authority.setCompanyMode(pilotCompany, mode, 2);
+    l.fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+    const registration = await reply(l.taskWs, f => f.type === 'agentRegistration', 'refused bind');
+    l.fake.proc.emit('close', null);
+    const frames = l.wire(), seen = { registration: registration.ok ? 'ok' : registration.error?.code, kills: l.fake.kills.length };
+    await settle(8500);
+    seen.written = l.since(frames);
+    seen.said = rlSaid(l.taskWs, mark);
+    seen.bound = l.bound();
+    assert.deepEqual([seen.registration === 'ok', seen.written, seen.bound], [false, [], 'none']);
+  });
+  // Controls. Open reservation: refused. Hub mode: the retry still goes out after the reservation closed, as on 05b1fdc.
+  test('SP-S7.1a launch ORPHAN control: with the reservation open the frozen retry writes nothing and is reported', async t => {
+    rlSettings(t, { watchdogEnabled: true, errorRetryPatterns: 'fixture capacity', errorRetryMaxRetries: 1, errorRetryDelay: 1 });
+    const l = await rlLaunch(t, 'rl-orphan-control-open', 'claude'), mark = l.taskWs.seen.length;
+    l.input(); await until(() => l.fake.writes.length === 1, 'first write'); l.fake.proc.stderr.emit('data', Buffer.from('fixture capacity')); l.fake.proc.emit('close', 1);
+    await reply(l.taskWs, f => f.type === 'retry_status' && f.errorRetry, 'scheduled retry');
+    const frames = l.wire();
+    l.authority.setCompanyMode(pilotCompany, 'frozen', 2);
+    await until(() => denied(l.taskWs) || l.since(frames).length > 0, 'retry outcome');
+    const seen = { written: l.since(frames), said: rlSaid(l.taskWs, mark) };
+    assert.deepEqual([seen.written, denied(l.taskWs)], [[], true]);
+  });
+  test('SP-S7.1a launch ORPHAN control: in hub mode the retry goes out after the launching connection closed', async t => {
+    rlSettings(t, { watchdogEnabled: true, errorRetryPatterns: 'fixture capacity', errorRetryMaxRetries: 1, errorRetryDelay: 1 });
+    const l = await rlLaunch(t, 'rl-orphan-control-hub', 'claude');
+    l.input(); await until(() => l.fake.writes.length === 1, 'first write'); l.fake.proc.stderr.emit('data', Buffer.from('fixture capacity')); l.fake.proc.emit('close', 1);
+    await reply(l.taskWs, f => f.type === 'retry_status' && f.errorRetry, 'scheduled retry');
+    const frames = l.wire();
+    l.taskWs.close();
+    await settle(1900);
+    const seen = { written: l.since(frames) };
+    await rlAfter(l, seen);
+    seen.bound = l.bound();
+    assert.deepEqual([seen.written, seen.bound], [['stdin'], 'none']);
+  });
+}
+
+// How long the window stays open: the launching connection closes during the first countdown and the provider keeps failing
+// with a retryable error. The company is frozen only after two orphan attempts; the third attempt must write nothing.
+{
+  test('SP-S7.1a launch ORPHANREPEAT claude: later automatic retries of a closed launch still write after a freeze', async t => {
+    const config = require(path.join(out, 'backend/config')), kept = config.readConfig(true);
+    assert.equal(config.writeConfig({ ...kept, watchdogEnabled: true, errorRetryPatterns: 'fixture capacity', errorRetryMaxRetries: 3, errorRetryDelay: 1 }), true);
+    t.after(() => { config.writeConfig(kept); for (const state of listAgentStates()) state.errorRetry?.cancel(false); });
+    const label = 'rl-orphan-repeat', owner = await ordinarySuperOnServer(t, label), goal = `${label}-task`;
+    owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+    const taskWs = await linkedTask(label, { ...owner, company: pilotCompany }, goal, 'claude'), fake = fakeClaudeSpawn(t);
+    const failNow = () => { fake.proc.stderr.emit('data', Buffer.from('fixture capacity')); fake.proc.emit('close', 1); };
+    send(taskWs, { type: 'send', agentToken: owner.runtime.state.agentToken, mode: 'edit', text: 'Plan the receiving task' });
+    await until(() => fake.writes.length === 1, 'first write'); failNow();
+    await reply(taskWs, f => f.type === 'retry_status' && f.errorRetry, 'scheduled retry');
+    taskWs.close();
+    await until(() => fake.writes.length === 2, 'first orphan retry', 5000); failNow();
+    await until(() => fake.writes.length === 3, 'second orphan retry', 5000); failNow();
+    await settle(100);
+    owner.authority.setCompanyMode(pilotCompany, 'frozen', 2);
+    const frames = fake.writes.length;
+    await settle(1800);
+    const seen = { beforeFreeze: frames, afterFreeze: fake.writes.length - frames };
+    assert.equal(seen.afterFreeze, 0);
+  });
+}
+
+// A task launch by a super in the company slot, through every entry that can write before the child has a session ID, and a
+// worker launch with inputs during its first turn. The rows use only helpers that the 05b1fdc suite also has, so the same
+// file runs on both builds; the printed lines are compared between them.
+{
+  const rlwQuiet = t => {
+    const config = require(path.join(out, 'backend/config')), kept = config.readConfig(true);
+    return patch => { assert.equal(config.writeConfig({ ...kept, ...patch }), true); t.after(() => { config.writeConfig(kept); for (const state of listAgentStates()) state.errorRetry?.cancel(false); }); };
+  };
+  async function rlwSuper(t, label, company, mode, register = true) {
+    const parent = await panel(`${label}-parent`), runtime = await firstTurn(parent, 'Prepare receiving');
+    await complete(runtime);
+    const authority = isolatedPilot(t);
+    if (mode) authority.setCompanyMode(pilotCompany, mode, 2);
+    const graph = require(path.join(out, 'backend/agentGraphRequests')).agentGraphService().store, id = runtime.state.sessionId;
+    graph.putNodes([{ id, company, goal: `${label}-coordination`, role: 'orchestrator', providerId: 'codex', workspace: dir, title: 'Coordination', createdAt: 1, updatedAt: 1 }]);
+    if (register) {
+      const registered = await request(parent, { type: 'registerAgentSuper', company, agentToken: runtime.state.agentScopeToken }, 'agentGraph');
+      assert.equal(registered.ok, true, JSON.stringify(registered));
+      t.after(() => { const db = new (require('node:sqlite').DatabaseSync)(graph.file); try { db.prepare('DELETE FROM graph_super_registration WHERE sessionId=?').run(id); } finally { db.close(); } });
+    }
+    return { authority, runtime, graph, id, company };
+  }
+  async function rlwLinked(label, { runtime, graph, id, company }, goal, provider, role = 'orchestrator', key = 'task') {
+    const fields = { company, goal }, taskWs = await panel(label);
+    const worker = { role, providerId: provider, model: provider === 'codex' ? 'scub-model' : '', effort: '', workspace: dir, title: 'Task', profile: 'normal', sessionId: null };
+    const credentials = { agentToken: runtime.state.agentToken, ...(role === 'orchestrator' ? { scopeToken: runtime.state.agentScopeToken } : {}) };
+    const reserved = await request(taskWs, { ...fields, key, worker, ...credentials, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+    assert.equal(reserved.ok, true, JSON.stringify(reserved));
+    const configured = await request(taskWs, { type: 'configureSession', ...credentials, providerId: provider, model: worker.model, effort: '' }, 'sessionConfigured');
+    assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
+    const linked = await request(taskWs, { ...fields, key, worker, ...credentials, type: 'linkAgents', child: null, parent: id,
+      expectedRevision: graph.readScope(company, goal).revision }, 'agentGraph');
+    assert.equal(linked.pending, true, JSON.stringify(linked));
+    return taskWs;
+  }
+  const rlwTypes = (ws, mark) => ws.seen.slice(mark).map(f => f.type === 'agentRegistration' ? `registration:${f.ok ? 'ok' : f.error?.code}`
+    : f.type === 'providerNotice' ? `notice:${f.code ?? f.message}` : f.type === 'error' ? `error:${f.text}` : f.type).filter(type => !['log', 'agentGraph', 'activeSessions', 'agentGraphChanged', 'token_update'].includes(type));
+  const rlwInit = fake => fake.proc.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: randomUUID() }) + '\n'));
+  const rlwEnd = async (owner, goal, key, fake) => {
+    const child = owner.graph.readScope(owner.company, goal).data.workers[key]?.sessionId;
+    if (child && owner.graph.snapshot().edges.some(e => e.from === owner.id && e.to === child && e.kind === 'delegates')) owner.graph.unlink(owner.id, child, 'delegates');
+    if (fake) fake.finish();
+    else { const own = runtimes.find(r => r.state.sessionId === child); if (own?.busy) await complete(own); }
+    await settle(80);
+    return child ?? 'none';
+  };
+  for (const provider of ['claude', 'codex']) {
+    // The commit effect of the original admission: the first turn is known as started, so the child may finalize its own scope.
+    test(`SP-S7.1a launch WRAP ${provider}: a task child archives its own scope during its first turn`, async t => {
+      const label = `rl-wrap-archive-${provider}`, owner = await rlwSuper(t, label, `co-${label}`), goal = `${label}-task`, { company, graph } = owner;
+      graph.updateScope(company, goal, scopeData, 0);
+      const taskWs = await rlwLinked(label, owner, goal, provider), fake = provider === 'claude' ? fakeClaudeSpawn(t) : undefined, mark = taskWs.seen.length;
+      send(taskWs, { type: 'send', mode: 'edit', text: 'Plan the receiving task', agentToken: owner.runtime.state.agentToken });
+      if (fake) { await until(() => fake.writes.length === 1, 'first write'); rlwInit(fake); }
+      await until(() => taskWs.seen.slice(mark).some(f => f.type === 'agentRegistration'), 'registration');
+      await settle(300);
+      const child = graph.readScope(company, goal).data.workers.task?.sessionId, state = listAgentStates().find(s => s.sessionId === child);
+      assert.ok(state?.agentScopeToken, 'child credential');
+      const observer = await open({}, UI_ORIGIN);
+      const archived = await request(observer, { type: 'archiveAgentScope', company, goal, agentToken: state.agentScopeToken }, 'agentGraph');
+      const seen = { frames: rlwTypes(taskWs, mark), archive: archived.ok ? 'ok' : archived.error?.code };
+      if (archived.ok) assert.equal((await request(observer, { type: 'unarchiveAgentScope', company, goal, agentToken: state.agentScopeToken }, 'agentGraph')).ok, true);
+      await rlwEnd(owner, goal, 'task', fake);
+      assert.equal(seen.archive, 'ok');
+    });
+    // The original admission's own check: a steer needs a running turn, so after a failed first input it writes nothing.
+    for (const token of [true, false]) test(`SP-S7.1a launch WRAP ${provider}: a steer after a failed first input writes nothing (${token ? 'agent token' : 'local panel'})`, async t => {
+      const label = `rl-wrap-steer-${provider}-${token ? 'token' : 'panel'}`, set = rlwQuiet(t);
+      set({ errorRetryPatterns: '' });
+      const owner = await rlwSuper(t, label, `co-${label}`), goal = `${label}-task`, credentials = { agentToken: owner.runtime.state.agentToken };
+      owner.graph.updateScope(owner.company, goal, scopeData, 0);
+      const taskWs = await rlwLinked(label, owner, goal, provider), fake = provider === 'claude' ? fakeClaudeSpawn(t) : undefined, mark = taskWs.seen.length;
+      const first = { type: 'send', mode: 'edit', text: 'Plan the receiving task', ...credentials };
+      if (fake) { send(taskWs, first); await until(() => fake.writes.length === 1, 'first write'); fake.proc.stderr.emit('data', Buffer.from('fixture failure')); fake.proc.emit('close', 1); }
+      else { const failed = Promise.reject(Error('fixture failure')); failed.catch(() => {}); startGate = { promise: failed }; send(taskWs, first); }
+      await until(() => taskWs.seen.slice(mark).some(f => f.type === 'error'), 'first failure');
+      await settle(100);
+      const frames = fake ? fake.writes.length : calls.length, again = taskWs.seen.length;
+      send(taskWs, { type: 'steer', mode: 'edit', text: 'Also count the returns', ...(token ? credentials : {}) });
+      await settle(500);
+      const seen = { written: fake ? fake.writes.slice(frames).map(() => 'stdin') : calls.slice(frames).map(c => c.method), frames: rlwTypes(taskWs, again) };
+      if (fake && seen.written.length) { rlwInit(fake); await settle(100); }
+      await rlwEnd(owner, goal, 'task', fake);
+      assert.deepEqual(seen.written, []);
+    });
+  }
+}
+
 
 test('SP-S6 an unrelated scope cannot name a pilot orchestrator or worker', async t => {
   isolatedPilot(t);

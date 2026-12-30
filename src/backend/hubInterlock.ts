@@ -57,6 +57,14 @@ export type GraphEvidence = { kind: 'none' } | { kind: 'company'; company: strin
   /** Goal-exact membership; absent when the source cannot say, which never proves a session ordinary. */
   goals?: { company: string; goal: string; archived: boolean }[] } | { kind: 'ambiguous' };
 
+/**
+ * The record clause of the ordinary proof, shared with the ordinary super registration (SP-S7.1a): no record, or a plain
+ * or unknown record with no hidden flag, launch, transition, binding generation or retained prior state.
+ */
+export function ordinaryRecord(record: IdentityRecord | undefined): boolean {
+  return !record || (record.state === 'plain' || record.state === 'unknown') && !record.hidden && !record.launchId
+    && !record.transitionId && record.bindingGeneration === undefined && record.priorState === undefined;
+}
 /** One test for "this goal is a bound team", shared by the command gate and the ordinary proof. */
 const teamBound = (bindings: { team: string }[], goal: unknown) => bindings.some(binding => binding.team && binding.team === goal);
 /** The pilot's own goals (a team of any binding, pending ones included) and sessions (a binding or a managed record). */
@@ -397,9 +405,7 @@ export class HubInterlock {
       for (const other of snapshot.inFlight) {
         if (this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal))) return false;
       }
-      const record = snapshot.record;
-      return !record || (record.state === 'plain' || record.state === 'unknown') && !record.hidden && !record.launchId
-        && !record.transitionId && record.bindingGeneration === undefined && record.priorState === undefined;
+      return ordinaryRecord(snapshot.record);
     } catch { return false; }
   }
   /** The caller's own managed node, or undefined: what a delegated action needs to prove, read from the identity record. */

@@ -19,7 +19,7 @@ import type { TargetObservation } from './agentTransferTargetProof';
 import { name, bounded, scopeDocument, worker, workerLaunch, integer, type WorkerBinding } from './agentGraphValidation';
 import { onAgentGraphChange } from './agentGraphLive';
 import { sameWorkspace, sessionRecord } from './providers/store';
-import { hubInterlock, hubInterlockActive, pilotScope } from './hubInterlock';
+import { hubInterlock, hubInterlockActive, ordinaryRecord, pilotScope } from './hubInterlock';
 
 const pilotScopeWrites = new Set(['updateAgentScope', 'enableReviewSlots', 'recordCorrection', 'registerAgentSuper',
   'archiveAgentScope', 'unarchiveAgentScope', 'sendWhenIdle']);
@@ -33,8 +33,38 @@ function pilotAuthority() {
   if (authority.companyMode(PILOT_COMPANY).mode === 'legacy') return;
   return pilotScope(authority, PILOT_COMPANY);
 }
+/**
+ * Only a coordinator disjoint from the pilot takes the ordinary slot (SP-S7.1a): no binding, no managed record and no
+ * record in flight, so a pending import before its binding row exists is refused as well. Read inside the registration write.
+ */
+function disjointFromPilot(pilot: NonNullable<ReturnType<typeof pilotAuthority>>, id: string): boolean {
+  if (pilot.session(id)) return false;
+  return ordinaryRecord(readAuthority(() => hubInterlock().store.identity(id)));
+}
+/** A failed authority read refuses as `hub_identity_unavailable`; refusals keep their own codes. */
+function readAuthority<T>(read: () => T): T {
+  try { return read(); } catch { throw Error('hub_identity_unavailable'); }
+}
+/**
+ * Q1 (b) for SP-S7.1a, until a staged-import check exists: a super takes the ordinary slot only in hub mode. In legacy a
+ * new registration takes the company slot, and only an ordinary row made earlier stays (Q4 (a)). An ordinary-only super
+ * launches task orchestrators only after a positive hub-mode read, so never in frozen or legacy. The launch check runs
+ * from the link to the bind, and the bind repeats it in its own write. A launch that ends without a bind keeps its check
+ * with its session for retries of the launch prompt. Company supers can still retry after an unbound close while their
+ * company registration remains, and a refused bind blocks a resend of the launch prompt. Worker launches and scope archive or
+ * unarchive by any coordinator stay as on e056092.
+ */
+const pilotNotHub = () => readAuthority(() => hubInterlock().store.companyMode(PILOT_COMPANY).mode !== 'hub');
+/**
+ * Read at the launch's own write and again at the first provider write: true refuses an ordinary-only caller. It
+ * launches a task orchestrator only after a positive hub-mode read, and only into a goal that is not a pilot goal.
+ */
+const pilotGoal = (company: string, goal: string) => {
+  const pilot = readAuthority(pilotAuthority);
+  return !pilot || pilotNotHub() || pilot.goal(company, goal);
+};
 
-interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; parentId?: string; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; slotClaimId?: string; checkSlot?: () => void; checkPilot(graph?: StoredGraph): void; slotBinding?: WorkerBinding; inputRequested?: boolean; revision?: number; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
+interface Reservation { ws: WebSocket; state: SessionState; releaseOwner?: () => void; caller?: SessionState; parentId?: string; token?: unknown; scopeToken?: unknown; company: string; goal: string; key: string; fresh: boolean; registered: boolean; binding?: WorkerBinding; slotClaimId?: string; checkSlot?: () => void; checkPilot(graph?: StoredGraph): void; checkLaunch(): void; isCompanySuper(): boolean; slotBinding?: WorkerBinding; inputRequested?: boolean; revision?: number; bound?: boolean; inputAdmitted?: boolean; turnStarted?: boolean; off?: () => void; close(): void }
 function legacyScope(scope: GraphScope | null | undefined) {
   if (!scope?.data?.orchestratorConfiguration) return scope ?? null;
   return { ...scope, data: { ...scope.data, coordinatorConfiguration: scope.data.orchestratorConfiguration } };
@@ -115,7 +145,7 @@ export function authorizeAgent(store: AgentGraph, token: unknown, state: Session
     if (claim.binding?.role === 'orchestrator') {
       if (claim.binding.providerId !== state.selection.providerId || claim.binding.model !== state.selection.model ||
         claim.binding.effort !== state.selection.effort) throw Error('graph_worker_conflict');
-      store.requireTaskLaunch(claim.company, claim.goal, callerIdentity(taskCaller(caller, claim.scopeToken)), claim.revision);
+      claim.checkLaunch();
     } else {
       requireTaskGoal(store, caller, claim.company, claim.goal);
     }
@@ -124,10 +154,40 @@ export function authorizeAgent(store: AgentGraph, token: unknown, state: Session
   throw Error('agent_forbidden');
 }
 export function cancelAgentClaim(ws: WebSocket) { bySocket.get(ws)?.close(); }
+/**
+ * Task launches that ended without a bind. Retry and the automatic retries can still resend their prompt. A resend is
+ * matched by its text, not by the `lastMessage` object: Codex replaces `lastMessage` with a copy on every send, retries
+ * included, and the error retry keeps its own copy of the input. A later successful bind of the same session retires it.
+ */
+const endedLaunches = new WeakMap<SessionState, { launch: Reservation; prompt: string }>();
+const refusedTaskBinds = new WeakSet<Reservation>();
+/**
+ * An open fresh task reservation without a native session asks its launch authority again right before the provider's first
+ * frame. When the reservation closes unbound, only retries of its launch prompt keep the check.
+ */
+export function reservedLaunchCheck(state: SessionState, resent?: string): (() => boolean) | undefined {
+  if (!hubInterlockActive()) return;
+  const open = state.sessionId ? undefined
+    : [...reservations.values()].find(r => r.state === state && r.fresh && !r.slotClaimId && r.binding?.role === 'orchestrator');
+  const ended = endedLaunches.get(state);
+  const pending = open ?? (ended?.prompt === resent ? ended?.launch : undefined);
+  if (!pending) return;
+  return () => {
+    if (pending.bound) return true;
+    if (refusedTaskBinds.has(pending)) return false;
+    try {
+      if (!open && pending.isCompanySuper()) return true;
+      pending.checkPilot();
+      pending.checkLaunch();
+      return true;
+    } catch { return false; }
+  };
+}
 export function workerSlotInputGuard(ws: WebSocket, state: SessionState, token: unknown, mode: unknown): (() => void) | undefined {
   if (hubInterlockActive()) {
     const pending = [...reservations.values()].find(r => r.state === state && r.fresh);
-    if (pending && !pending.slotClaimId) return () => pending.checkPilot();
+    // `send` passes here; the other entries of a task launch are checked in `sendSession`.
+    if (pending && !pending.slotClaimId) return () => { pending.checkPilot(); pending.checkLaunch(); };
   }
   const claim = [...reservations.values()].find(r => r.state === state && r.slotClaimId);
   if (!claim) return;
@@ -331,7 +391,19 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
       const caller = findScopeCaller(msg.agentToken);
       if (!caller?.sessionId) throw Error('agent_forbidden');
       const sessionId = canonicalSessionId(caller.sessionId);
-      store.registerSuper(name(msg.company), sessionId, caller.selection.providerId, caller.workspaceDir, checkSessions);
+      const company = name(msg.company);
+      // While scub111g is not legacy, a session that does not hold the company slot never takes the company slot, also
+      // when it is empty, since the pilot super is registered before the freeze. It takes the ordinary slot in hub mode
+      // only (Q1 (b)), and only when it and its own goal are disjoint from the pilot. Each refusal throws: answering
+      // false would write the company slot.
+      store.registerSuper(company, sessionId, caller.selection.providerId, caller.workspaceDir, checkSessions, node => {
+        const pilot = company === PILOT_COMPANY ? readAuthority(pilotAuthority) : undefined;
+        if (!pilot) return false;
+        if (pilotNotHub()) throw Error('hub_s3b_only');
+        if (!disjointFromPilot(pilot, sessionId)) throw Error('hub_s3b_only');
+        if (node && pilot.goal(node.company, node.goal)) throw Error('hub_s3b_only');
+        return true;
+      });
       reply({ ok: true, sessionId });
       return true;
     }
@@ -480,7 +552,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         if (caller && scope.data.orchestratorConfiguration?.sessionId && scope.data.orchestratorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
         if (binding.role === 'orchestrator') {
           if (strictTarget) throw Error('agent_forbidden');
-          store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, msg.scopeToken)));
+          store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, msg.scopeToken)), undefined, pilotGoal);
           if ([...reservations.values()].some(r => r.company === company && r.goal === goal && r.binding?.role === 'orchestrator')) {
             throw Error('graph_task_orchestrator_exists');
           }
@@ -509,8 +581,20 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
           const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
           if (current.goal(company, goal) || graph.nodes.some(n => n.id === r.parentId && current.goal(n.company, n.goal)) ||
               [state.sessionId, caller?.sessionId, r.parentId, ...scopeSessions(scope?.data)].some(current.session)) throw Error('hub_s3b_only');
+        },
+        /** A task launch's authority again at the first provider write: a mode change after the link refuses the input. It ends at the bind, which checks the same authority in its own write. */
+        checkLaunch() {
+          if (r.binding?.role !== 'orchestrator' || r.bound) return;
+          store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, r.scopeToken)), r.revision, pilotGoal);
+        },
+        isCompanySuper() {
+          return !!caller?.sessionId && store.isCompanySuperRegistered(company, caller.sessionId);
         }, close() {
-        if (reservations.get(id) !== r) return; reservations.delete(id); bySocket.delete(ws); r.off?.(); ws.removeListener('close', r.close);
+        if (reservations.get(id) !== r) return; reservations.delete(id); bySocket.delete(ws);
+        if (r.fresh && !r.bound && r.binding?.role === 'orchestrator' && state.lastMessage) {
+          endedLaunches.set(state, { launch: r, prompt: state.lastMessage.text });
+        }
+        r.off?.(); ws.removeListener('close', r.close);
         r.releaseOwner?.();
         if (r.slotBinding && !r.inputRequested) {
           try { store.releaseUnusedWorkerSlot(company, goal, key, r.slotBinding, r.checkPilot); }
@@ -546,7 +630,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     const expected = integer(msg.expectedRevision);
     const task = binding.role === 'orchestrator';
     if (task) {
-      store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, r.scopeToken)), expected);
+      store.requireTaskLaunch(company, goal, callerIdentity(taskCaller(caller, r.scopeToken)), expected, pilotGoal);
     } else if (caller || Object.values(scope.data.workers).some(worker => worker.role === 'orchestrator')) {
       requireTaskGoal(store, caller, company, goal);
     }
@@ -590,9 +674,11 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         const parent: GraphNode = previous ?? { id: parentId, providerId: parentProviderId, role: 'orchestrator', title: '', company, goal, workspace: r.caller?.workspaceDir ?? recorded ?? state.workspaceDir, createdAt: now, updatedAt: now };
         const child: GraphNode = { id: state.sessionId, providerId: binding.providerId, role: binding.role, title: binding.title, company, goal, workspace: binding.workspace, createdAt: now, updatedAt: now };
         const bound = task
-          ? store.bindTaskOrchestrator(company, goal, key, callerIdentity(taskCaller(r.caller, r.scopeToken)), child, binding, r.revision!)
+          ? store.bindTaskOrchestrator(company, goal, key, callerIdentity(taskCaller(r.caller, r.scopeToken)), child, binding, r.revision!, pilotGoal)
           : store.bindWorker(company, goal, key, parent, child, r.revision!, slotBinding
             ? { binding: slotBinding, admit: (scope, graph, archived) => admitSlots(scope, graph, archived, r) } : undefined);
+        r.bound = true;
+        endedLaunches.delete(state);
         ownWorker(r);
         store.recordForward(parent.id, child.id, 'Parent input');
         r.off?.(); watchSettlement(r, channel);
@@ -602,6 +688,7 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
         const reason = /^(?:graph_|invalid_graph_)[a-z_]{1,64}$/.test(message) || message === 'agent_forbidden'
           ? message : 'unexpected_error';
         console.warn('[argus] Worker registration failed (%s/%s/%s): %s', company, goal, key, reason);
+        if (task && !r.bound) refusedTaskBinds.add(r);
         r.close();
         state.runtime?.dispose();
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'agentRegistration', ok: false, error: {
