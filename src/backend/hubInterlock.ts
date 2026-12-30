@@ -5,6 +5,7 @@ import * as path from 'path';
 import { performance } from 'perf_hooks';
 import { CONFIG_PATH, readConfigFile, type ArgusConfig } from './config';
 import { canonicalSessionId } from '../shared/sessionId';
+import type { ProviderProcess } from './processes';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
 import {
@@ -98,6 +99,8 @@ export const noGrants: HubGrantStore = { holderGrant: () => undefined };
  * `settled` marks a refusal after this input's operation was reserved: the Hub's answer, never a local entry refusal.
  */
 export class HubStartRefused extends Error {
+  /** Set when a turn of an earlier daemon still runs: the owner can stop that process and send again. */
+  previousTurn?: ProviderProcess;
   constructor(readonly code: string, message: string, readonly disposition?: JournalRecord, readonly settled = false) { super(message); }
 }
 // Refusals after which the next attempt routes afresh (SP-A6, SP-A6d): only this module can add one.
@@ -625,7 +628,15 @@ export class HubInterlock {
     if (identity.kind === 'managed') this.checkApproved(target, identity.record);
     if (target.pilotGeneration !== undefined && this.reconcilePilot) {
       try { await this.reconcilePilot(); }
-      catch (error) { refuse((error as { code?: string }).code ?? 'hub_dispatch_pending', 'Pilot operations could not be reconciled'); }
+      catch (error) {
+        const { code = 'hub_dispatch_pending', previousTurn } = error as { code?: string; previousTurn?: ProviderProcess & { session?: string } };
+        if (!previousTurn) refuse(code, 'Pilot operations could not be reconciled');
+        const { pid, startedAt, name, session } = previousTurn;
+        // The blocking row may belong to another session of the company; name it so the Stop button is not a guess.
+        const where = !session ? '' : session === identity.record.key ? ' in this session' : ` in session ${session.replace(/^[a-z]+:/, '').slice(0, 8)}`;
+        throw Object.assign(new HubStartRefused(code, `A turn started before Argus restarted is still running${where} (${name}, PID ${pid})`),
+          { previousTurn: { pid, startedAt, name } });
+      }
     }
     const operationKey = this.reserveOperation(target, identity.record, options.admission?.operationKey);
     const deadline = await this.authorize(operationKey, target, identity.record).catch((error: unknown) => {
