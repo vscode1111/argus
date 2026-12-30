@@ -533,7 +533,8 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     if (!r || !r.fresh || r.registered || r.company !== company || r.goal !== goal || r.key !== key || r.token !== msg.agentToken || r.state !== channel.getClientState(ws)
       || r.state.sessionId || r.state.runtime || r.state.currentProc || channel.getViewingSessionId(ws)) throw Error('graph_assignment_required');
     if (caller?.sessionId && store.isTransferEnrolled(caller.sessionId)) throw Error('agent_forbidden');
-    if (caller ? caller.sessionId !== canonicalSessionId(msg.parent) : typeof msg.parent !== 'string') throw Error('agent_forbidden');
+    if (caller && caller.sessionId !== canonicalSessionId(msg.parent)) throw Error('agent_forbidden');
+    if (!caller && (typeof msg.parent !== 'string' || !msg.parent.trim())) throw Error('graph_worker_parent_required');
     const binding = worker(msg.worker); const scope = store.readScope(company, goal);
     checkScope(scope);
     if (caller && scope?.data?.orchestratorConfiguration?.sessionId && scope.data.orchestratorConfiguration.sessionId !== caller.sessionId) throw Error('agent_forbidden');
@@ -611,7 +612,9 @@ export async function handleAgentCommand(ws: WebSocket, channel: Channel, msg: R
     reply({ ok: true, pending: true, scope: legacyScope(saved) });
   } catch (error) {
     const code = error instanceof Error ? error.message : 'graph_command_failed';
-    reply({ ok: false, error: { code, message: code === 'hub_s3b_only' ? 'This pilot command requires S3b' : 'Cannot apply controller command' } });
+    const message = code === 'graph_worker_parent_required' ? 'Worker registration requires the current parent session identity'
+      : code === 'hub_s3b_only' ? 'This pilot command requires S3b' : 'Cannot apply controller command';
+    reply({ ok: false, error: { code, message } });
   }
   return true;
 }

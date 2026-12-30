@@ -42,11 +42,24 @@ test('final socket reserves, configures and atomically binds a genuinely new wor
   const binding = { role: 'work', providerId: 'claude', workspace: server.dir, title: 'Inventory worker', profile: 'normal', model: '', effort: '', sessionId: null };
   client.send({ type: 'reserveAgentTurn', requestId: 'reserve', company: 'inventory', goal: 'stock', key: 'worker', fresh: true, worker: binding }); assert.equal((await client.wait(f => f.requestId === 'reserve')).ok, true);
   client.send({ type: 'configureSession', requestId: 'configure', providerId: 'claude', model: '', effort: '' }); await client.wait(f => f.requestId === 'configure');
-  client.send({ type: 'linkAgents', requestId: 'register', parent: 'parent', parentProviderId: 'claude', child: null, company: 'inventory', goal: 'stock', key: 'worker', expectedRevision: 1, worker: binding });
+  const link = { type: 'linkAgents', parentProviderId: 'claude', child: null, company: 'inventory', goal: 'stock',
+    key: 'worker', expectedRevision: 1, worker: binding };
+  client.send({ ...link, requestId: 'missing-parent' });
+  const refused = await client.wait(f => f.requestId === 'missing-parent');
+  assert.equal(refused.ok, false);
+  assert.deepEqual(refused.error, { code: 'graph_worker_parent_required', message: 'Worker registration requires the current parent session identity' });
+  client.send({ type: 'getAgentScope', requestId: 'unbound', company: link.company, goal: link.goal });
+  const unbound = (await client.wait(f => f.requestId === 'unbound')).scope;
+  assert.equal(unbound.revision, 1);
+  assert.deepEqual(unbound.data.workers, {});
+
+  const parent = 'claude:11111111-2222-4333-8444-555555555555';
+  client.send({ ...link, requestId: 'register', parent });
   assert.equal((await client.wait(f => f.requestId === 'register')).pending, true);
   client.send({ type: 'send', text: 'Prepare inventory' }); const registered = await client.wait(f => f.type === 'agentRegistration'); assert.equal(registered.ok, true);
   client.send({ type: 'getAgentGraph', requestId: 'graph', company: 'inventory', goal: 'stock' }); const graph = await client.wait(f => f.requestId === 'graph');
   assert.ok(JSON.stringify(graph).includes(registered.sessionId)); server.verifySpawn();
+  assert.ok(graph.snapshot.edges.some(edge => edge.from === parent && edge.to === registered.sessionId));
   await client.wait(f => f.type === 'done');
   client.send({ type: 'getAgentGraph', requestId: 'settled-exchange', company: 'inventory', goal: 'stock' });
   const settled = (await client.wait(f => f.requestId === 'settled-exchange')).snapshot;
