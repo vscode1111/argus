@@ -660,11 +660,11 @@ test('plain text and partial JSON open as received without a toggle; short strin
   assert.ok((await view.dialog.innerText()).includes('"**17**"'), 'a short string keeps its literal JSON form');
 });
 
-// The Markdown block starts right under its key and the JSON goes on right after it: no blank line on either
+// The Markdown block starts right under its key and the JSON goes on right after it: no gap on either
 // side, whatever element the text opens or ends with and whether or not it carries outer line breaks.
 test('a Markdown text field sits tight between its key and the next JSON line', { timeout: 60000 }, async t => {
   const view = await open(t);
-  const MAX_GAP = 6;
+  const MAX_GAP = 0.5; // rounding only
   const texts = {
     'line breaks around paragraphs': '\nStand: `https://example.com`\n\nRecipient: **shelf B**\n\n',
     'paragraphs only': 'Stand: north\n\nRecipient: **shelf B**',
@@ -708,8 +708,8 @@ test('a Markdown text field sits tight between its key and the next JSON line', 
     for (const block of found) {
       const where = `${name}, ${block.key}`;
       assert.ok(block.edgeText.every(Boolean), `${where}: no empty element at either end`);
-      assert.ok(block.above >= 0 && block.above <= MAX_GAP, `${where}: starts ${block.above}px below its key`);
-      assert.ok(block.below >= 0 && block.below <= MAX_GAP, `${where}: ends ${block.below}px above the next line`);
+      assert.ok(block.above >= -MAX_GAP && block.above <= MAX_GAP, `${where}: starts ${block.above}px below its key`);
+      assert.ok(block.below >= -MAX_GAP && block.below <= MAX_GAP, `${where}: ends ${block.below}px above the next line`);
       if (block.code) continue; // a code block pads its text inside its own background
       assert.ok(block.insideTop <= 1, `${where}: text starts ${block.insideTop}px inside its element`);
       assert.ok(block.insideBottom <= 1, `${where}: text ends ${block.insideBottom}px inside its element`);
