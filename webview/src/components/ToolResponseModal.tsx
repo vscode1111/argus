@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import modal from './shared/modal.module.css';
@@ -12,11 +12,23 @@ interface Props {
   onClose: () => void;
 }
 
-/** A tool's full response as selectable literal text. */
+/** The response pretty-printed when the whole of it is a JSON object or array; otherwise undefined. */
+export function formatJsonResponse(content: string): string | undefined {
+  const trimmed = content.trim();
+  if (!/^[[{]/.test(trimmed)) return;
+  try {
+    const formatted = JSON.stringify(JSON.parse(trimmed), null, 2);
+    return formatted === trimmed ? undefined : formatted;
+  } catch { return; }
+}
+
+/** A tool's full response as selectable text: formatted when it is JSON, with the literal text one click away. */
 export function ToolResponseModal({ title, content, previewKey, onClose }: Props) {
   useEscapeKey(onClose);
   const overlay = useRef<HTMLDivElement>(null);
   const text = useRef<HTMLPreElement>(null);
+  const formatted = useMemo(() => formatJsonResponse(content), [content]);
+  const [raw, setRaw] = useState(false);
   // Focus moves into the response, so keys scroll it and cannot reach the opener behind the
   // overlay, and returns on close. Everything else on the page is inert meanwhile: a question
   // that arrives behind the overlay focuses itself on mount and would otherwise take the keys.
@@ -43,11 +55,17 @@ export function ToolResponseModal({ title, content, previewKey, onClose }: Props
         <div className={modal.header}>
           <div className={modal.titleRow}><span className={modal.title} title={title}>{title}</span></div>
           <div className={modal.actions}>
+            {formatted !== undefined && (
+              <button type="button" className={modal.btnOpen} aria-pressed={!raw} onClick={() => setRaw(value => !value)}
+                title={raw ? 'Show the response as formatted JSON' : 'Show the response exactly as received'}>
+                {raw ? 'Format JSON' : 'Raw'}
+              </button>
+            )}
             <button className={modal.close} aria-label="Close" onClick={onClose}>×</button>
           </div>
         </div>
         <div className={modal.body}>
-          <pre ref={text} className={tc.responseText} tabIndex={0}>{content}</pre>
+          <pre ref={text} className={tc.responseText} tabIndex={0}>{formatted !== undefined && !raw ? formatted : content}</pre>
         </div>
       </div>
     </div>,
