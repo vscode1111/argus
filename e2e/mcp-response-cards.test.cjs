@@ -659,3 +659,65 @@ test('plain text and partial JSON open as received without a toggle; short strin
   assert.equal(await view.dialog.locator('[data-json-prose]').count(), 0, 'a short string is not prose');
   assert.ok((await view.dialog.innerText()).includes('"**17**"'), 'a short string keeps its literal JSON form');
 });
+
+// The Markdown block starts right under its key and the JSON goes on right after it: no blank line on either
+// side, whatever element the text opens or ends with and whether or not it carries outer line breaks.
+test('a Markdown text field sits tight between its key and the next JSON line', { timeout: 60000 }, async t => {
+  const view = await open(t);
+  const MAX_GAP = 6;
+  const texts = {
+    'line breaks around paragraphs': '\nStand: `https://example.com`\n\nRecipient: **shelf B**\n\n',
+    'paragraphs only': 'Stand: north\n\nRecipient: **shelf B**',
+    'heading and list': '\n## Stand\n\n- bolts\n- nuts\n',
+    'code block': '\n```\nbolts 4\n```\n',
+  };
+
+  const measure = () => view.dialog.locator('[data-json-prose]').evaluateAll(blocks => blocks.map(prose => {
+    const textRects = node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return Array.from(range.getClientRects());
+    };
+    const entry = prose.parentElement;
+    const first = prose.firstElementChild;
+    const last = prose.lastElementChild;
+    // A comma follows the block, or after the last field the line with the closing brace.
+    const next = prose.nextElementSibling ?? entry.parentElement.nextElementSibling;
+    return {
+      key: entry.firstElementChild.textContent,
+      above: first.getBoundingClientRect().top - entry.firstElementChild.getBoundingClientRect().bottom,
+      below: next.getBoundingClientRect().top - last.getBoundingClientRect().bottom,
+      nextText: next.textContent,
+      // Blank space inside the outer elements themselves, such as an empty paragraph or a leading <br>.
+      insideTop: textRects(first)[0]?.top - first.getBoundingClientRect().top,
+      insideBottom: last.getBoundingClientRect().bottom - textRects(last).at(-1)?.bottom,
+      edgeText: [first.textContent.trim(), last.textContent.trim()],
+      code: !!first.querySelector('pre'),
+    };
+  }));
+
+  for (const [index, [name, text]] of Object.entries(texts).entries()) {
+    const call = claudeCall(`gap-${index}`);
+    const result = JSON.stringify({ text, units: 4, last: text });
+    await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call }, { type: 'tool_end', call: { ...call, result } }, { type: 'done' });
+    await view.button('Response').last().click();
+    await view.dialog.waitFor({ timeout: 2500 });
+
+    const found = await measure();
+    assert.deepEqual(found.map(block => [block.key, block.nextText]), [['"text"', ','], ['"last"', '}']], `${name}: both fields are measured`);
+    for (const block of found) {
+      const where = `${name}, ${block.key}`;
+      assert.ok(block.edgeText.every(Boolean), `${where}: no empty element at either end`);
+      assert.ok(block.above >= 0 && block.above <= MAX_GAP, `${where}: starts ${block.above}px below its key`);
+      assert.ok(block.below >= 0 && block.below <= MAX_GAP, `${where}: ends ${block.below}px above the next line`);
+      if (block.code) continue; // a code block pads its text inside its own background
+      assert.ok(block.insideTop <= 1, `${where}: text starts ${block.insideTop}px inside its element`);
+      assert.ok(block.insideBottom <= 1, `${where}: text ends ${block.insideBottom}px inside its element`);
+    }
+
+    await view.dialog.getByRole('button', { name: 'Raw', exact: true }).click();
+    assert.equal(await view.dialog.locator('pre').textContent(), result, `${name}: Raw keeps the outer line breaks`);
+    await view.page.keyboard.press('Escape');
+    await view.dialog.waitFor({ state: 'detached', timeout: 2500 });
+  }
+});
