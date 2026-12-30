@@ -65,7 +65,8 @@ export function inspectGraphFamily(directory: string) {
         || !files['agent-graph.sqlite.owner-anchor'] || !files['agent-graph.sqlite.detached.sqlite'])) throw Error('graph_family_partial_seal');
       const completed = count(db, 'graph_scopes', "json_extract(payload,'$.data.goal.status')='done'");
       return { ...meta, sealed, completed, rows: Object.fromEntries([
-        'graph_scopes', 'graph_scope_archive', 'graph_nodes', 'graph_edges', 'graph_super_registration', 'super_receipts',
+        'graph_scopes', 'graph_scope_archive', 'graph_nodes', 'graph_edges', 'graph_super_registration',
+        'graph_super_registration_ordinary', 'super_receipts',
       ].map(table => [table, count(db, table)])) };
     });
     return { files, evidence, outstanding: graphFamilyOutstanding(graph, join(copy, 'hub-interlock.sqlite'), join(copy, 'hub-shadow.sqlite')) };

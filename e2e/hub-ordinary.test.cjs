@@ -145,6 +145,36 @@ test('S7.0 refusal: provider ownership on a live member', () => {
   void ownership;
 });
 
+test('SP-S7.1b registration-only membership supplies a company but cannot prove disjointness', async () => {
+  let admissions = 0;
+  const env = setup({
+    evidenceOf: id => evidenceFromMembership(env.graph.sessionMembership(id)),
+    hub: { admit: async () => { admissions++; throw Error('unexpected admission'); } },
+  });
+  const id = 'codex:ordinary-slot-without-node';
+  raw(env.graph.file, 'INSERT INTO graph_super_registration_ordinary VALUES (?,?)', COMPANY, id);
+  const membership = env.graph.sessionMembership(id);
+  assert.deepEqual(membership.companies, [COMPANY]);
+  assert.deepEqual(membership.goals, []);
+  assert.equal(env.interlock.ordinary(id), false);
+  env.store.recordFirst(id, 'unknown', COMPANY);
+  const { createSessionState } = require(path.join(out, 'backend/sessionState'));
+  const state = createSessionState(dir);
+  state.sessionId = id;
+  const input = { text: 'Check stock', mode: 'edit' };
+  env.interlock.tagPrincipal(input, 'owner-ui');
+  const refused = env.interlock.route(state, input, {});
+  assert.equal(refused.local, false, 'an orphan slot must not qualify for the unbound local route');
+  await assert.rejects(refused.admit(), { code: 'hub_identity_unknown' });
+  assert.equal(admissions, 0);
+
+  env.graph.putNodes([{ ...node(id, 'ordinary-goal'), role: 'orchestrator' }]);
+  const permitted = env.interlock.route(state, input, {});
+  assert.equal(permitted.local, true);
+  assert.equal(permitted.unbound, true);
+  assert.doesNotThrow(() => permitted.veto());
+});
+
 test('S7.0 refusal: a failing graph read', () => {
   const env = ordinarySession();
   let fail = false;

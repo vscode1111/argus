@@ -818,8 +818,9 @@ test('SP-S7.1a an ordinary registration keeps the session a coordinator of its o
   const registered = await request(parent, { type: 'registerAgentSuper', company: pilotCompany, agentToken: token }, 'agentGraph');
   assert.equal(registered.ok, true, JSON.stringify(registered));
   assert.equal(registrationRows(graph.file).ordinary.some(row => row.sessionId === id), true);
-  // The role projection for the ordinary super belongs to S7.1b; until then the session keeps its coordinator view.
-  assert.deepEqual(await view(), coordinator);
+  const visible = await request(parent, { type: 'getAgentGraph', company: pilotCompany, goal }, 'agentGraph');
+  assert.deepEqual(visible.snapshot.nodes.map(node => [node.id, node.role, node.ordinarySuper]), [[id, 'super', true]]);
+  assert.deepEqual(await view(), { ...coordinator, projected: 'super' });
 });
 
 async function ordinarySuperOnServer(t, label) {

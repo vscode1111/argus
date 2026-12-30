@@ -35,7 +35,7 @@ export const roles = ['super', 'orchestrator', 'work', 'review', 'other'] as con
 export function graphRole(value: unknown): typeof roles[number] { return choice(value === 'coordinator' ? 'orchestrator' : value, roles); }
 export const kinds = ['delegates', 'reviews', 'peer'] as const;
 export type EdgeKind = typeof kinds[number];
-export interface GraphNode { id: string; providerId: string; role: typeof roles[number]; title: string; company: string; goal: string; workspace: string; createdAt: number; updatedAt: number; userStopped?: boolean; stopGeneration?: number }
+export interface GraphNode { id: string; providerId: string; role: typeof roles[number]; title: string; company: string; goal: string; workspace: string; createdAt: number; updatedAt: number; userStopped?: boolean; stopGeneration?: number; ordinarySuper?: true }
 export function graphNode(value: unknown): GraphNode {
   const v = record(value); fields(v, ['id', 'providerId', 'role', 'title', 'company', 'goal', 'workspace', 'createdAt', 'updatedAt']);
   const id = sessionId(v.id), providerId = bounded(v.providerId, 40);

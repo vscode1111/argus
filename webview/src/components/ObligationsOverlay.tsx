@@ -15,7 +15,8 @@ interface Props {
 
 function companyRoot(snapshot: GraphSnapshot | null, company: string) {
   // The graph currently projects roles and relationships but no enrolled company root ID.
-  const candidates = snapshot?.nodes.filter(node => node.company === company && node.role === 'super' && node.live);
+  const candidates = snapshot?.nodes.filter(node =>
+    node.company === company && node.role === 'super' && !node.ordinarySuper && node.live);
   if (candidates?.length !== 1) return;
   const [candidate] = candidates;
   if (!snapshot?.edges.some(edge => edge.to === candidate.id && edge.kind !== 'peer')) return candidate;

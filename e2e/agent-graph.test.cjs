@@ -11,6 +11,55 @@ const node = (id, role = 'work') => ({ id, providerId: 'claude', role, workspace
 const document = () => ({ version: 1, goal: { title: 'Inventory', status: 'done', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
   reviewCycles: [{ deliverable: 'report', count: 3 }], workers: { work: { role: 'work', providerId: 'claude', workspace: 'D:/inventory', title: 'Inventory worker', profile: 'normal', model: '', effort: '', sessionId: null } } });
 
+function twoSupers(t) {
+  const { graph, file, dir } = fixture(t);
+  const pilot = 'claude:pilot-super', ordinary = 'claude:ordinary-super';
+  graph.putNodes([node(pilot, 'orchestrator'), node(ordinary, 'orchestrator')]);
+  graph.registerSuper('inventory', pilot, 'claude', 'D:/inventory');
+  graph.registerSuper('inventory', ordinary, 'claude', 'D:/inventory', undefined, () => true);
+  return { graph, file, dir, pilot, ordinary };
+}
+
+test('SP-S7.1b legacy re-registration moves the same session atomically into the company slot', t => {
+  const { graph, file, pilot, ordinary } = twoSupers(t);
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    const row = table => db.prepare('SELECT sessionId FROM ' + table).all().map(result => result.sessionId);
+    db.exec("CREATE TRIGGER refuse_promotion BEFORE INSERT ON graph_super_registration BEGIN SELECT RAISE(ABORT,'fixture_promotion_refused'); END");
+    assert.throws(() => graph.registerSuper('inventory', ordinary, 'claude', 'D:/inventory'), /fixture_promotion_refused/);
+    assert.deepEqual(row('graph_super_registration'), [pilot]);
+    assert.deepEqual(row('graph_super_registration_ordinary'), [ordinary]);
+    db.exec('DROP TRIGGER refuse_promotion');
+
+    graph.registerSuper('inventory', ordinary, 'claude', 'D:/inventory');
+    assert.deepEqual(row('graph_super_registration'), [ordinary]);
+    assert.deepEqual(row('graph_super_registration_ordinary'), []);
+    assert.equal(graph.superTargets().get('inventory').id, ordinary);
+    assert.equal(graph.isRegisteredSuper(pilot), false);
+  } finally { db.close(); }
+});
+
+test('SP-S7.1b ordinary registration is included in transfer exclusion evidence', t => {
+  const { graph, ordinary, pilot } = twoSupers(t);
+  assert.deepEqual(graph.transferSnapshot().registrations, [
+    { company: 'inventory', sessionId: pilot }, { company: 'inventory', sessionId: ordinary },
+  ]);
+});
+
+test('SP-S7.1b stopped graph family inventories the ordinary slot', t => {
+  const { dir, file } = twoSupers(t);
+  fs.renameSync(file, path.join(dir, 'agent-graph.sqlite'));
+  const { inspectGraphFamily } = require(path.join(out, 'backend/graphFamily'));
+  const rows = inspectGraphFamily(dir).evidence.rows;
+  assert.deepEqual([rows.graph_super_registration, rows.graph_super_registration_ordinary], [1, 1]);
+});
+
+test('SP-S7.1b experimental writer gate lists the ordinary registration table', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/backend/agentGraph.ts'), 'utf8');
+  assert.match(source, /const EXPERIMENTAL_GATE_TABLES = \[[^\]]*'graph_super_registration_ordinary'/);
+});
+
 test('archive migrates an existing store, moves just the scope, and restore advances the scope revision', t => {
   const { graph, file, AgentGraph } = fixture(t);
   const scope = graph.updateScope('inventory', 'stock', document(), 0);

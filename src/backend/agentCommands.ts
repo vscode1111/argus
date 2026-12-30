@@ -47,7 +47,7 @@ function readAuthority<T>(read: () => T): T {
 }
 /**
  * Q1 (b) for SP-S7.1a, until a staged-import check exists: a super takes the ordinary slot only in hub mode. In legacy a
- * new registration takes the company slot, and only an ordinary row made earlier stays (Q4 (a)). An ordinary-only super
+ * new registration takes the company slot and retires that session's ordinary row in the same write. An ordinary-only super
  * launches task orchestrators only after a positive hub-mode read, so never in frozen or legacy. The launch check runs
  * from the link to the bind, and the bind repeats it in its own write. A launch that ends without a bind keeps its check
  * with its session for retries of the launch prompt. Company supers can still retry after an unbound close while their

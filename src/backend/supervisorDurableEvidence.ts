@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
 import * as path from 'node:path';
-import type { SuperOwner } from './superOwnership';
+import { hasSuperSessionRegistration, type SuperOwner } from './superOwnership';
 import { sessionId } from './agentGraphValidation';
 
 const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (file: string, options?: { readOnly: boolean }) => any };
@@ -56,7 +56,7 @@ export function acquireInventoriedOwner(file: string, company: string, session: 
   try {
     db.exec('BEGIN IMMEDIATE');
     try {
-      const eligible = db.prepare('SELECT 1 FROM graph_super_registration WHERE company=? AND sessionId=?').get(company, id);
+      const eligible = hasSuperSessionRegistration(db, company, id);
       const prior = db.prepare('SELECT sessionId,generation,owner,active FROM super_session_ownership WHERE sessionId=?').get(id);
       if (!eligible || prior && (prior.active !== 0 || !inventoryComplete(db, prior, 0))) { db.exec('ROLLBACK'); return undefined; }
       const next = { sessionId: id, generation: randomUUID(), owner, active: true };
