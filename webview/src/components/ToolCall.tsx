@@ -71,6 +71,25 @@ const BARE_ERROR = 'The tool reported an error without details.';
 
 const detailedTools = new Set(['Read', 'Write', 'Edit', 'Bash', 'Agent', 'AskUserQuestion', 'TodoWrite']);
 
+/**
+ * A managed worker's command as a client that is not the approval host receives it: no text and no output
+ * (managedApproval.ts, summarizeCommandTool). A real command always carries its text.
+ */
+export function isHiddenCommand(call: ToolCallData): boolean {
+  const command = call.kind === 'command' || call.kind === undefined && call.name === 'commandExecution';
+  return command && typeof call.input.command !== 'string' && call.result === undefined;
+}
+
+export function hiddenCommandFailed(call: ToolCallData): boolean {
+  return !!call.error || call.outcome === 'failure' || call.outcome === 'cancelled';
+}
+
+function subagentSummary(input: Record<string, unknown>): string {
+  const target = typeof input.agentPath === 'string' && input.agentPath ? input.agentPath
+    : typeof input.agentThreadId === 'string' ? input.agentThreadId : '';
+  return [typeof input.activity === 'string' ? input.activity : '', target].filter(Boolean).join(' ');
+}
+
 export function isNameOnlyTool(call: ToolCallData, showOutput: boolean): boolean {
   if (call.error || (call.kind && call.kind !== 'generic') || detailedTools.has(call.name) || isMcpTool(call)) return false;
   if (call.result && (showOutput || call.name === 'Glob' || call.name === 'Grep')) return false;
@@ -91,7 +110,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
   const transcriptTarget = useContext(TranscriptTarget);
   const { verboseTools, showOutput } = useSettings();
   const { input, result, error } = call;
-  const name = call.kind === 'command' ? 'Bash' : call.name;
+  const name = call.kind === 'command' ? 'Bash' : call.kind === 'subAgentActivity' ? 'Subagent' : call.name;
   const builtin = builtinName(call);
   const fileChanges = useMemo(() => call.kind === 'fileChange' && Array.isArray(input.changes)
     ? input.changes.filter((change): change is { path: string; diff: string; kind?: unknown } =>
@@ -108,7 +127,7 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
   const isFile = ['Read', 'Write', 'Edit'].includes(builtin);
   const bashCommand = builtin === 'Bash' ? (input.command as string) || '' : '';
   const shell = builtin === 'Bash' ? shellCommand(bashCommand) : null;
-  const rawSummary = toolSummary(builtin, input);
+  const rawSummary = call.kind === 'subAgentActivity' ? subagentSummary(input) : toolSummary(builtin, input);
   const summary = shell && rawSummary === bashCommand ? shell.display : rawSummary;
   const showSummary = !!summary && (isFile || builtin === 'Bash' || summary !== name);
   const limit = builtin === 'Bash' ? 600 : 200;
@@ -200,6 +219,24 @@ export function ToolCall({ call, sessionDone, count = 1 }: Props) {
     } else {
       postMessage({ type: 'openFile', path: summary });
     }
+  }
+
+  // Say that the command is hidden instead of drawing an empty shell icon. A row stands for `count` such commands.
+  if (isHiddenCommand(call)) {
+    const exitCode = (call as { exitCode?: unknown }).exitCode;
+    const running = !sessionDone && (call.outcome === undefined || call.outcome === 'unknown') && typeof exitCode !== 'number';
+    const failed = hiddenCommandFailed(call);
+    return (
+      <div className={[styles.toolCall, styles.compactCommand, failed && styles.error].filter(Boolean).join(' ')}>
+        <div className={styles.toolHeader}>
+          <span className={[styles.toolName, running && styles.toolNamePending].filter(Boolean).join(' ')}>{count > 1 ? 'Commands' : 'Command'}</span>
+          {count > 1 && <span className={styles.toolRepeatCount}>×{count}</span>}
+          <span className={styles.toolSummary} title="Command text and output are shown only to the approval host">
+            hidden for a managed worker{failed ? typeof exitCode === 'number' ? `, exit ${exitCode}` : ', failed' : ''}
+          </span>
+        </div>
+      </div>
+    );
   }
 
   if (builtin === 'AskUserQuestion') {

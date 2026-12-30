@@ -3,7 +3,7 @@ import { ContentBlock } from '../types';
 import { useSettings } from '../contexts/SettingsContext';
 import { Markdown } from '../utils/markdown';
 import { BackgroundNoticeBlock } from './BackgroundNoticeBlock';
-import { isNameOnlyTool, ToolCall } from './ToolCall';
+import { hiddenCommandFailed, isHiddenCommand, isNameOnlyTool, ToolCall } from './ToolCall';
 import { builtinName } from '../utils/mcpTool';
 import { UserInjectBlock } from './UserInjectBlock';
 import msg from './shared/message.module.css';
@@ -24,7 +24,15 @@ export function AssistantBlocks({ blocks, sessionDone }: Props) {
     if (block.type === 'tool') {
       const start = index;
       let call = block.call;
-      if (!verboseTools && isNameOnlyTool(call, showOutput)) {
+      if (isHiddenCommand(call)) {
+        // A run of hidden commands is one row; a failed one keeps its own row so its exit code stays visible.
+        while (index + 1 < blocks.length) {
+          const next = blocks[index + 1];
+          if (next.type !== 'tool' || !isHiddenCommand(next.call) || hiddenCommandFailed(call) || hiddenCommandFailed(next.call)) break;
+          call = next.call;
+          index++;
+        }
+      } else if (!verboseTools && isNameOnlyTool(call, showOutput)) {
         while (index + 1 < blocks.length) {
           const next = blocks[index + 1];
           if (next.type !== 'tool' || next.call.name !== call.name || !isNameOnlyTool(next.call, showOutput)) break;
