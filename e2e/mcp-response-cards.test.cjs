@@ -275,7 +275,7 @@ test('MCP terminal states: absent, empty content, empty string and a bodyless er
     assert.equal(await view.button('Response').count(), 1, `${label}: the empty content list`);
     assert.equal(await view.button('Error').count(), 1, `${label}: the bodyless error opens an explanation`);
     assert.equal(await view.cards.and(view.page.locator('[class*="_error_"]')).count(), 1, `${label}: only the error is marked failed`);
-    await openShows(view, 0, 'Response', '"content":[]');
+    await openShows(view, 0, 'Response', '"content": []'); // a JSON response opens formatted
     await openShows(view, 0, 'Error', 'without details');
   };
   await view.emit({ type: 'thinking_start' }, ...[absent, emptyContent].map(item => ({ type: 'tool_start', call: mapped(runningItem(item.id)) })),
@@ -615,4 +615,35 @@ test('a focused MCP control keeps focus when the layout switches, live and reope
   ]));
   await view.button('Error').waitFor({ timeout: 2500 });
   await switches('reopened');
+});
+
+// A response that is one JSON document opens pretty-printed; the literal text is one click away.
+test('a JSON response opens formatted and switches to the literal text and back', { timeout: 60000 }, async t => {
+  const view = await open(t);
+  const raw = JSON.stringify({ mode: 'fallback', notes: [{ handle: 'sku-17', passages: [{ start: 0, text: 'Shelf B\nunits=4' }] }], truncated: true });
+  const call = claudeCall('json-1');
+  await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call }, { type: 'tool_end', call: { ...call, result: raw } }, { type: 'done' });
+  await view.button('Response').click();
+  await view.dialog.waitFor({ timeout: 2500 });
+  const shown = () => view.dialog.locator('pre').textContent();
+  assert.equal(await shown(), JSON.stringify(JSON.parse(raw), null, 2), 'formatted by default');
+  await view.dialog.getByRole('button', { name: 'Raw', exact: true }).click();
+  assert.equal(await shown(), raw, 'Raw shows the response exactly as received');
+  await view.dialog.getByRole('button', { name: 'Format JSON', exact: true }).click();
+  assert.equal(await shown(), JSON.stringify(JSON.parse(raw), null, 2), 'Format JSON restores the formatted view');
+});
+
+test('plain text, partial JSON and already formatted JSON open as received without a toggle', { timeout: 60000 }, async t => {
+  const view = await open(t);
+  const bodies = ['units=4 on shelf B', '{"mode":"fallback", truncated', JSON.stringify({ sku: 17 }, null, 2)];
+  for (const [index, body] of bodies.entries()) {
+    const call = claudeCall(`plain-${index}`);
+    await view.emit({ type: 'thinking_start' }, { type: 'tool_start', call }, { type: 'tool_end', call: { ...call, result: body } }, { type: 'done' });
+    await view.button('Response').last().click();
+    await view.dialog.waitFor({ timeout: 2500 });
+    assert.equal(await view.dialog.locator('pre').textContent(), body, `body ${index} as received`);
+    assert.equal(await view.dialog.getByRole('button', { name: /^(Raw|Format JSON)$/ }).count(), 0, `no toggle for body ${index}`);
+    await view.page.keyboard.press('Escape');
+    await view.dialog.waitFor({ state: 'detached', timeout: 2500 });
+  }
 });
