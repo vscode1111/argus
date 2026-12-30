@@ -4,13 +4,14 @@
 .key { color: var(--vscode-symbolIcon-propertyForeground, var(--fg)); }
 .literal { color: var(--vscode-debugTokenExpression-string, var(--fg)); }
 .punct { opacity: .75; }
-/* A prose string sits under its key as a rendered Markdown block. */
+/* A prose string sits under its key as a rendered Markdown block. It touches the lines above and
+   below, so neither the block nor its outer children add vertical space; !important also covers the inline
+   margin of a code block. */
 .prose {
-  margin: 4px 0 6px;
-  padding: 2px 10px;
+  padding: 0 10px;
   border-left: 2px solid var(--border, rgba(128, 128, 128, .4));
   font-family: var(--vscode-font-family, sans-serif);
   white-space: normal;
 }
-.prose > :first-child { margin-top: 4px; }
-.prose > :last-child { margin-bottom: 4px; }
+.prose > :first-child { margin-top: 0 !important; }
+.prose > :last-child { margin-bottom: 0 !important; }
