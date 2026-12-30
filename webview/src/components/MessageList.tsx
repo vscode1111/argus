@@ -1,8 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useImperativeHandle, useMemo, forwardRef } from 'react';
-import { UIMessage, StreamingState, LoginState } from '../types';
+import { UIMessage, StreamingState, LoginState, ToolCallData } from '../types';
 import { ChatMessage } from './ChatMessage';
 import { StreamingMessage } from './StreamingMessage';
-import { isNameOnlyTool } from './ToolCall';
+import { hiddenCommandFailed, isHiddenCommand, isNameOnlyTool } from './ToolCall';
 import { useSettings } from '../contexts/SettingsContext';
 import styles from './MessageList.module.css';
 
@@ -26,13 +26,17 @@ const HISTORY_THRESHOLD = 100;
 const PREFETCH_PAGES = 5;
 const segmentOrigin = (id: string) => /^(.*):block:\d+$/.exec(id)?.[1];
 
+// Hidden commands of a managed worker group like name-only calls; AssistantBlocks then draws the run as one row.
+const groupable = (call: ToolCallData, showOutput: boolean) =>
+  isNameOnlyTool(call, showOutput) || isHiddenCommand(call) && !hiddenCommandFailed(call);
+
 function groupToolSegments(messages: UIMessage[], showOutput: boolean): UIMessage[] {
   const grouped: UIMessage[] = [];
   for (let index = 0; index < messages.length; index++) {
     const first = messages[index];
     const origin = first.role === 'assistant' && segmentOrigin(first.id);
     const block = first.blocks?.[0];
-    if (!origin || first.blocks?.length !== 1 || block?.type !== 'tool' || !isNameOnlyTool(block.call, showOutput)) {
+    if (!origin || first.blocks?.length !== 1 || block?.type !== 'tool' || !groupable(block.call, showOutput)) {
       grouped.push(first);
       continue;
     }
@@ -43,7 +47,7 @@ function groupToolSegments(messages: UIMessage[], showOutput: boolean): UIMessag
       const nextBlock = next.blocks?.[0];
       if (next.role !== 'assistant' || segmentOrigin(next.id) !== origin || next.thinking ||
           next.blocks?.length !== 1 || nextBlock?.type !== 'tool' || nextBlock.call.name !== block.call.name ||
-          !isNameOnlyTool(nextBlock.call, showOutput)) break;
+          !groupable(nextBlock.call, showOutput)) break;
       blocks.push(nextBlock);
       last = next;
       index++;
