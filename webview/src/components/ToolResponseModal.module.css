@@ -1,0 +1,16 @@
+.tree { white-space: normal; }
+.children { padding-left: 2ch; }
+.entry { white-space: pre-wrap; overflow-wrap: anywhere; }
+.key { color: var(--vscode-symbolIcon-propertyForeground, var(--fg)); }
+.literal { color: var(--vscode-debugTokenExpression-string, var(--fg)); }
+.punct { opacity: .75; }
+/* A prose string sits under its key as a rendered Markdown block. */
+.prose {
+  margin: 4px 0 6px;
+  padding: 2px 10px;
+  border-left: 2px solid var(--border, rgba(128, 128, 128, .4));
+  font-family: var(--vscode-font-family, sans-serif);
+  white-space: normal;
+}
+.prose > :first-child { margin-top: 4px; }
+.prose > :last-child { margin-bottom: 4px; }
