@@ -473,3 +473,23 @@ test('a lone sub-session card keeps the width of one card in a full row', async 
   await page.setViewportSize({ width: 200, height: 600 });
   await expect.poll(() => list.evaluate(el => Math.abs(el.firstElementChild!.getBoundingClientRect().width - el.clientWidth) <= 4)).toBe(true);
 });
+
+test('a long agent card title stops at two lines and keeps the full text in its tooltip', async ({ page }) => {
+  await setup(page);
+  await sync(page);
+  await emit(page, { type: 'sessionLoaded', id: 'parent', messages: [] });
+  await expandAgents(page);
+  const long = 'Independent code review, Recheck 2, for the inventory ledger: warehouse records were labelled with the wrong supplier. ' +
+    'You replace a previous reviewer and must recheck every finding before the stock count closes.';
+  await emit(page, { type: 'agentGraph', baseRevision: { epoch: 'inventory', seq: 1 }, revision: { epoch: 'inventory', seq: 2 },
+    upsert: { nodes: [node('child', long)], edges: [], scopes: [] }, remove: { nodes: [], edges: [], scopes: [] } });
+  const title = page.getByRole('region', { name: 'Linked sessions' }).getByTitle(long);
+  await expect(title).toBeVisible();
+  const box = await title.evaluate(element => {
+    const style = getComputedStyle(element);
+    return { height: element.getBoundingClientRect().height, line: parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4,
+      clipped: element.scrollHeight > element.clientHeight };
+  });
+  expect(box.height).toBeLessThanOrEqual(box.line * 2 + 1);
+  expect(box.clipped).toBe(true);
+});
