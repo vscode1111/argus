@@ -213,7 +213,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
     <span className={styles.title}>
       <ProviderIcon providerId={node.providerId} label size={13} className={styles.provider}
         title={(node.activeSelection ?? node.selected)?.model || 'Model unknown'} />
-      <span>{node.title || 'Untitled session'}</span>
+      <span className={styles.titleText} title={node.title || undefined}>{node.title || 'Untitled session'}</span>
     </span>
     <LinkedStatusIcon node={node} />
     <PendingActionIcon node={node} />
