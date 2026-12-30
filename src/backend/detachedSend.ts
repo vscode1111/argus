@@ -21,7 +21,7 @@ import type { SessionState } from './sessionState';
 const hash = (fields: unknown[]) => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 
 function resolveAuthority(store: AgentGraph, company: string, goal: string, key: string, sessionId: string, owner: string, caller?: SessionState, pilot = false) {
-  return store.identitySnapshot((graph, archived) => {
+  return store.identitySnapshot((graph, archived, companySuperSessions) => {
     const scope = graph.scopes.find(s => s.company === company && s.goal === goal);
     const binding = scope?.data?.workers[key];
     const child = graph.nodes.find(n => n.id === sessionId);
@@ -30,7 +30,7 @@ function resolveAuthority(store: AgentGraph, company: string, goal: string, key:
     if (!scope || !binding || binding.sessionId !== sessionId || binding.providerId !== 'codex'
       || !child || child.company !== company || child.goal !== goal || child.providerId !== 'codex'
       || child.role !== binding.role || !['work','review'].includes(child.role) || !sameWorkspace(child.workspace, binding.workspace)
-      || !parent || parent.company !== company || pilot && parent.role !== 'super'
+      || !parent || parent.company !== company || pilot && companySuperSessions.get(company) !== owner
       || caller && (parent.providerId !== caller.selection.providerId || !sameWorkspace(parent.workspace, caller.workspaceDir))
       || archived.has(owner) || archived.has(sessionId as string)
       || !edge?.grantId) throw Error('agent_forbidden');

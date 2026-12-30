@@ -11,6 +11,16 @@ export interface SuperOwner { sessionId: string; generation: string; owner: stri
 // fence legacy hosts and prove the complete prior writer tree is quiescent.
 export type VerifySuperQuiescence = (session: string, previous: Readonly<SuperOwner> | undefined) => boolean;
 
+/** Session-scoped ownership accepts either slot, while a contradictory registration proves neither. */
+export function hasSuperSessionRegistration(db: Database, company: string, id: string): boolean {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_super_registration_ordinary'").get()) {
+    return !!db.prepare('SELECT 1 FROM graph_super_registration WHERE company=? AND sessionId=?').get(company, id);
+  }
+  const rows = db.prepare(`SELECT company FROM graph_super_registration WHERE sessionId=?
+    UNION ALL SELECT company FROM graph_super_registration_ordinary WHERE sessionId=?`).all(id, id) as { company: string }[];
+  return rows.length === 1 && rows[0].company === company;
+}
+
 export class SuperOwnership {
   constructor(private readonly file: string, private readonly verify?: VerifySuperQuiescence) {
     this.db(db => db.exec(`CREATE TABLE IF NOT EXISTS super_session_ownership (
@@ -56,7 +66,7 @@ export class SuperOwnership {
     const id = sessionId(session);
     if (!owner || !company) return undefined;
     return this.transaction(db => {
-      if (!db.prepare('SELECT 1 FROM graph_super_registration WHERE company=? AND sessionId=?').get(company, id)) return undefined;
+      if (!hasSuperSessionRegistration(db, company, id)) return undefined;
       const previous = this.previous(db, id);
       if (previous && this.inventoried(db, id, previous.generation)) return undefined;
       if (!this.verified(id, previous)) return undefined;

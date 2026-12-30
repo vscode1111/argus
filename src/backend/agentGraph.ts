@@ -48,7 +48,7 @@ type ArchivedScopePayload = GraphScope & { coordinatorUnbound?: true };
 const SCOPE_LIMIT = 128;
 const ARCHIVE_ROW_LIMIT = 1024;
 const ARCHIVE_BYTE_LIMIT = 8 * 1024 * 1024;
-const EXPERIMENTAL_GATE_TABLES = ['graph_meta', 'graph_nodes', 'graph_edges', 'graph_scopes', 'graph_scope_archive', 'graph_super_registration'];
+const EXPERIMENTAL_GATE_TABLES = ['graph_meta', 'graph_nodes', 'graph_edges', 'graph_scopes', 'graph_scope_archive', 'graph_super_registration', 'graph_super_registration_ordinary'];
 const EXPERIMENTAL_GATE_DDL = 'CREATE TABLE proof_writer_gate(id INTEGER PRIMARY KEY CHECK(id=1), allowed INTEGER NOT NULL CHECK(allowed IN(0,1)))';
 function experimentalTrigger(table: string, verb: string): string {
   return `CREATE TRIGGER proof_${table}_${verb} BEFORE ${verb} ON ${table} WHEN COALESCE((SELECT allowed FROM proof_writer_gate WHERE id=1),0)<>1 BEGIN SELECT RAISE(ABORT,'proof_writer_fenced'); END`;
@@ -164,10 +164,19 @@ export class AgentGraph {
   private ordinaryRegistrations(db: Database) {
     return db.prepare('SELECT company, sessionId FROM graph_super_registration_ordinary').all() as SuperRegistration[];
   }
-  private projectRegistration(db: Database, graph: StoredGraph, role: 'super' | 'orchestrator'): StoredGraph {
-    const registrations = new Map(this.superRegistrations(db).map(row => [row.company, row.sessionId]));
+  private allSuperRegistrations(db: Database): SuperRegistration[] {
+    return [...this.superRegistrations(db), ...this.ordinaryRegistrations(db)];
+  }
+  private projectRegistration(db: Database, graph: StoredGraph, role: 'super' | 'orchestrator',
+    companySlots = this.superRegistrations(db)): StoredGraph {
+    const companies = new Map(companySlots.map(row => [row.company, row.sessionId]));
+    const ordinary = new Map(this.ordinaryRegistrations(db).map(row => [row.company, row.sessionId]));
     graph.nodes = graph.nodes.map(node => {
-      if (registrations.get(node.company) === node.id && isCompanyCoordinator(graph, node, node.company)) return { ...node, role };
+      const companySlot = companies.get(node.company) === node.id;
+      const ordinarySlot = ordinary.get(node.company) === node.id;
+      if ((companySlot || ordinarySlot) && isCompanyCoordinator(graph, node, node.company)) {
+        return { ...node, role, ...(!companySlot && role === 'super' && { ordinarySuper: true as const }) };
+      }
       return role === 'super' && node.role === 'super' ? { ...node, role: 'other' } : node;
     });
     return graph;
@@ -184,7 +193,7 @@ export class AgentGraph {
       onFailure();
     }
   }
-  private write<T>(run: (graph: StoredGraph, db: Database) => T, beforeCommit?: () => void, afterPersist?: () => void,
+  private write<T>(run: (graph: StoredGraph, db: Database, markChanged: () => void) => T, beforeCommit?: () => void, afterPersist?: () => void,
     wrapRollback?: (error: unknown) => Error, onPublishFailure?: () => void, onCommitted?: (value: T) => void): T {
     let changed = false;
     const value = this.database(db => {
@@ -192,16 +201,19 @@ export class AgentGraph {
       let committing = false;
       try {
         this.experimentalGate(db, true);
-        const graph = this.read(db), before = JSON.stringify(graph); const result = run(graph, db);
+        const graph = this.read(db), before = JSON.stringify(graph);
+        const result = run(graph, db, () => { changed = true; });
         checkGraphLimits(graph);
-        changed = before !== JSON.stringify(graph); beforeCommit?.();
-        if (changed) {
+        const graphChanged = before !== JSON.stringify(graph);
+        changed ||= graphChanged;
+        beforeCommit?.();
+        if (graphChanged) {
           db.exec('DELETE FROM graph_edges; DELETE FROM graph_nodes; DELETE FROM graph_scopes;');
           for (const node of graph.nodes) db.prepare('INSERT INTO graph_nodes VALUES (?,?)').run(node.id, JSON.stringify(node));
           for (const edge of graph.edges) db.prepare('INSERT INTO graph_edges VALUES (?,?,?,?)').run(edge.id, edge.from, edge.to, JSON.stringify(edge));
           for (const scope of graph.scopes) db.prepare('INSERT INTO graph_scopes VALUES (?,?,?)').run(scope.company, scope.goal, JSON.stringify(scope));
-          db.exec('UPDATE graph_meta SET revision=revision+1');
         }
+        if (changed) db.exec('UPDATE graph_meta SET revision=revision+1');
         afterPersist?.();
         this.experimentalGate(db, false);
         committing = true;
@@ -315,24 +327,30 @@ export class AgentGraph {
   putNodes(nodes: unknown[]): void { this.write(graph => this.nodes(graph, nodes)); }
   /**
    * `ordinarySlot`, read inside the write with the candidate's node, sends a candidate that does not hold the company
-   * slot to the ordinary slot, or throws to refuse it. The ordinary slot leaves every node's role as it is: its role
-   * projection belongs to S7.1b.
+   * slot to the ordinary slot, or throws to refuse it. Ordinary registration changes the projected role only.
    */
   registerSuper(company: string, id: string, providerId: string, workspace: string, checkIncumbent?: (id: string | undefined) => void,
     ordinarySlot?: (node: GraphNode | undefined) => boolean): void {
     name(company); id = sessionId(id);
-    this.write((graph, db) => {
+    this.write((graph, db, markChanged) => {
       const node = graph.nodes.find(candidate => candidate.id === id);
-      const companySlot = this.superRegistrations(db).find(row => row.company === company);
+      const companySlots = this.superRegistrations(db), ordinarySlots = this.ordinaryRegistrations(db);
+      const companySlot = companySlots.find(row => row.company === company);
       const ordinary = companySlot?.sessionId !== id && !!ordinarySlot?.(node);
-      const registration = ordinary ? this.ordinaryRegistrations(db).find(row => row.company === company) : companySlot;
+      const registration = ordinary ? ordinarySlots.find(row => row.company === company) : companySlot;
       checkIncumbent?.(registration?.sessionId);
       const registered = registration?.sessionId === id;
+      const otherSlot = (ordinary ? companySlots : ordinarySlots).find(row => row.sessionId === id);
       if (!node || (!registered && !!db.prepare('SELECT 1 FROM graph_transfer_enrollment WHERE sessionId=?').get(id)) ||
+        (otherSlot && (ordinary || otherSlot.company !== company)) ||
         (node.role !== 'orchestrator' && !registered) ||
         !isCompanyCoordinator(graph, node, company) || this.archivedWorkerIds(db).has(id) ||
         node.providerId !== providerId || workspaceIdentity(node.workspace) !== workspaceIdentity(workspace)) {
         throw Error('graph_super_registration_forbidden');
+      }
+      if (!ordinary && otherSlot) {
+        db.prepare('DELETE FROM graph_super_registration_ordinary WHERE company=? AND sessionId=?').run(company, id);
+        markChanged();
       }
       if (registered && (ordinary || node.role === 'super')) return;
       if (!ordinary) {
@@ -343,6 +361,7 @@ export class AgentGraph {
       }
       db.prepare(`INSERT INTO ${ordinary ? 'graph_super_registration_ordinary' : 'graph_super_registration'} VALUES (?, ?)
         ON CONFLICT(company) DO UPDATE SET sessionId=excluded.sessionId`).run(company, id);
+      markChanged();
     });
   }
   /** `pilotGoal` must be given for a caller registered only in the ordinary slot, or that caller launches nothing. */
@@ -412,6 +431,19 @@ export class AgentGraph {
   isCompanySuperRegistered(company: string, id: string): boolean {
     return this.database(db => !!db.prepare('SELECT 1 FROM graph_super_registration WHERE company=? AND sessionId=?')
       .get(company, sessionId(id)), true);
+  }
+  superSessionTarget(id: string): GraphNode | undefined {
+    id = sessionId(id);
+    return this.database(db => {
+      db.exec('BEGIN');
+      try {
+        const matches = this.allSuperRegistrations(db).filter(row => row.sessionId === id);
+        if (matches.length !== 1) return;
+        const graph = this.read(db), node = graph.nodes.find(candidate => candidate.id === id);
+        if (node && !node.userStopped && !this.archivedWorkerIds(db).has(id) &&
+          isCompanyCoordinator(graph, node, matches[0].company)) return node;
+      } finally { db.exec('ROLLBACK'); }
+    }, true);
   }
   superTargets(): Map<string, GraphNode> {
     return this.database(db => {
@@ -523,10 +555,16 @@ export class AgentGraph {
     `).all(target?.company ?? null, target?.company ?? null, target?.goal ?? null) as { id: string }[];
     return new Set(rows.map(row => canonicalSessionId(row.id)));
   }
-  identitySnapshot<T>(resolve: (graph: StoredGraph, archived: ReadonlySet<string>) => T, projectSuper = false): T {
+  identitySnapshot<T>(resolve: (graph: StoredGraph, archived: ReadonlySet<string>, companySuperSessions: ReadonlyMap<string, string>) => T, projectSuper = false): T {
     return this.database(db => {
       db.exec('BEGIN');
-      try { return resolve(this.projectRegistration(db, this.read(db), projectSuper ? 'super' : 'orchestrator'), this.archivedWorkerIds(db)); }
+      try {
+        const registrations = this.superRegistrations(db);
+        const graph = this.projectRegistration(db, this.read(db), projectSuper ? 'super' : 'orchestrator', registrations);
+        const companies = new Map(registrations.filter(row => graph.nodes.some(node =>
+          node.id === row.sessionId && isCompanyCoordinator(graph, node, row.company))).map(row => [row.company, row.sessionId]));
+        return resolve(graph, this.archivedWorkerIds(db), companies);
+      }
       finally { db.exec('ROLLBACK'); }
     }, true);
   }
@@ -537,7 +575,7 @@ export class AgentGraph {
    * provider ownership rows. Ownership without a company is reported, never ignored.
    */
   sessionMembership(session: string): { companies: string[]; archived: boolean; providerOwned: boolean; multipleScopes: boolean;
-    goals: { company: string; goal: string; archived: boolean }[] } {
+    goals: { company: string; goal: string; archived: boolean }[]; ordinaryRegistrationOnly?: true } {
     const target = canonicalSessionId(session);
     const same = (value: unknown) => typeof value === 'string' && canonicalSessionId(value) === target;
     type Members = { orchestratorConfiguration?: { sessionId?: unknown }; coordinatorConfiguration?: { sessionId?: unknown };
@@ -555,6 +593,9 @@ export class AgentGraph {
         const scopes = graph.scopes.filter(scope => owns(scope.data));
         for (const scope of scopes) companies.add(scope.company);
         for (const row of this.superRegistrations(db)) if (same(row.sessionId)) companies.add(row.company);
+        const hasIndependentCompany = companies.size > 0;
+        for (const row of this.ordinaryRegistrations(db)) if (same(row.sessionId)) companies.add(row.company);
+        const ordinaryRegistrationOnly = !hasIndependentCompany && companies.size > 0;
         const archivedScopes = decode<ArchivedScopePayload>(db.prepare('SELECT payload FROM graph_scope_archive').all())
           .filter(scope => owns(scope.data));
         const archived = archivedScopes.length > 0;
@@ -568,7 +609,8 @@ export class AgentGraph {
           ...archivedScopes.map(scope => ({ company: scope.company, goal: scope.goal, archived: true }))];
         const ownership = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='super_session_ownership'").get();
         const providerOwned = !!ownership && !!db.prepare('SELECT 1 FROM super_session_ownership WHERE sessionId=?').get(target);
-        return { companies: [...companies].sort(), archived, providerOwned, multipleScopes: scopes.length > 1, goals };
+        return { companies: [...companies].sort(), archived, providerOwned, multipleScopes: scopes.length > 1, goals,
+          ...(ordinaryRegistrationOnly && { ordinaryRegistrationOnly: true }) };
       } finally { db.exec('ROLLBACK'); }
     }, true);
   }
@@ -587,7 +629,7 @@ export class AgentGraph {
           if (typeof owner === 'string') archivedIds.add(canonicalSessionId(owner));
           for (const binding of Object.values(archived.data?.workers ?? {})) if (binding.sessionId) archivedIds.add(canonicalSessionId(binding.sessionId));
         }
-        const registrations = this.superRegistrations(db).map(row => ({ ...row, sessionId: canonicalSessionId(row.sessionId) }));
+        const registrations = this.allSuperRegistrations(db).map(row => ({ ...row, sessionId: canonicalSessionId(row.sessionId) }));
         return { graph, archivedIds: [...archivedIds].sort(), registrations };
   }
   private moveScope<T>(move: (db: Database, graph: StoredGraph) => T): T {

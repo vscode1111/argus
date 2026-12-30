@@ -38,7 +38,7 @@ export class SuperRuntimeOwnership {
 
   target(state: SessionState): GraphNode | undefined {
     if (!state.sessionId) return;
-    const node = [...this.graph.superTargets().values()].find(target => target.id === state.sessionId);
+    const node = this.graph.superSessionTarget(state.sessionId);
     if (!node && this.graph.isRegisteredSuper(state.sessionId)) throw Error('super_session_not_eligible');
     if (node && (node.providerId !== state.selection.providerId || !sameWorkspace(node.workspace, state.workspaceDir))) throw Error('super_session_identity_mismatch');
     return node;
@@ -95,8 +95,8 @@ export class SuperRuntimeOwnership {
 
   private valid(node: GraphNode, binding: CodexOwnershipBinding): boolean {
     try {
-      const current = this.graph.superTargets().get(node.company);
-      return !this.retiring.has(node.id) && this.legacyFence(node.id) && current?.id === node.id && current.providerId === node.providerId &&
+      const current = this.graph.superSessionTarget(node.id);
+      return !this.retiring.has(node.id) && this.legacyFence(node.id) && current?.company === node.company && current.providerId === node.providerId &&
         sameWorkspace(current.workspace, node.workspace) && this.store.isActive(binding.owner);
     } catch { return false; }
   }

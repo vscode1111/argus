@@ -128,6 +128,56 @@ const pilotBuild = {
   skip: !process.env.HUB_S3A_BUILD_DIR && 'Set HUB_S3A_BUILD_DIR to a verified S3a Hub build',
 };
 
+test('SP-S7.1b detached send refuses an ordinary projected super as pilot parent', async t => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 's71b-detached-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { AgentGraph } = require('../out/backend/agentGraph');
+  const { detachedCommand } = require('../out/backend/detachedSend');
+  const detachedOwner = require('../out/backend/detachedOwner');
+  const hub = require('../out/backend/hubInterlock');
+  const channel = require('../out/backend/channel');
+  const graph = new AgentGraph(path.join(dir, 'graph.sqlite'));
+  const company = 'scub111g', goal = 'stock', key = 'work';
+  const node = (id, role) => ({ id, role, company, goal, providerId: 'codex', workspace: dir, title: role, createdAt: 1, updatedAt: 1 });
+  const pilot = node('codex:pilot-super', 'orchestrator');
+  const ordinary = node('codex:ordinary-super', 'orchestrator');
+  const child = node('codex:stock-worker', 'work');
+  graph.putNodes([pilot, ordinary, child]);
+  graph.registerSuper(company, pilot.id, pilot.providerId, dir);
+  graph.registerSuper(company, ordinary.id, ordinary.providerId, dir, undefined, () => true);
+  graph.updateScope(company, goal, { version: 1,
+    goal: { title: 'Stock', status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
+    reviewCycles: [], workers: { [key]: { sessionId: child.id, role: child.role, providerId: child.providerId, workspace: dir,
+      title: 'Stock worker', profile: 'normal', model: 'inventory-model', effort: 'low', mode: 'edit' } } }, 0);
+  t.mock.method(detachedOwner, 'ownsDetachedStore', file => file === graph.file);
+  graph.link(pilot.id, child.id, 'delegates');
+  graph.link(ordinary.id, child.id, 'delegates');
+  const before = graph.snapshot();
+
+  // Exercise the parent gate with the ordinary role projected even on the pre-S7.1b test build.
+  const identitySnapshot = graph.identitySnapshot.bind(graph);
+  t.mock.method(graph, 'identitySnapshot', (resolve, projectSuper) =>
+    identitySnapshot((snapshot, archived, ...evidence) => {
+      if (projectSuper) snapshot.nodes.find(candidate => candidate.id === ordinary.id).role = 'super';
+      return resolve(snapshot, archived, ...evidence);
+    }, projectSuper));
+  t.mock.method(hub, 'hubInterlockActive', () => true);
+  t.mock.method(hub, 'hubInterlock', () => ({ store: { companyMode: () => ({ mode: 'hub' }) } }));
+  const callers = new Map([pilot, ordinary].map(candidate => [candidate.id,
+    { sessionId: candidate.id, workspaceDir: dir, selection: { providerId: 'codex' } }]));
+  t.mock.method(channel, 'findAgentState', token => callers.get(token));
+  t.mock.method(detachedOwner, 'detachedReceipts', () => ({}));
+  // Stop before the adapter so its own supervisor check cannot mask the graph gate.
+  const adapter = t.mock.method(hub, 'hubPilotService', () => { throw Error('pilot_adapter_entry'); });
+  const send = parent => detachedCommand(graph, { type: 'sendDetached', company, goal, key, sessionId: child.id,
+    agentToken: parent.id, text: 'Check stock' }, () => assert.fail('must not open a native session'), () => false);
+  await assert.rejects(send(ordinary), { message: 'agent_forbidden' });
+  assert.equal(adapter.mock.callCount(), 0);
+  await assert.rejects(send(pilot), { message: 'pilot_adapter_entry' });
+  assert.equal(adapter.mock.callCount(), 1);
+  assert.deepEqual(graph.snapshot(), before);
+});
+
 async function pilotFixture(t, options = {}) {
   const build = path.resolve(process.env.HUB_S3A_BUILD_DIR);
   const out = path.resolve(__dirname, '../out');

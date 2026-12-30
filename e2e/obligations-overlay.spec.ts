@@ -167,6 +167,12 @@ test('company root navigation requires a unique live supervisory root', async ({
   await expect(region.getByRole('button', { name: /Inventory (lead|alternate)/ })).toHaveCount(0);
   await expect(region.getByText('provisional, untrusted', { exact: false })).toHaveCount(0);
   await expect(region).toContainText(task.text);
+  const ordinary = { ...other, title: 'Receiving coordinator', ordinarySuper: true };
+  await update([ordinary], [root.id]);
+  await expect(page.getByRole('table')).toContainText(ordinary.title);
+  await expect(region.getByRole('button', { name: /Receiving coordinator/ })).toHaveCount(0);
+  await update([root], []);
+  await expect(region.getByRole('button', { name: /Inventory lead/ })).toBeVisible();
   await update([], [other.id], [{ id: 'super-edge', from: 'parent', to: root.id, kind: 'delegates' }]);
   await expect(page.getByRole('table')).not.toContainText(other.title);
   await expect(region.getByRole('button', { name: root.title })).toHaveCount(0);

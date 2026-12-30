@@ -139,7 +139,7 @@ export class AgentGraphService {
           }));
           return Object.keys(workers).length ? [{ ...scope, data: { ...scope.data, workers } }] : [];
         });
-        eligibleNodes = eligibleNodes.filter(node => node.company !== 'scub111g' || visible.has(node.id));
+        eligibleNodes = eligibleNodes.filter(node => node.company !== 'scub111g' || visible.has(node.id) || node.ordinarySuper);
       }
     }
     const members = new Set(scopes.flatMap(s => s.data ? [...Object.values(s.data.workers).map(w => w.sessionId), s.data.orchestratorConfiguration?.sessionId] : []).filter((id): id is string => typeof id === 'string'));

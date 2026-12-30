@@ -5,6 +5,152 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const { once } = require('node:events');
 const { setTimeout: pause } = require('node:timers/promises');
+const { DatabaseSync } = require('node:sqlite');
+
+function registrationSlots(t) {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'super-slot-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = path.resolve(process.env.ARGUS_TEST_OUT || path.join(__dirname, '../out'));
+  const load = file => require(path.join(out, 'backend', file));
+  const { AgentGraph } = load('agentGraph');
+  const graph = new AgentGraph(path.join(dir, 'graph.sqlite'));
+  const company = 'inventory';
+  const metadata = { company, providerId: 'codex', role: 'orchestrator', workspace: dir, title: 'Stock', goal: 'stock', createdAt: 1, updatedAt: 1 };
+  const pilot = { ...metadata, id: 'codex:pilot-super' };
+  const ordinary = { ...metadata, id: 'codex:ordinary-super' };
+  graph.putNodes([pilot, ordinary]);
+  graph.registerSuper(company, pilot.id, pilot.providerId, dir);
+  graph.registerSuper(company, ordinary.id, ordinary.providerId, dir, undefined, () => true);
+  function rows(sql) {
+    const db = new DatabaseSync(graph.file, { readOnly: true });
+    try { return db.prepare(sql).all().map(row => ({ ...row })); } finally { db.close(); }
+  }
+  return { dir, company, graph, load, pilot, ordinary, rows };
+}
+
+test('SP-S7.1b each registration can acquire only its session owner row', t => {
+  const { company, graph, load, pilot, ordinary, rows } = registrationSlots(t);
+  const { SuperOwnership } = load('superOwnership');
+  const store = new SuperOwnership(graph.file, (_id, previous) => !previous);
+  assert.equal(store.acquire('another-company', ordinary.id, 'unrelated'), undefined);
+  assert.ok(store.acquire(company, pilot.id, 'pilot-host'));
+  assert.ok(store.acquire(company, ordinary.id, 'ordinary-host'));
+  assert.equal(store.acquire(company, pilot.id, 'ordinary-host'), undefined);
+  assert.equal(store.acquire(company, ordinary.id, 'pilot-host'), undefined);
+  assert.deepEqual(rows('SELECT sessionId,owner FROM super_session_ownership ORDER BY sessionId'), [
+    { sessionId: ordinary.id, owner: 'ordinary-host' }, { sessionId: pilot.id, owner: 'pilot-host' },
+  ]);
+});
+
+test('SP-S7.1b durable ownership and launches stay with each registered session', t => {
+  const { company, graph, load, pilot, ordinary, rows } = registrationSlots(t);
+  const { SuperOwnership } = load('superOwnership');
+  const { acquireInventoriedOwner, reserveDurableLaunch } = load('supervisorDurableEvidence');
+  new SuperOwnership(graph.file);
+  assert.equal(acquireInventoriedOwner(graph.file, 'another-company', ordinary.id, 'unrelated'), undefined);
+  const pilotOwner = acquireInventoriedOwner(graph.file, company, pilot.id, 'pilot-host');
+  const ordinaryOwner = acquireInventoriedOwner(graph.file, company, ordinary.id, 'ordinary-host');
+  assert.ok(pilotOwner);
+  assert.ok(ordinaryOwner);
+  assert.throws(() => reserveDurableLaunch(graph.file, { ...ordinaryOwner, sessionId: pilot.id }, 'cross-slot'), /stale_durable_owner/);
+  reserveDurableLaunch(graph.file, pilotOwner, 'pilot-launch');
+  reserveDurableLaunch(graph.file, ordinaryOwner, 'ordinary-launch');
+  const expected = [{ sessionId: ordinary.id, owner: 'ordinary-host' }, { sessionId: pilot.id, owner: 'pilot-host' }];
+  assert.deepEqual(rows('SELECT sessionId,owner FROM supervisor_durable_inventory ORDER BY sessionId'), expected);
+  assert.deepEqual(rows('SELECT sessionId,owner FROM supervisor_durable_launch ORDER BY sessionId'), expected);
+});
+
+test('SP-S7.1b runtime ownership selects the exact registered session in either slot', t => {
+  const { dir, graph, load, pilot, ordinary, rows } = registrationSlots(t);
+  const { SuperRuntimeOwnership } = load('superRuntimeOwnership');
+  const { createSessionState } = load('sessionState');
+  const authority = new SuperRuntimeOwnership(graph, () => true);
+  const state = createSessionState(dir);
+  state.selection.providerId = 'codex';
+  state.sessionId = pilot.id;
+  assert.equal(authority.target(state)?.id, pilot.id);
+  state.sessionId = ordinary.id;
+  assert.equal(authority.target(state)?.id, ordinary.id);
+  state.workspaceDir = path.join(dir, 'another-workspace');
+  assert.throws(() => authority.target(state), /super_session_identity_mismatch/);
+  state.workspaceDir = dir;
+  state.selection.providerId = 'claude';
+  assert.throws(() => authority.target(state), /super_session_identity_mismatch/);
+  assert.deepEqual(rows('SELECT sessionId FROM super_session_ownership'), []);
+
+  if (process.platform === 'win32') {
+    const previous = process.env.ARGUS_CODEX_SUPERVISOR;
+    process.env.ARGUS_CODEX_SUPERVISOR = process.execPath;
+    t.after(() => {
+      if (previous === undefined) delete process.env.ARGUS_CODEX_SUPERVISOR;
+      else process.env.ARGUS_CODEX_SUPERVISOR = previous;
+    });
+    t.mock.method(cp, 'execFileSync', (file, args) => {
+      assert.equal(file, process.execPath);
+      assert.deepEqual(args, ['--argus-owner-identity-v1']);
+      return process.pid + ':1';
+    });
+    const pilotBinding = authority.acquire(pilot);
+    const ordinaryBinding = authority.acquire(ordinary);
+    assert.equal(pilotBinding?.owner.sessionId, pilot.id);
+    assert.equal(ordinaryBinding?.owner.sessionId, ordinary.id);
+    assert.equal(authority.acquire({ ...ordinary, company: 'another-company' }), undefined);
+    assert.equal(pilotBinding.valid(), true);
+    assert.equal(ordinaryBinding.valid(), true);
+    graph.setUserStopped(pilot.id, true);
+    assert.equal(pilotBinding.valid(), false);
+    assert.equal(ordinaryBinding.valid(), true);
+    assert.deepEqual(rows('SELECT sessionId FROM super_session_ownership ORDER BY sessionId'), [
+      { sessionId: ordinary.id }, { sessionId: pilot.id },
+    ]);
+  }
+});
+
+test('SP-S7.1b company notices keep their company-slot target through Stop and legacy registration', async t => {
+  const { dir, company, graph, load, pilot, ordinary, rows } = registrationSlots(t);
+  const { AgentDelivery } = load('agentDelivery');
+  const { createSessionState } = load('sessionState');
+  const states = new Map([pilot, ordinary].map(node => {
+    const state = createSessionState(dir);
+    state.sessionId = node.id;
+    state.selection.providerId = node.providerId;
+    return [node.id, state];
+  }));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const acquisitions = [], admissions = [];
+  const delivery = new AgentDelivery(graph, {
+    states: () => [...states.values()],
+    acquire: node => {
+      acquisitions.push(node.id);
+      return { state: states.get(node.id), release: () => true };
+    },
+    send: async (state, _input, admission) => {
+      admission.admitted();
+      admissions.push(state.sessionId);
+    },
+  }, {}, true);
+  try {
+    const notice = id => delivery.acceptSuper({ company, batchId: id, items: [{ id }] }, () => 'Stock update');
+    assert.equal(notice('pilot').receipt?.sessionId, pilot.id);
+    await delivery.flush();
+    assert.deepEqual([acquisitions, admissions], [[pilot.id], [pilot.id]]);
+
+    graph.setUserStopped(pilot.id, true);
+    now += 61_000;
+    assert.deepEqual(notice('stopped'), { error: 'no_super_session', status: 404 });
+    assert.deepEqual(rows('SELECT sessionId FROM graph_super_registration'), [{ sessionId: pilot.id }]);
+    assert.deepEqual(rows('SELECT sessionId FROM graph_super_registration_ordinary'), [{ sessionId: ordinary.id }]);
+    assert.deepEqual(rows('SELECT id FROM super_pending'), []);
+    assert.deepEqual(rows("SELECT id FROM super_receipts WHERE id='stopped'"), []);
+    assert.deepEqual([acquisitions, admissions], [[pilot.id], [pilot.id]]);
+
+    graph.registerSuper(company, ordinary.id, ordinary.providerId, dir);
+    assert.equal(notice('legacy').receipt?.sessionId, ordinary.id);
+    await delivery.flush();
+    assert.deepEqual([acquisitions, admissions], [[pilot.id, ordinary.id], [pilot.id, ordinary.id]]);
+  } finally { delivery.dispose(); }
+});
 
 test('runtime reserves registered sessions and routes real adapters through one group', { skip: process.platform !== 'win32', timeout: 30000 }, async t => {
   const base = path.resolve(__dirname, '../tmp'); fs.mkdirSync(base, { recursive: true });

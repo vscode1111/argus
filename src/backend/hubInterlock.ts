@@ -202,7 +202,8 @@ export function graphEvidence(sessionId: string): GraphEvidence {
 }
 export function evidenceFromMembership(membership: ReturnType<import('./agentGraph').AgentGraph['sessionMembership']>): GraphEvidence {
   const [company, ...others] = membership.companies;
-  if (others.length) return { kind: 'ambiguous' };
+  // An orphan ordinary slot records an association, but cannot authorize the unbound local route.
+  if (others.length || membership.ordinaryRegistrationOnly) return { kind: 'ambiguous' };
   if (company) {
     return { kind: 'company', company, ...(membership.multipleScopes && { multipleScopes: true }),
       goals: membership.goals.map(each => ({ ...each })) };
