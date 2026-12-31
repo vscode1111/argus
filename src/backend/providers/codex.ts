@@ -705,7 +705,13 @@ export class CodexSession implements AgentSession {
   // Synchronous, so a local conversation reads the continuation handoff at the same moment as
   // before. A refusal reports a pending continuation as failed.
   private routeThroughInterlock(input: TurnInput, admission?: SendAdmission) {
-    try { return routeHubSend(this.state, input, { admission, active: this.busy, activeTurn: () => this.turnId }); }
+    try {
+      const ordinaryCodexStart = !this.busy && !this.stopping && !this.startPending &&
+        (input.type === undefined || input.type === 'send') && !input._silent && !input._askResume &&
+        !admission?.automatic && !admission?.detached && !admission?.relaySessionId && !admission?.approvalNotice && !admission?.inboxOnly;
+      return routeHubSend(this.state, input, { admission, active: this.busy, activeTurn: () => this.turnId,
+        ordinaryCodexStart });
+    }
     catch (error) { this.failHandoff(this.takeHandoff(), error); throw error; }
   }
   private takeHandoff(): ConfigurationOperation | undefined {

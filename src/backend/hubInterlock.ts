@@ -150,6 +150,8 @@ export function commitHubWrite(gate: HubWriteGate | undefined, kind: HubWriteKin
 export interface HubAdmitOptions {
   admission?: SendAdmission;
   requirePlainEvidence?: boolean;
+  /** An explicit Codex turn start may use current ordinary-goal evidence. */
+  ordinaryCodexStart?: boolean;
   /** The provider has a running turn: the write is an injection into it. */
   active: boolean;
   /** Identity of the running native turn for an injection (Codex turn ID, Claude process). */
@@ -386,31 +388,31 @@ export class HubInterlock {
    * committed owner release: the record is clean plain and its binding is retired, so the session is ordinary again
    * when its goals are live and unbound (the release is the owner's explicit return to local control); an aborted
    * release keeps the managed prior state and stays refused. Anything unreadable, ambiguous or changed is not ordinary.
-   * It is also false unless the pilot company is in hub mode: in frozen the Hub may already hold sessions Argus has not
-   * bound (supervisor decision 2026-12-27, Q1 (b)). The import idle proof (slice A8-a) has landed; whether it allows
-   * relaxing this is the supervisor's revisit. Read-only: it never retries a launch bind or writes an identity, so a
+   * Q1(b) requires hub mode: while frozen, the Hub may stage sessions for import before Argus can see
+   * their bindings. This read-only proof never retries a launch bind or writes an identity, so a
    * memory-only quarantine is refused as is.
    */
   ordinary(sessionId: string): boolean {
+    try { return this.ordinaryProof(sessionId); } catch { return false; }
+  }
+  private ordinaryProof(sessionId: string): boolean {
     const company = this.pilotCompany;
     if (!company) return false;
-    try {
-      const id = canonicalSessionId(sessionId);
-      // Not isHidden: it may retry the bind and write. The snapshot below checks the durable hidden flag.
-      if (this.unboundSessions.has(id)) return false;
-      const membership = this.membershipOf(id);
-      if (membership.companies.length !== 1 || membership.companies[0] !== company || membership.archived || membership.providerOwned
-        || !membership.goals.length || membership.goals.some(each => each.archived || each.company !== company)) return false;
-      const snapshot = this.store.ordinarySnapshot(id, company);
-      // A binding of this session in any company disqualifies it; a team binding counts only in the pilot company.
-      if (!snapshot || snapshot.mode !== 'hub' || snapshot.bindings.some(binding => binding.identityKey === id
-        || binding.company === company && membership.goals.some(each => teamBound([binding], each.goal)))) return false;
-      // A co-member whose binding is still in flight (pending adopt or import) or missing makes the goal bound already.
-      for (const other of snapshot.inFlight) {
-        if (this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal))) return false;
-      }
-      return ordinaryRecord(snapshot.record);
-    } catch { return false; }
+    const id = canonicalSessionId(sessionId);
+    // The snapshot checks the durable hidden flag without retrying a bind.
+    if (this.unboundSessions.has(id)) return false;
+    const membership = this.membershipOf(id);
+    if (membership.companies.length !== 1 || membership.companies[0] !== company || membership.archived || membership.providerOwned
+      || !membership.goals.length || membership.goals.some(each => each.archived || each.company !== company)) return false;
+    const snapshot = this.store.ordinarySnapshot(id, company);
+    // A binding of this session in any company disqualifies it; a team binding counts only in the pilot company.
+    if (!snapshot || snapshot.mode !== 'hub' || snapshot.bindings.some(binding => binding.identityKey === id
+      || binding.company === company && membership.goals.some(each => teamBound([binding], each.goal)))) return false;
+    // A co-member whose binding is still in flight (pending adopt or import) or missing makes the goal bound already.
+    for (const other of snapshot.inFlight) {
+      if (this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal))) return false;
+    }
+    return ordinaryRecord(snapshot.record);
   }
   /** The caller's own managed node, or undefined: what a delegated action needs to prove, read from the identity record. */
   callerNode(sessionId: string): ManagedNode | undefined {
@@ -501,15 +503,27 @@ export class HubInterlock {
    * a launch's first send go through admit(). A refusal throws before any provider effect.
    */
   route(state: SessionState, input: TurnInput, options: HubAdmitOptions): HubRoute {
+    const ordinaryStart = !!options.ordinaryCodexStart && !options.requirePlainEvidence && !!this.pilotCompany
+      && this.principalOf(input, options.admission).principal === 'agent';
     let current: Classified;
-    try { current = this.currentIdentity(state); }
+    try {
+      const id = state.sessionId;
+      if (ordinaryStart && id && !this.launches.has(state) && ordinaryRecord(this.store.identity(id))) {
+        const evidence = this.evidenceOf(id);
+        if (evidence.kind === 'company' && evidence.company === this.pilotCompany && this.ordinaryProof(id)) {
+          return { local: true, veto: () => this.localVeto(state, false, false, 'proven') };
+        }
+      }
+      current = this.currentIdentity(state);
+    }
     catch (error) {
       if (error instanceof HubStartRefused) throw error;
       refuse('hub_identity_unavailable', 'Managed identity uncertain: the identity store or graph is unavailable');
     }
     if (current === 'fresh' || current === 'legacy' || current.state === 'plain') {
       if (current === 'fresh') this.freshStates.add(state);
-      return { local: true, veto: () => this.localVeto(state, options.requirePlainEvidence, current === 'legacy') };
+      return { local: true, veto: () => this.localVeto(state, options.requirePlainEvidence, current === 'legacy',
+        ordinaryStart ? 'candidate' : undefined) };
     }
     const unbound = typeof current === 'object' && this.unboundLocal(state, current, this.principalOf(input, options.admission).principal);
     if (unbound) return { local: true, veto: unbound, unbound: true };
@@ -564,10 +578,10 @@ export class HubInterlock {
     return { sessionId, company, version, member, original };
   }
   /**
-   * The local path's one check at the frame: the conversation must still be plain, legacy or
-   * fresh. The unbound exception uses its own identity and authority proof.
+   * Check current authority at the frame. A fresh worker may have gained its session ID and
+   * graph assignment since routing. The unbound exception uses its own authority proof.
    */
-  private localVeto(state: SessionState, requirePlainEvidence = false, legacy = false): void {
+  private localVeto(state: SessionState, requirePlainEvidence = false, legacy = false, ordinaryStart?: 'candidate' | 'proven'): void {
     if (!state.sessionId) return;
     let record: IdentityRecord | undefined;
     let mode: CompanyMode | undefined;
@@ -576,8 +590,14 @@ export class HubInterlock {
       record = this.store.identity(state.sessionId);
       // SP-A6d: a leftover unknown record passes under legacy like an untouched member (`legacyLeftover`).
       const staleUnknown = legacy && record?.state === 'unknown';
-      const evidence = requirePlainEvidence || staleUnknown || this.pilotCompany && (!record || record.state === 'plain') ? this.evidenceOf(state.sessionId) : undefined;
+      const ordinaryCandidate = ordinaryStart && !this.launches.has(state) && ordinaryRecord(record);
+      const evidence = requirePlainEvidence || staleUnknown || ordinaryCandidate || this.pilotCompany && (!record || record.state === 'plain')
+        ? this.evidenceOf(state.sessionId) : undefined;
       if (evidence?.kind === 'company' && evidence.company === this.pilotCompany) mode = this.store.companyMode(evidence.company).mode;
+      if (ordinaryCandidate && (evidence?.kind === 'ambiguous' || ordinaryStart === 'proven' && mode === undefined)) {
+        throw new HubWriteRefused('hub_identity_changed', false);
+      }
+      if (ordinaryCandidate && mode !== undefined && mode !== 'legacy' && this.ordinaryProof(state.sessionId)) return;
       if (requirePlainEvidence && mode !== 'frozen' && evidence?.kind !== 'none' &&
           !(legacy && evidence?.kind === 'company' && !evidence.multipleScopes && this.companyIsLegacy(evidence))) {
         throw new HubWriteRefused('hub_identity_changed', false);

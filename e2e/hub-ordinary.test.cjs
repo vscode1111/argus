@@ -1,5 +1,5 @@
 // SP-S7 slice 1: goal-exact membership and the pure ordinary() predicate, on a real graph store and a real interlock store.
-// Nothing here is wired into admission yet; later slices call ordinary() from the route and the final veto.
+// SP-S7.2 also checks the ordinary Codex route and its final veto.
 // Every refusal below changes exactly one condition of an otherwise ordinary session and asserts the positive control first.
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -58,6 +58,24 @@ function ordinarySession(id = 'codex:o-1') {
   assert.equal(env.interlock.ordinary(id), true, 'positive control');
   return { ...env, id };
 }
+
+test('SP-S7.2 routes a known ordinary Codex start without changing its identity and rechecks at write', () => {
+  const id = 'codex:ordinary-start';
+  const env = setup({ evidenceOf: session => evidenceFromMembership(env.graph.sessionMembership(session)) });
+  env.join(id, 'ordinary-start');
+  env.join(id, 'another-ordinary-goal');
+  const before = env.store.recordFirst(id, 'unknown', COMPANY);
+  const state = { sessionId: id };
+  const input = { text: 'Count receiving stock', mode: 'plan' };
+  env.interlock.tagPrincipal(input, 'agent');
+  const route = env.interlock.route(state, input, { active: false, ordinaryCodexStart: true });
+  assert.equal(route.local, true);
+  assert.doesNotThrow(() => route.veto());
+  assert.deepEqual(env.store.identity(id), before);
+  env.join(id, PILOT_GOAL);
+  assert.throws(() => route.veto(), { code: 'hub_identity_changed' });
+  assert.deepEqual(env.store.identity(id), before);
+});
 
 test('S7.0 positive: a live member of an unbound goal in the pilot company is ordinary, with exact goals', () => {
   const { graph, id } = ordinarySession();
@@ -322,7 +340,7 @@ test('S7.0 release policy: a committed owner release returns the session to ordi
   assert.equal(env.interlock.ordinary('codex:rel-1'), false, 'the team is still bound by its sibling');
   env.store.setCompanyMode(COMPANY, 'frozen', 4);
   env.store.releasePilotBinding('codex:rel-2', COMPANY);
-  assert.equal(env.interlock.ordinary('codex:rel-1'), false, 'frozen: not ordinary until the import idle proof exists');
+  assert.equal(env.interlock.ordinary('codex:rel-1'), false, 'frozen: the staged-import fence still applies after release');
   env.store.setCompanyMode(COMPANY, 'hub', 5);
   assert.equal(env.interlock.ordinary('codex:rel-1'), true, 'released, goal unbound: ordinary by policy');
   assert.equal(env.interlock.ordinary('codex:rel-2'), true);
