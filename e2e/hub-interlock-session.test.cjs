@@ -1322,6 +1322,131 @@ test('SP-S7.1a a pilot binding for the goal during the Codex app-server start re
   assert.deepEqual([calls.slice(before).map(c => c.method), owner.graph.readScope(pilotCompany, goal).data.workers.late?.sessionId ?? 'none'], [[], 'none']);
 });
 
+// A reserved work child uses the real socket, graph binding and Codex turn/start beforeWrite callback.
+async function s72Worker(t, label, mode) {
+  const owner = await ordinarySuperOnServer(t, label), goal = `${label}-coordination`;
+  owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
+  if (mode === 'frozen') owner.authority.setCompanyMode(pilotCompany, mode, 2);
+  const ws = await panel(label), agentToken = owner.runtime.state.agentToken;
+  const worker = { ...launchWorker('codex'), role: 'work' };
+  const target = { company: pilotCompany, goal, key: 'worker', worker, agentToken };
+  t.after(() => ws.close());
+  return { ...owner, ws, target, goal, mode };
+}
+
+async function s72Link({ ws, target, graph, id }) {
+  const reserved = await request(ws, { ...target, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+  assert.deepEqual([reserved.ok, reserved.sessionId], [true, null], JSON.stringify(reserved));
+  const configured = await request(ws, { type: 'configureSession', agentToken: target.agentToken,
+    providerId: 'codex', ...launchModels.codex }, 'sessionConfigured');
+  assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
+  const linked = await request(ws, { ...target, type: 'linkAgents', child: null, parent: id,
+    expectedRevision: graph.readScope(pilotCompany, target.goal).revision }, 'agentGraph');
+  assert.equal(linked.pending, true, JSON.stringify(linked));
+}
+
+function s72BindTeam({ authority, goal }) {
+  const id = `codex:${randomUUID()}`, transition = `adopt-${randomUUID()}`;
+  authority.recordFirst(id, 'plain');
+  authority.beginTransition(id, 'adopt', transition, pilotCompany);
+  authority.resolveTransition(id, transition, 'commit', { bindingGeneration: 1,
+    node: { role: 'work', nodeKey: 's72-team-worker', team: goal, workspace: dir, parent: 'super' } });
+  assert.ok(authority.companyBindings(pilotCompany).some(binding => binding.team === goal));
+}
+
+function s72Journal(authority) {
+  const db = new (require('node:sqlite').DatabaseSync)(authority.file, { readOnly: true });
+  try { return db.prepare('SELECT count(*) AS n FROM hub_dispatch_journal').get().n; }
+  finally { db.close(); }
+}
+
+async function s72FirstInput(t, launch, changeAtFrame) {
+  const { ws, target, authority, graph, goal, id, mode } = launch;
+  await s72Link(launch);
+  const starts = turnStarts(), asked = admits.length, mark = ws.seen.length;
+  let child, atFrame = false;
+  assert.equal(s72Journal(authority), 0);
+  atCodexFrame = method => {
+    if (method !== 'turn/start') return;
+    assert.equal(atFrame, false, 'one first input at the native frame');
+    atFrame = true;
+    child = runtimes.at(-1);
+    // The provider's thread ID has already arrived and the reservation bound it to this scope.
+    assert.equal(graph.readScope(pilotCompany, goal).data.workers.worker.sessionId, child.state.sessionId);
+    assert.deepEqual(graph.sessionMembership(child.state.sessionId).companies, [pilotCompany]);
+    assert.equal(authority.companyMode(pilotCompany).mode, mode);
+    changeAtFrame?.(child.state.sessionId);
+  };
+  const refusal = () => ws.seen.slice(mark).find(f => f.type === 'error' || f.type === 'providerNotice' && f.error);
+  try {
+    send(ws, { type: 'send', agentToken: target.agentToken, mode: 'plan', text: 'Count the receiving stock' });
+    await until(() => turnStarts() > starts || refusal(), 'worker input or refusal');
+  } finally {
+    atCodexFrame = undefined;
+  }
+  const written = turnStarts() - starts, answer = refusal();
+  assert.equal(atFrame, true, 'the new worker reached the final write check');
+  if (written) {
+    await until(() => child.activeTurnId, 'worker native turn id');
+    if (graph.readScope(pilotCompany, goal)) graph.unlink(id, child.state.sessionId, 'delegates');
+    else child.dispose();
+    if (graph.readScope(pilotCompany, goal)) await complete(child);
+  }
+  return { written, refusal: answer?.code ?? (answer?.text ?? answer?.message)?.match(/hub_[a-z_]+/)?.[0],
+    journal: s72Journal(authority), admits: admits.length - asked };
+}
+
+test('SP-S7.2 a fresh ordinary Codex worker writes once in hub', async t => {
+  const launch = await s72Worker(t, 's72-write-hub', 'hub');
+  assert.deepEqual(await s72FirstInput(t, launch), { written: 1, refusal: undefined, journal: 0, admits: 0 });
+});
+
+test('SP-S7.2 a fresh ordinary Codex worker is refused at the frame in frozen mode', async t => {
+  const launch = await s72Worker(t, 's72-write-frozen', 'frozen');
+  assert.deepEqual(await s72FirstInput(t, launch), { written: 0, refusal: 'hub_company_frozen', journal: 0, admits: 0 });
+});
+
+test('SP-S7.2 a binding added after routing and worker registration blocks the native turn', async t => {
+  const launch = await s72Worker(t, 's72-late-binding', 'hub');
+  assert.deepEqual(await s72FirstInput(t, launch, () => s72BindTeam(launch)),
+    { written: 0, refusal: 'hub_company_frozen', journal: 0, admits: 0 });
+});
+
+test('SP-S7.2 a pilot goal still refuses a fresh Codex worker reservation', async t => {
+  const launch = await s72Worker(t, 's72-pilot', 'hub');
+  s72BindTeam(launch);
+  const starts = turnStarts(), asked = admits.length;
+  const reserved = await request(launch.ws, { ...launch.target, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
+  assert.deepEqual([reserved.error?.code, turnStarts() - starts, s72Journal(launch.authority), admits.length - asked],
+    ['hub_s3b_only', 0, 0, 0]);
+});
+
+test('SP-S7.2 a graph read error at the frame refuses a fresh ordinary Codex worker', async t => {
+  const launch = await s72Worker(t, 's72-unreadable', 'hub');
+  const membership = launch.graph.sessionMembership.bind(launch.graph);
+  let reads = 0;
+  const outcome = await s72FirstInput(t, launch, child => {
+    t.mock.method(launch.graph, 'sessionMembership', key => {
+      if (key === child) { reads++; throw Error('Fixture membership unavailable'); }
+      return membership(key);
+    });
+  });
+  assert.ok(reads > 0, 'the frame tried the unreadable graph');
+  assert.deepEqual(outcome, { written: 0, refusal: 'hub_identity_unavailable', journal: 0, admits: 0 });
+});
+
+test('SP-S7.2 archive-only membership at the frame is not ordinary', async t => {
+  const launch = await s72Worker(t, 's72-archived', 'hub');
+  const { graph, goal } = launch;
+  assert.deepEqual(await s72FirstInput(t, launch, child => {
+    graph.archiveScope(pilotCompany, goal, () => null);
+    t.after(() => graph.unarchiveScope(pilotCompany, goal));
+    const membership = graph.sessionMembership(child);
+    assert.equal(membership.archived, true);
+    assert.ok(membership.goals.length > 0 && membership.goals.every(goal => goal.archived));
+  }), { written: 0, refusal: 'hub_company_frozen', journal: 0, admits: 0 });
+});
+
 // A failed pilot-scope read inside the launch predicate refuses as unavailable with nothing written.
 for (const method of ['companyMode', 'companyBindings']) test(`SP-S7.1a a failed ${method} read inside a task reservation refuses as unavailable`, async t => {
   const { authority, runtime, graph } = await ordinarySuperOnServer(t, `launch-read-${method}`);
