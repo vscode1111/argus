@@ -8,7 +8,7 @@ import type { SuperOwner } from './superOwnership';
 import { withAutomaticMarker } from './automaticMarker';
 import { projectAgentState, agentRetryPending } from './agentGraphLive';
 import { sameWorkspace } from './providers/store';
-import { managedApprovalWakeups } from './managedApproval';
+import { isProtectedApproval, managedApprovalWakeups } from './managedApproval';
 import { randomUUID } from 'crypto';
 import { graphDraining } from './graphDrain';
 import { hubApprovedMode, hubInterlockEnabled, HubStartRefused, HubWriteRefused, markedAsFreeze } from './hubInterlock';
@@ -219,7 +219,10 @@ export class AgentDelivery {
       this.schedule(); return;
     }
     const request = event.request as { id?: string; kind?: string } | undefined;
-    const question = event.type === 'interaction' && request?.id && request.kind === 'question' ? request.id : undefined;
+    // An approval that is not a protected managed approval (a Codex orchestrator's command, or any approval while managed
+    // approvals are off) is owed to the parent like a question: nothing else wakes it, and the child waits on it.
+    const question = event.type === 'interaction' && request?.id && (request.kind === 'question'
+      || request.kind === 'approval' && state.interaction?.id === request.id && !isProtectedApproval(state)) ? request.id : undefined;
     const error = event.type === 'error' || event.type === 'retry_status' && event.timedOut === true;
     const end = event.type === 'done' && event.unwritten !== true && !turn.ended;
     const call = event.call as { outcome?: string; error?: boolean } | undefined;
@@ -498,7 +501,10 @@ export class AgentDelivery {
       };
       if (!valid()) return;
       const child = selected[0].edge.to;
-      const facts = [selected.some(i => i.report.question) && 'question pending', selected.some(i => i.report.error) && 'error',
+      const pendingKind = (report: Report) => report.question && report.source.deref()?.interaction?.id === report.question
+        ? report.source.deref()?.interaction?.kind : report.question && 'question';
+      const facts = [selected.some(i => pendingKind(i.report) === 'question') && 'question pending',
+        selected.some(i => pendingKind(i.report) === 'approval') && 'approval pending', selected.some(i => i.report.error) && 'error',
         selected.some(i => i.report.end) && 'turn ended', selected.some(i => i.report.milestone) && 'tool failure'].filter(Boolean);
       const text = withAutomaticMarker(`${facts.join(', ')}. Details: watch --session ${child}`.slice(0, 1500));
       const message = { text, images: undefined, mode: automaticMode(state) };
@@ -539,8 +545,9 @@ export class AgentDelivery {
       if (operationKey && !admitted) this.keepUnwritten(selected, false);
       if (admitted) {
         const ids = selected.filter(({ edge, report }) => this.generations.get(edge.id) === report.generation).map(i => i.edge.id);
+        // An approval is answered through respond, not as a reply to the parent; it records no reverse question.
         const question = selected.find(i => i.report.question && (!i.report.source.deref()
-          || i.report.source.deref()?.interaction?.id === i.report.question))?.report.question;
+          || i.report.source.deref()?.interaction?.id === i.report.question && i.report.source.deref()?.interaction?.kind !== 'approval'))?.report.question;
         this.store.recordReverse(ids, selected.some(i => i.report.error) ? 'Child error report' : question ? 'Child question report' : 'Child turn report', question);
       }
     } catch (error) {

@@ -211,6 +211,30 @@ test('question notice identifies the source session once', async t => {
   assert.equal(sends[0].text, '🤖 question pending. Details: watch --session child');
 });
 
+test('an unprotected approval (orchestrator command) wakes the parent once and records no reverse question', async t => {
+  const { graph, states, d, sends } = delivery(t);
+  const operation = { kind: 'command', command: 'git status', cwd: 'D:/inventory' };
+  states[1].interaction = { id: 'a8310e06-80ae-4aa1-ba63-a278e14349cd', kind: 'approval', title: 'Approve this operation?', operation };
+  d.observe(states[1], { type: 'interaction', request: states[1].interaction });
+  d.observe(states[1], { type: 'interaction', request: states[1].interaction });
+  await d.flush();
+  assert.deepEqual(sends, [{ id: 'parent', text: '🤖 approval pending. Details: watch --session child' }]);
+  assert.equal(graph.snapshot().edges.find(e => e.to === 'child').reverse?.questionId, undefined, 'an approval is answered through respond');
+  await d.flush(); assert.equal(sends.length, 1, 'the same approval is not announced twice');
+});
+
+test('an approval resolved before delivery is not announced, a question and an approval are named separately', async t => {
+  const { states, d, sends } = delivery(t);
+  states[1].interaction = { id: 'b8310e06-80ae-4aa1-ba63-a278e14349cd', kind: 'approval', title: 'Approve this operation?', operation: { kind: 'command', command: 'dir', cwd: 'D:/inventory' } };
+  d.observe(states[1], { type: 'interaction', request: states[1].interaction });
+  states[1].interaction = null; d.observe(states[1], { type: 'interaction_resolved', id: 'b8310e06-80ae-4aa1-ba63-a278e14349cd' });
+  await d.flush(); assert.equal(sends.length, 0);
+
+  states[1].interaction = { id: 'pick', kind: 'question', title: 'Choose' };
+  d.observe(states[1], { type: 'interaction', request: states[1].interaction });
+  await d.flush(); assert.equal(sends.at(-1).text, '🤖 question pending. Details: watch --session child');
+});
+
 test('S4-I4 independent parallel subscriptions union facts in both edge orders', async t => {
   for (const reverse of [false, true]) {
     const { graph, states, d, sends } = delivery(t); graph.unlink('parent', 'child', 'delegates');
