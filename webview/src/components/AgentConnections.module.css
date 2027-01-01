@@ -44,6 +44,11 @@
 .session[data-status="error"] { --session-accent: var(--error-fg); }
 .session[data-status="needs-input"] { --session-accent: var(--vscode-charts-yellow); }
 .session[data-status="stopped"] { --session-accent: var(--stopped-fg); }
+/* Not running itself, but a descendant is: a lighter green than a running card. Listed after the
+   status accents so it wins over them, and it also covers the unknown status. */
+.session[data-descendant-active] { --session-accent: var(--vscode-charts-green); --session-tint: 14%; background: color-mix(in srgb, var(--session-accent) var(--session-tint), var(--tool-bg)); }
+.session[data-descendant-active]:hover { --session-tint: 22%; }
+.descendantCount { flex-shrink: 0; font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .session:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 .title { display: flex; align-items: flex-start; gap: 6px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .provider { margin-block-start: calc((1lh - 13px) / 2); }
