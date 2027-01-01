@@ -77,6 +77,48 @@ test('SP-S7.2 routes a known ordinary Codex start without changing its identity 
   assert.deepEqual(env.store.identity(id), before);
 });
 
+test('SP-S7.4 refuses to reclassify an ordinary Claude record after its version changes', t => {
+  const id = 'claude:40d101ff-27ad-4cfb-b953-9121878db624';
+  const env = setup({ evidenceOf: session => evidenceFromMembership(env.graph.sessionMembership(session)) });
+  env.join(id, 'receiving-stock');
+  const before = env.store.recordFirst(id, 'unknown', COMPANY);
+  assert.equal(env.interlock.ordinary(id), true);
+
+  const reclassify = env.store.reclassify.bind(env.store);
+  let concurrent;
+  t.mock.method(env.store, 'reclassify', (key, version, state, company) => {
+    // Keep the record eligible so only the version check can reject the stale write.
+    concurrent = reclassify(id, before.version, 'unknown', COMPANY);
+    return reclassify(key, version, state, company);
+  });
+
+  assert.throws(() => env.interlock.classify(id), { message: 'hub_identity_changed' });
+  assert.equal(concurrent.version, before.version + 1);
+  assert.deepEqual(env.store.identity(id), concurrent);
+});
+
+test('SP-S7.4 an aborted import preserves the ordinary Claude record’s company fence', () => {
+  const id = 'claude:a28011d1-97bd-4920-8715-17d13d9b8423';
+  let hasMembership = true;
+  const env = setup({ evidenceOf: session => hasMembership
+    ? evidenceFromMembership(env.graph.sessionMembership(session)) : { kind: 'none' } });
+  env.join(id, 'receiving-stock');
+  const plain = env.interlock.classify(id);
+  assert.deepEqual([plain.state, plain.company], ['plain', COMPANY]);
+
+  env.store.setCompanyMode(COMPANY, 'frozen', 2);
+  const { authority } = env.store.importSnapshot(id, COMPANY);
+  env.store.beginImport(id, 'import-ordinary-claude', COMPANY, plain.version, 'local-idle', authority);
+  const restored = env.store.resolveTransition(id, 'import-ordinary-claude', 'abort');
+  assert.deepEqual([restored.state, restored.company], ['plain', COMPANY]);
+
+  env.store.setCompanyMode(COMPANY, 'hub', 3);
+  hasMembership = false;
+  const current = env.interlock.classify(id);
+  assert.deepEqual([current.state, current.company], ['unknown', COMPANY]);
+  assert.deepEqual(env.interlock.classify(id), current);
+});
+
 test('S7.0 positive: a live member of an unbound goal in the pilot company is ordinary, with exact goals', () => {
   const { graph, id } = ordinarySession();
   assert.deepEqual(graph.sessionMembership(id).goals.map(g => [g.company, g.goal, g.archived]),

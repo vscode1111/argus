@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { performance } from 'perf_hooks';
 import { CONFIG_PATH, readConfigFile, type ArgusConfig } from './config';
-import { canonicalSessionId } from '../shared/sessionId';
+import { canonicalSessionId, isClaudeSessionId } from '../shared/sessionId';
 import type { ProviderProcess } from './processes';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
@@ -257,7 +257,8 @@ type Identity = { kind: 'local'; fresh: boolean; legacy: boolean } | { kind: 'ma
 /** `hostDenied`: the host worker authority is configured and does not admit this socket. */
 export interface ControlClient { ui: boolean; agentToken: unknown; hostDenied?: boolean }
 export type ControlDecision = { allowed: true } | { allowed: false; code: string };
-export type HubRoute = { local: true; veto: () => void; unbound?: true } | { local: false; input: TurnInput; admit: () => Promise<HubWriteGate> };
+export type HubRoute = { local: true; veto: () => void; unbound?: true; frameVeto?: true }
+  | { local: false; input: TurnInput; admit: () => Promise<HubWriteGate> };
 
 export class HubInterlock {
   readonly store: HubInterlockStore;
@@ -349,9 +350,9 @@ export class HubInterlock {
     return evidence.kind === 'company' && this.store.companyMode(evidence.company).mode === 'legacy';
   }
   /**
-   * Plain needs positive evidence: a readable graph with no membership anywhere. A legacy
-   * company keeps the graph rules and gets no record. Anything else is unknown. A cached
-   * plain record yields to later company evidence, and an unknown record that is now
+   * Plain needs positive evidence: no graph membership, or ordinary pilot membership for Claude.
+   * A legacy company keeps the graph rules and gets no record. Anything else is unknown. A cached
+   * plain record yields when its evidence changes, and an unknown record that is now
    * provably plain is reclassified, both generation-checked. After lost state an
    * unrecorded session may have been managed, so it stays unknown until the owner recovers it.
    */
@@ -359,11 +360,15 @@ export class HubInterlock {
     const record = this.store.identity(sessionId);
     if (record?.state === 'pending' || record?.state === 'managed') return record;
     const evidence = this.evidenceOf(sessionId);
+    const claude = isClaudeSessionId(sessionId);
+    const scopedPlainClaude = claude && record?.state === 'plain' && !!record.company && record.company === this.pilotCompany;
     // A pilot identity needs an explicit authority change before losing its company evidence
     // can turn it into an ordinary local session.
-    if (record?.state === 'unknown' && record.company && record.company === this.pilotCompany
+    if ((record?.state === 'unknown' || scopedPlainClaude) && record?.company && record.company === this.pilotCompany
       && (evidence.kind !== 'company' || evidence.company !== record.company)
-      && this.store.companyMode(record.company).mode !== 'legacy') return record;
+      && this.store.companyMode(record.company).mode !== 'legacy') {
+      return scopedPlainClaude ? this.store.reclassify(sessionId, record.version, 'unknown', record.company) : record;
+    }
     // SP-A6d: an unknown record takes the legacy route only when the frame would let it through (`legacyLeftover`);
     // any other stays unknown and is refused at the entry, unmarked, before anything is consumed.
     if (this.companyIsLegacy(evidence) && !record?.hidden
@@ -371,6 +376,17 @@ export class HubInterlock {
     const company = evidence.kind === 'company' ? evidence.company : undefined;
     if (record?.state === 'plain' && !record.hidden && company && company === this.pilotCompany
       && this.store.companyMode(company).mode === 'frozen') return record;
+    if (claude) {
+      if (company && company === this.pilotCompany && (!record?.company || record.company === company)
+        && this.ordinaryProof(sessionId)) {
+        if (!record) return this.store.recordFirst(sessionId, 'plain', company);
+        if (record.state === 'plain' && record.company === company) return record;
+        return this.store.reclassify(sessionId, record.version, 'plain', company);
+      }
+      if (scopedPlainClaude) {
+        return this.store.reclassify(sessionId, record.version, 'unknown', record.company);
+      }
+    }
     const plainEvidence = evidence.kind === 'none' && !this.store.lostState;
     if (!record) return this.store.recordFirst(sessionId, plainEvidence ? 'plain' : 'unknown', company);
     if (record.state === 'plain' && evidence.kind !== 'none') return this.store.reclassify(sessionId, record.version, 'unknown', company);
@@ -515,6 +531,16 @@ export class HubInterlock {
         }
       }
       current = this.currentIdentity(state);
+      if (id && isClaudeSessionId(id) && !this.launches.has(state) && typeof current === 'object'
+        && current.state === 'plain' && current.company && current.company === this.pilotCompany) {
+        if (!options.requirePlainEvidence && ordinaryRecord(current) && this.ordinaryProof(id)) {
+          return { local: true, frameVeto: true, veto: () => this.ordinaryClaudeVeto(state, id) };
+        }
+        if (this.store.companyMode(current.company).mode === 'frozen') {
+          refuse('hub_company_frozen', 'Managed input is frozen');
+        }
+        refuse('hub_identity_unknown', 'Managed identity uncertain');
+      }
     }
     catch (error) {
       if (error instanceof HubStartRefused) throw error;
@@ -576,6 +602,13 @@ export class HubInterlock {
     } catch { return; }
     if (!original || original.version !== version) return;
     return { sessionId, company, version, member, original };
+  }
+  /** The Claude stdin boundary must still see the routed conversation and its ordinary proof. */
+  private ordinaryClaudeVeto(state: SessionState, sessionId: string): void {
+    try {
+      if (state.sessionId === sessionId && !this.launches.has(state) && this.ordinaryProof(sessionId)) return;
+    } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
+    throw new HubWriteRefused('hub_identity_changed', false);
   }
   /**
    * Check current authority at the frame. A fresh worker may have gained its session ID and
