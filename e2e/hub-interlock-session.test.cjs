@@ -47,15 +47,17 @@ const native = providers().find(p => p.descriptor.id === 'codex');
 const previous = { create: native.createSession, validate: native.validate };
 let server, store, interlock, turn = 0, validateGate, startGate, atCodexFrame, resumeGate;
 const admits = [];
+let hubCalls = 0;
 let holding = false, held = [];
 const hubDouble = {
   admit(request) {
+    hubCalls++;
     admits.push(request);
     const reply = { result: 'authorized', operationKey: request.operationKey, windowMs: 30000, bindingGeneration: request.bindingGeneration };
     return holding ? new Promise(resolve => held.push(() => resolve(reply))) : Promise.resolve(reply);
   },
-  decide: () => Promise.reject(new HubUnavailable()),
-  report: async () => {},
+  decide: () => { hubCalls++; return Promise.reject(new HubUnavailable()); },
+  report: async () => { hubCalls++; },
 };
 const holdHub = () => { holding = true; };
 const releaseHub = () => { holding = false; for (const next of held.splice(0)) next(); };
@@ -1322,23 +1324,23 @@ test('SP-S7.1a a pilot binding for the goal during the Codex app-server start re
   assert.deepEqual([calls.slice(before).map(c => c.method), owner.graph.readScope(pilotCompany, goal).data.workers.late?.sessionId ?? 'none'], [[], 'none']);
 });
 
-// A reserved work child uses the real socket, graph binding and Codex turn/start beforeWrite callback.
-async function s72Worker(t, label, mode) {
+// Reserve a work child so the real socket binds its graph assignment when the provider gives it an ID.
+async function delegatedWorker(t, label, mode, providerId = 'codex') {
   const owner = await ordinarySuperOnServer(t, label), goal = `${label}-coordination`;
   owner.graph.updateScope(pilotCompany, goal, scopeData, 0);
   if (mode === 'frozen') owner.authority.setCompanyMode(pilotCompany, mode, 2);
   const ws = await panel(label), agentToken = owner.runtime.state.agentToken;
-  const worker = { ...launchWorker('codex'), role: 'work' };
+  const worker = { ...launchWorker(providerId), role: 'work' };
   const target = { company: pilotCompany, goal, key: 'worker', worker, agentToken };
   t.after(() => ws.close());
   return { ...owner, ws, target, goal, mode };
 }
 
-async function s72Link({ ws, target, graph, id }) {
+async function linkDelegatedWorker({ ws, target, graph, id }) {
   const reserved = await request(ws, { ...target, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
   assert.deepEqual([reserved.ok, reserved.sessionId], [true, null], JSON.stringify(reserved));
   const configured = await request(ws, { type: 'configureSession', agentToken: target.agentToken,
-    providerId: 'codex', ...launchModels.codex }, 'sessionConfigured');
+    providerId: target.worker.providerId, ...launchModels[target.worker.providerId] }, 'sessionConfigured');
   assert.equal(configured.type, 'sessionConfigured', JSON.stringify(configured));
   const linked = await request(ws, { ...target, type: 'linkAgents', child: null, parent: id,
     expectedRevision: graph.readScope(pilotCompany, target.goal).revision }, 'agentGraph');
@@ -1362,7 +1364,7 @@ function s72Journal(authority) {
 
 async function s72FirstInput(t, launch, changeAtFrame) {
   const { ws, target, authority, graph, goal, id, mode } = launch;
-  await s72Link(launch);
+  await linkDelegatedWorker(launch);
   const starts = turnStarts(), asked = admits.length, mark = ws.seen.length;
   let child, atFrame = false;
   assert.equal(s72Journal(authority), 0);
@@ -1397,23 +1399,23 @@ async function s72FirstInput(t, launch, changeAtFrame) {
 }
 
 test('SP-S7.2 a fresh ordinary Codex worker writes once in hub', async t => {
-  const launch = await s72Worker(t, 's72-write-hub', 'hub');
+  const launch = await delegatedWorker(t, 's72-write-hub', 'hub');
   assert.deepEqual(await s72FirstInput(t, launch), { written: 1, refusal: undefined, journal: 0, admits: 0 });
 });
 
 test('SP-S7.2 a fresh ordinary Codex worker is refused at the frame in frozen mode', async t => {
-  const launch = await s72Worker(t, 's72-write-frozen', 'frozen');
+  const launch = await delegatedWorker(t, 's72-write-frozen', 'frozen');
   assert.deepEqual(await s72FirstInput(t, launch), { written: 0, refusal: 'hub_company_frozen', journal: 0, admits: 0 });
 });
 
 test('SP-S7.2 a binding added after routing and worker registration blocks the native turn', async t => {
-  const launch = await s72Worker(t, 's72-late-binding', 'hub');
+  const launch = await delegatedWorker(t, 's72-late-binding', 'hub');
   assert.deepEqual(await s72FirstInput(t, launch, () => s72BindTeam(launch)),
     { written: 0, refusal: 'hub_company_frozen', journal: 0, admits: 0 });
 });
 
 test('SP-S7.2 a pilot goal still refuses a fresh Codex worker reservation', async t => {
-  const launch = await s72Worker(t, 's72-pilot', 'hub');
+  const launch = await delegatedWorker(t, 's72-pilot', 'hub');
   s72BindTeam(launch);
   const starts = turnStarts(), asked = admits.length;
   const reserved = await request(launch.ws, { ...launch.target, type: 'reserveAgentTurn', fresh: true }, 'agentGraph');
@@ -1422,7 +1424,7 @@ test('SP-S7.2 a pilot goal still refuses a fresh Codex worker reservation', asyn
 });
 
 test('SP-S7.2 a graph read error at the frame refuses a fresh ordinary Codex worker', async t => {
-  const launch = await s72Worker(t, 's72-unreadable', 'hub');
+  const launch = await delegatedWorker(t, 's72-unreadable', 'hub');
   const membership = launch.graph.sessionMembership.bind(launch.graph);
   let reads = 0;
   const outcome = await s72FirstInput(t, launch, child => {
@@ -1436,7 +1438,7 @@ test('SP-S7.2 a graph read error at the frame refuses a fresh ordinary Codex wor
 });
 
 test('SP-S7.2 archive-only membership at the frame is not ordinary', async t => {
-  const launch = await s72Worker(t, 's72-archived', 'hub');
+  const launch = await delegatedWorker(t, 's72-archived', 'hub');
   const { graph, goal } = launch;
   assert.deepEqual(await s72FirstInput(t, launch, child => {
     graph.archiveScope(pilotCompany, goal, () => null);
@@ -1445,6 +1447,155 @@ test('SP-S7.2 archive-only membership at the frame is not ordinary', async t => 
     assert.equal(membership.archived, true);
     assert.ok(membership.goals.length > 0 && membership.goals.every(goal => goal.archived));
   }), { written: 0, refusal: 'hub_company_frozen', journal: 0, admits: 0 });
+});
+
+const s74FirstText = 'Check the receiving stock';
+const s74SecondText = 'Compare it with yesterday';
+const s74UserFrame = text => ({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } });
+const s74Emit = (fake, event) => fake.proc.stdout.emit('data', Buffer.from(JSON.stringify(event) + '\n'));
+
+async function s74Claude(t, label, mode = 'hub') {
+  const launch = await delegatedWorker(t, label, mode, 'claude');
+  await linkDelegatedWorker(launch);
+  const { authority, graph, id, target: { agentToken }, ws } = launch;
+  const fake = fakeClaudeSpawn(t), asked = hubCalls;
+  send(ws, { type: 'send', agentToken, mode: 'edit', text: s74FirstText });
+  await until(() => fake.writes.length > 0, 'first Claude stdin frame');
+  assert.deepEqual(fake.writes.map(JSON.parse), [s74UserFrame(s74FirstText)]);
+  s74Emit(fake, { type: 'system', subtype: 'init', session_id: randomUUID() });
+  const registered = await reply(ws, f => f.type === 'agentRegistration', 'first Claude worker registration');
+  assert.equal(registered.ok, true, JSON.stringify(registered));
+  const sessionId = registered.sessionId;
+  const state = listAgentStates().find(entry => entry.sessionId === sessionId && entry.currentProc === fake.proc);
+  assert.ok(state, 'the registered conversation owns the fake native process');
+  const delegated = () => graph.snapshot().edges.some(edge => edge.from === id && edge.to === sessionId && edge.kind === 'delegates');
+  const noHub = () => assert.deepEqual([s72Journal(authority), hubCalls - asked], [0, 0], 'no journal rows or Hub calls');
+  assert.equal(delegated(), true, 'first send established the delegation edge');
+  assert.equal(authority.companyMode(pilotCompany).mode, mode);
+  noHub();
+  t.after(() => {
+    graph.unlink(id, sessionId, 'delegates');
+    if (!state.cliDone) fake.finish();
+  });
+  return { ...launch, agentToken, fake, state, sessionId, delegated, noHub };
+}
+
+async function s74SecondInput({ ws, fake, agentToken, noHub }, owner = false) {
+  const start = fake.writes.length, mark = ws.seen.length;
+  const refusal = () => ws.seen.slice(mark).find(f => f.type === 'error' || f.type === 'providerNotice' && f.error);
+  send(ws, { type: 'send', ...(owner ? {} : { agentToken }), mode: 'edit', text: s74SecondText });
+  await until(() => fake.writes.length > start || refusal(), 'second Claude stdin frame or refusal');
+  const error = refusal();
+  const message = error?.text ?? error?.message;
+  noHub();
+  return { frames: fake.writes.slice(start).map(JSON.parse),
+    refusal: error?.code ?? message?.match(/hub_[a-z_]+/)?.[0] ?? message };
+}
+
+test('SP-S7.4 two delegated Claude sends and a tool answer stay local in hub mode', async t => {
+  const launch = await s74Claude(t, 's74-ordinary-hub');
+  const { ws, fake, state, agentToken, authority, sessionId, delegated, noHub } = launch;
+  const toolId = 's74-aisle', requestId = 's74-aisle-choice';
+  const input = { questions: [{ question: 'Which aisle?', header: 'Aisle', options: [{ label: 'North' }, { label: 'South' }] }] };
+  s74Emit(fake, { type: 'control_request', request_id: requestId,
+    request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', tool_use_id: toolId, input } });
+  await reply(ws, f => f.type === 'interaction' && f.request?.id === toolId, 'Claude question');
+  send(ws, { type: 'toolAnswer', agentToken, id: toolId, answers: { 'Which aisle?': 'North' } });
+  await reply(ws, f => f.type === 'interaction_resolved' && f.id === toolId, 'Claude tool answer');
+  assert.deepEqual(fake.writes.slice(1).map(JSON.parse), [{
+    type: 'control_response', response: { subtype: 'success', request_id: requestId,
+      response: { behavior: 'allow', updatedInput: { ...input, answers: { 'Which aisle?': 'North' } } } },
+  }]);
+  noHub();
+  fake.finish();
+  await until(() => state.cliDone, 'first Claude result');
+  assert.deepEqual(await s74SecondInput(launch), { frames: [s74UserFrame(s74SecondText)], refusal: undefined });
+  assert.equal(delegated(), true, 'delegation remains live across both inputs');
+  const record = authority.identity(sessionId);
+  assert.deepEqual([record?.state, record?.company], ['plain', pilotCompany]);
+});
+
+test('SP-S7.4 an existing clean unknown is upgraded for an active Claude input', async t => {
+  const launch = await s74Claude(t, 's74-upgrade-unknown');
+  const { authority, sessionId, delegated } = launch;
+  const original = authority.identity(sessionId);
+  const unknown = authority.reclassify(sessionId, original.version, 'unknown', pilotCompany);
+  assert.deepEqual(await s74SecondInput(launch), { frames: [s74UserFrame(s74SecondText)], refusal: undefined });
+  const plain = authority.identity(sessionId);
+  assert.deepEqual([plain?.state, plain?.company, plain?.version, delegated()],
+    ['plain', pilotCompany, unknown.version + 1, true]);
+});
+
+test('SP-S7.4 a delegated second Claude input stays refused while frozen', async t => {
+  const launch = await s74Claude(t, 's74-frozen', 'frozen');
+  assert.deepEqual(await s74SecondInput(launch), { frames: [], refusal: 'hub_company_frozen' });
+  assert.equal(launch.delegated(), true);
+});
+
+test('SP-S7.4 a clean unknown with an unchanged delegation cannot upgrade while frozen', async t => {
+  const launch = await s74Claude(t, 's74-frozen-clean-unknown', 'frozen');
+  const { authority, sessionId, delegated } = launch;
+  const original = authority.identity(sessionId);
+  const unknown = authority.reclassify(sessionId, original.version, 'unknown', pilotCompany);
+  assert.deepEqual(await s74SecondInput(launch), { frames: [], refusal: 'Managed identity uncertain' });
+  assert.deepEqual(authority.identity(sessionId), unknown);
+  assert.equal(delegated(), true);
+});
+
+test('SP-S7.4 a team binding added between Claude sends refuses the second input', async t => {
+  const launch = await s74Claude(t, 's74-binding-before-route');
+  launch.fake.finish();
+  await until(() => launch.state.cliDone, 'first Claude result');
+  s72BindTeam(launch);
+  assert.deepEqual(await s74SecondInput(launch), { frames: [], refusal: 'Managed identity uncertain' });
+  assert.equal(launch.delegated(), true);
+});
+
+test('SP-S7.4 a team binding added at the Claude stdin frame refuses the second input', async t => {
+  const launch = await s74Claude(t, 's74-binding-at-frame');
+  const { state, delegated } = launch, sendLog = state.sendLog;
+  let frame = false;
+  t.mock.method(state, 'sendLog', (level, message) => {
+    if (message.startsWith('Mid-turn inject:')) {
+      assert.equal(frame, false, 'one input reached native dispatch');
+      frame = true;
+      s72BindTeam(launch);
+    }
+    sendLog(level, message);
+  });
+  assert.deepEqual(await s74SecondInput(launch), { frames: [], refusal: 'hub_identity_changed' });
+  assert.deepEqual([frame, delegated()], [true, true]);
+});
+
+for (const [name, column, value] of [
+  ['launch ID', 'launch_id', 'launch:s74-previous-launch'],
+  ['hidden flag', 'hidden', 1],
+  ['retained prior state', 'prior_state', 'unknown'],
+  ['prior binding generation', 'binding_generation', 1],
+]) test(`SP-S7.4 a stored unknown with a ${name} stays fenced`, async t => {
+  const launch = await s74Claude(t, `s74-fence-${column.replaceAll('_', '-')}`);
+  const { authority, sessionId, delegated } = launch;
+  const db = new (require('node:sqlite').DatabaseSync)(authority.file);
+  try { db.prepare(`UPDATE hub_identity SET state='unknown', company=?, ${column}=? WHERE key=?`).run(pilotCompany, value, sessionId); }
+  finally { db.close(); }
+  const before = authority.identity(sessionId);
+  assert.equal(before?.state, 'unknown');
+  assert.deepEqual(await s74SecondInput(launch), { frames: [], refusal: 'Managed identity uncertain' });
+  assert.deepEqual(authority.identity(sessionId), before);
+  assert.equal(delegated(), true);
+});
+
+test('SP-S7.4 owner input to a genuinely unknown Claude session stays refused while frozen', async t => {
+  const launch = await s74Claude(t, 's74-frozen-unknown');
+  const { authority, graph, goal, sessionId } = launch;
+  graph.archiveScope(pilotCompany, goal, () => null);
+  t.after(() => graph.unarchiveScope(pilotCompany, goal));
+  assert.equal(graph.sessionMembership(sessionId).archived, true);
+  const record = authority.identity(sessionId);
+  const unknown = authority.reclassify(sessionId, record.version, 'unknown', pilotCompany);
+  authority.setCompanyMode(pilotCompany, 'frozen', 2);
+  assert.deepEqual(await s74SecondInput(launch, true), { frames: [], refusal: 'Managed identity uncertain' });
+  assert.deepEqual(authority.identity(sessionId), unknown);
 });
 
 // A failed pilot-scope read inside the launch predicate refuses as unavailable with nothing written.

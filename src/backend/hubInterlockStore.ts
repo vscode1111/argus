@@ -508,7 +508,7 @@ export class HubInterlockStore {
       if (current.state !== 'plain' && current.state !== 'unknown') throw Error('hub_identity_not_reclassifiable');
       if (state === 'plain' && (current.hidden || current.launchId || current.priorState)) throw Error('hub_identity_owner_resolution_required');
       return this.writeIdentity(db, { key: identityKey, state, hidden: current.hidden,
-        ...(current.launchId && { launchId: current.launchId }), ...(state === 'unknown' && company && { company }) }, current);
+        ...(current.launchId && { launchId: current.launchId }), ...(company && { company }) }, current);
     });
   }
   /**
@@ -661,14 +661,14 @@ export class HubInterlockStore {
    * absence of a company, never the importing company the pending row carries. A row from a build that recorded no prior
    * scope and started from `unknown` cannot say which company it had: it becomes an unscoped `unknown` that keeps the
    * retained fence (`priorState` on a settled record), so neither the unbound owner route nor a reclassification to plain
-   * applies to it. A prior `plain` record never carries a company, so it is restored exactly.
+   * applies to it. Ordinary Claude records may carry their pilot company even when plain.
    */
   private restoreImportPrior(db: Database, current: IdentityRecord): IdentityRecord {
     const recorded = selectImportPrior(db, current.key, current.transitionId!);
     const prior: ImportPrior = recorded ?? (current.priorState === 'unknown' ? { state: 'unknown', fenced: true } : { state: 'plain', fenced: false });
     const launchId = current.launchId && { launchId: current.launchId };
     return this.writeIdentity(db, { key: current.key, state: prior.state, hidden: current.hidden, ...launchId,
-      ...(prior.state === 'unknown' && prior.company && { company: prior.company }),
+      ...(prior.company && { company: prior.company }),
       ...(prior.state === 'unknown' && prior.fenced && { priorState: 'unknown' as const }) }, current);
   }
   private writeBinding(db: Database, identityKey: string, company: string, node: NodeBinding): void {

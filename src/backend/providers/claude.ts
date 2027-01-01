@@ -74,7 +74,7 @@ export function createClaudeSession(state: SessionState, ownership?: CodexOwners
       if (!hubInterlockEnabled()) return sendNow(input, admission);
       const route = routeHubSend(state, input, { admission, active: !!state.currentProc && !state.cliDone, activeTurn: () => state.currentProc });
       if (route.local) {
-        if (route.unbound) return sendNow(input, admission, undefined, route.veto);
+        if (route.unbound || route.frameVeto) return sendNow(input, admission, undefined, route.veto);
         route.veto();
         return sendNow(input, admission);
       }
