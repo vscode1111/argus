@@ -11,7 +11,8 @@ import { hasPendingWorkspaceInput } from './agentPendingInputs';
 import { withAutomaticMarker } from './automaticMarker';
 import { runtime, restoreSelection } from './providers/registry';
 import { sameWorkspace } from './providers/store';
-import { captureHubStop, hubInterlock, hubInterlockActive, hubInterlockEnabled, hubPilotService, HubUnavailable } from './hubInterlock';
+import { captureHubStop, hubInterlock, hubInterlockActive, hubInterlockEnabled, hubPilotService, HubUnavailable, HubWriteRefused } from './hubInterlock';
+import type { OrdinaryDelegation } from './hubInterlock';
 import type { Receipt } from './hubAdapter';
 import type { JournalOwner, JournalRecord, LegacyRecovery, ManagedNode } from './hubInterlockStore';
 import { CodexSession } from './providers/codex';
@@ -73,7 +74,11 @@ export function detachedCommand(store: AgentGraph, msg: Record<string, unknown>,
   reserved: (id: string) => boolean) {
   if (msg.company === 'scub111g' && hubInterlockActive()) {
     try {
-      if (hubInterlock().store.companyMode('scub111g').mode !== 'legacy') return pilotDetached(store, msg, init, reserved);
+      if (hubInterlock().store.companyMode('scub111g').mode !== 'legacy') {
+        // SP-S7.3: chosen from the stored target and the authenticated caller; a failed read refuses, it never falls through.
+        const route = ordinaryRoute(store, msg);
+        return route ? detachedCommandOriginal(store, msg, init, reserved, undefined, route) : pilotDetached(store, msg, init, reserved);
+      }
     } catch { return Promise.reject(Error('hub_identity_unavailable')); }
   }
   if (!hubShadowEnabled() || msg.company !== 'scub111g'
@@ -83,6 +88,42 @@ export function detachedCommand(store: AgentGraph, msg: Record<string, unknown>,
   return shadowedDetached(store, msg, init, reserved);
 }
 let pilotOwner: JournalOwner | undefined;
+
+const PILOT = 'scub111g';
+/** How a detached command in the pilot company runs locally: under a captured ordinary proof, or as a replay of a stored local operation. */
+interface Route { delegation?: OrdinaryDelegation; replay?: true }
+const pilotSlotHolder = (graph: AgentGraph, owner: string) => graph.identitySnapshot((_graph, _archived, supers) => supers.get(PILOT) === owner);
+/** A captured proof with the read that repeats it. */
+interface Ordinary { delegation: OrdinaryDelegation; check(): void }
+const ordinaryOf = (graph: AgentGraph, delegation: OrdinaryDelegation): Ordinary => ({ delegation, check: () => assertOrdinary(graph, delegation) });
+/** The captured proof, read again. A refusal keeps its code; an unreadable store is `hub_identity_unavailable`. */
+function assertOrdinary(graph: AgentGraph, delegation: OrdinaryDelegation): void {
+  try { delegation.check(); } catch (error) { throw Error(error instanceof HubWriteRefused ? error.code : 'hub_identity_unavailable'); }
+  if (pilotSlotHolder(graph, delegation.owner)) throw Error('hub_identity_changed');
+}
+/**
+ * SP-S7.3: the route of a detached command while the pilot company is not in legacy mode. It comes from the stored target and
+ * the authenticated caller, never from the goal or key the request names (those are checked against the stored assignment
+ * afterwards and fail closed). An operation the Hub journal or a Hub receipt already knows stays on the pilot route, whatever
+ * the target is now. Otherwise the route is local for a delegation proved ordinary, or for a replay or lookup of an operation
+ * this ledger stores as its own local receipt: that writes nothing and needs no proof. Unreadable evidence throws.
+ */
+function ordinaryRoute(graph: AgentGraph, msg: Record<string, unknown>): Route | undefined {
+  if (msg.type !== 'sendDetached' && msg.type !== 'getDetachedReceipt' && msg.type !== 'sendWhenIdle') return;
+  const { sessionId, operationId } = msg;
+  const owner = findAgentState(msg.agentToken)?.sessionId;
+  if (typeof sessionId !== 'string' || typeof operationId !== 'string' || !owner || owner === sessionId) return;
+  const receipts = detachedReceipts(graph.file);
+  if (!receipts) return;
+  const { operationKeyOf } = require('./hubAdapter') as typeof import('./hubAdapter');
+  const interlock = hubInterlock();
+  if (interlock.store.journal(operationKeyOf(operationId))) return;
+  const stored = receipts.provenance(operationId);
+  if (stored?.hub) return;
+  const delegation = pilotSlotHolder(graph, owner) ? undefined : interlock.ordinaryDelegation(owner, sessionId);
+  if (delegation) return { delegation };
+  if (stored?.session === sessionId) return { replay: true };
+}
 
 export function preserveRecoveredReceipt(graph: AgentGraph, receipt: Receipt, record: JournalRecord, context: LegacyRecovery): void {
   const receipts = detachedReceipts(graph.file);
@@ -243,7 +284,7 @@ interface DetachedShadowEvidence {
 }
 
 async function detachedCommandOriginal(store: AgentGraph, msg: Record<string, unknown>, init: (s: SessionState) => void, reserved: (id: string) => boolean,
-  shadow?: DetachedShadowEvidence) {
+  shadow?: DetachedShadowEvidence, route?: Route) {
   const receipts = detachedReceipts(store.file);
   if (!receipts) throw Error('detached_owner_unavailable');
   const lookup = msg.type === 'getDetachedReceipt';
@@ -259,15 +300,21 @@ async function detachedCommandOriginal(store: AgentGraph, msg: Record<string, un
   const caller = findAgentState(msg.agentToken);
   if (!caller?.sessionId || caller.sessionId === sessionId) throw Error('agent_forbidden');
   const owner = caller.sessionId;
-  function authority() {
+  function graphAuthority() {
     if (findAgentState(msg.agentToken) !== caller || caller?.sessionId !== owner) throw Error('agent_forbidden');
     return resolveAuthority(store, company, goal, key, sessionId as string, owner, caller);
+  }
+  // A claim, an enqueue and the final write read the proof too; a replay or a lookup reads the receipt only.
+  function authority() {
+    const current = graphAuthority();
+    if (route?.delegation) assertOrdinary(store, route.delegation);
+    return current;
   }
   const selected = authority();
   const { binding, storeId, grant, revision, identity } = selected;
   if (shadow) { shadow.identity = identity; shadow.caller = owner; }
   const readReceipt = (digest?: string) => {
-    if (authority().identity !== identity) throw Error('agent_forbidden');
+    if (graphAuthority().identity !== identity) throw Error('agent_forbidden');
     const receipt = receipts.lookup(operationId as string, identity, digest);
     if (receipt.status === 'admitted' && 'assignmentRevision' in receipt) {
       const live = listAgentStates().find(s => s.sessionId === sessionId && sameWorkspace(s.workspaceDir, binding.workspace));
@@ -293,6 +340,8 @@ async function detachedCommandOriginal(store: AgentGraph, msg: Record<string, un
   if (msg.expectedRevision !== revision || msg.expectedMode !== mode) {
     try { return readReceipt(digest); } catch { throw Error('detached_binding_changed'); }
   }
+  // A replay of a stored local operation: no claim, no queue row, no write.
+  if (route?.replay) return readReceipt(digest);
   if (queued) {
     const live = listAgentStates().find(s => s.sessionId === sessionId && sameWorkspace(s.workspaceDir, binding.workspace));
     let predecessor: string | null | undefined;
@@ -300,8 +349,14 @@ async function detachedCommandOriginal(store: AgentGraph, msg: Record<string, un
       const turn = live.runtime.provenTurnId;
       predecessor = live.runtime.active ? turn && turn.length <= 160 ? turn : undefined : null;
     }
-    receipts.enqueueIdle({ operation: operationId, session: sessionId, owner, company, goal, key, revision,
-      stop: selected.stop, expires: Date.now() + idleQueue!.ttl, text, binding: identity, digest, predecessor }, idleQueue!.limits);
+    const created = receipts.enqueueIdle({ operation: operationId, session: sessionId, owner, company, goal, key, revision,
+      stop: selected.stop, expires: Date.now() + idleQueue!.ttl, text, binding: identity, digest, predecessor,
+      route: route?.delegation ? 'ordinary' : 'legacy', proof: route?.delegation?.proof }, idleQueue!.limits);
+    if (!created && route?.delegation) {
+      // A replay re-arms only the row this very proof enqueued. Any other row is fenced: it needs a fresh operation.
+      const stored = receipts.provenance(operationId);
+      if (stored?.route !== 'ordinary' || stored.proof !== route.delegation.proof) receipts.cancelIdle(operationId);
+    }
     const result = readReceipt(digest);
     if (result.status === 'queued') idleQueue!.arm(operationId, msg.agentToken);
     return result;
@@ -309,7 +364,8 @@ async function detachedCommandOriginal(store: AgentGraph, msg: Record<string, un
   if (!receipts.claim(operationId, sessionId, identity, digest, revision)) return readReceipt(digest);
   if (shadow) shadow.claimed = true;
 
-  await dispatch(receipts, operationId, sessionId, text, mode, caller, init, reserved, selected, authority, undefined, shadow);
+  await dispatch(receipts, operationId, sessionId, text, mode, caller, init, reserved, selected, authority, undefined, shadow,
+    route?.delegation && ordinaryOf(store, route.delegation));
   return readReceipt(digest);
 }
 
@@ -325,7 +381,7 @@ function workerReady(state: SessionState, sessionId: string, binding: Authority[
 
 async function dispatch(receipts: DetachedReceipts, operationId: string, sessionId: string, text: string, mode: 'edit' | 'plan' | 'full-access',
   caller: SessionState, init: Init, reserved: Reserved, selected: Authority, authority: () => Authority, queueStore?: AgentGraph,
-  shadow?: DetachedShadowEvidence) {
+  shadow?: DetachedShadowEvidence, ordinary?: Ordinary) {
   const { binding, revision, identity } = selected;
   const queued = !!queueStore;
   let prepared = true;
@@ -345,6 +401,7 @@ async function dispatch(receipts: DetachedReceipts, operationId: string, session
     const adapter = runtime(state);
     await adapter.send({ text, mode }, {
       inboxOnly: true, nextTurnOnly: true, ...(hubInterlockEnabled() && { operationKey: `detached:${operationId}` }),
+      ...(ordinary && { ordinaryDelegation: ordinary.delegation }),
       yieldToNewInput: queueStore ? () => {
         if (submitted || superseded) return;
         // This fence must succeed before manual input can proceed. The queue
@@ -365,6 +422,8 @@ async function dispatch(receipts: DetachedReceipts, operationId: string, session
             throw Error('detached_binding_changed');
           }
           if (!receipts.available()) throw Error('detached_owner_unavailable');
+          // SP-S7.3: read last, after every callback that could change it. A write that loses the proof stays unwritten.
+          ordinary?.check();
           if (queued) receipts.idleBeforeWrite(operationId);
           submitted = true;
         } catch (error) {
@@ -448,6 +507,25 @@ class IdleQueue {
     return current;
   }
 
+  /**
+   * What a queued row may do now (SP-S7.3). A row enqueued under the ordinary proof dispatches only while a fresh proof equals
+   * the one it stored: a freeze, an adoption or a release that ends in a look-alike state changes the mode generation or a
+   * record version and the row is cancelled; it is never renewed. While the pilot is frozen, or its evidence cannot be read,
+   * the row waits under its own expiry. A row with no recorded route is never armed into a Hub route.
+   */
+  private route(row: IdleRow): 'legacy' | 'hold' | 'cancel' | OrdinaryDelegation {
+    const ordinary = row.route === 'ordinary' && !!row.route_proof;
+    if (row.company !== PILOT || !hubInterlockActive()) return row.route === 'ordinary' ? 'cancel' : 'legacy';
+    try {
+      const interlock = hubInterlock();
+      const { mode } = interlock.store.companyMode(PILOT);
+      if (mode === 'legacy') return row.route === 'ordinary' ? 'cancel' : 'legacy';
+      if (!ordinary || mode !== 'hub') return 'hold';
+      const current = interlock.ordinaryDelegation(row.owner, row.session);
+      return current && current.proof === row.route_proof ? current : 'cancel';
+    } catch { return 'hold'; }
+  }
+
   private drain(): void {
     if (graphDraining()) return;
     try {
@@ -470,10 +548,14 @@ class IdleQueue {
           continue;
         }
         if (row.outcome && row.outcome !== 'success') { ledger.cancelIdle(row.operation); continue; }
+        const route = this.route(row);
+        if (route === 'cancel') { ledger.cancelIdle(row.operation); continue; }
         if (heads.has(row.session)) continue;
         heads.add(row.session);
         // The receipt snapshot saves a slot. Native admission still takes the transactional fence.
         if (row.hasUnresolvedDispatch || row.outcome !== 'success' || this.dispatching.has(row.session) || this.dispatching.size >= 4) continue;
+        // A held row stays queued and blocks its successors: no admission call, no native frame.
+        if (route === 'hold') continue;
         const token = this.armed.get(row.operation);
         const caller = findAgentState(token);
         if (!caller || caller.sessionId !== row.owner) continue;
@@ -488,7 +570,8 @@ class IdleQueue {
             || live.runtime?.active || live.currentProc && !live.cliDone)) continue;
         this.dispatching.add(row.session);
         void duringGraphAdmission(() => dispatch(ledger, row.operation, row.session, row.text, selected.binding.mode ?? 'full-access',
-          caller, this.init, this.reserved, selected, authority, this.store))
+          caller, this.init, this.reserved, selected, authority, this.store, undefined,
+          typeof route === 'object' ? ordinaryOf(this.store, route) : undefined))
           .catch(() => { /* The ledger determines whether another pre-write attempt is safe. */ })
           .finally(() => { this.dispatching.delete(row.session); });
       }

@@ -257,6 +257,8 @@ type Identity = { kind: 'local'; fresh: boolean; legacy: boolean } | { kind: 'ma
 /** `hostDenied`: the host worker authority is configured and does not admit this socket. */
 export interface ControlClient { ui: boolean; agentToken: unknown; hostDenied?: boolean }
 export type ControlDecision = { allowed: true } | { allowed: false; code: string };
+/** SP-S7.3: a captured ordinary proof of one delegation (see `ordinaryDelegation`). `check` throws HubWriteRefused. */
+export interface OrdinaryDelegation { readonly owner: string; readonly target: string; readonly proof: string; check(): void }
 export type HubRoute = { local: true; veto: () => void; unbound?: true; frameVeto?: true }
   | { local: false; input: TurnInput; admit: () => Promise<HubWriteGate> };
 
@@ -411,24 +413,52 @@ export class HubInterlock {
   ordinary(sessionId: string): boolean {
     try { return this.ordinaryProof(sessionId); } catch { return false; }
   }
-  private ordinaryProof(sessionId: string): boolean {
+  private ordinaryProof(sessionId: string): boolean { return this.ordinaryRead(sessionId) !== undefined; }
+  /**
+   * The ordinary proof and what it read: the store, the company's mode generation and the record's version, for a caller
+   * that captures the proof and compares it later (SP-S7.3). `goals` false lets a coordinator without a goal of its own
+   * pass; every other clause is unchanged.
+   */
+  private ordinaryRead(sessionId: string, goals = true): { storeId: string; generation: number; version: number } | undefined {
     const company = this.pilotCompany;
-    if (!company) return false;
+    if (!company) return undefined;
     const id = canonicalSessionId(sessionId);
     // The snapshot checks the durable hidden flag without retrying a bind.
-    if (this.unboundSessions.has(id)) return false;
+    if (this.unboundSessions.has(id)) return undefined;
     const membership = this.membershipOf(id);
     if (membership.companies.length !== 1 || membership.companies[0] !== company || membership.archived || membership.providerOwned
-      || !membership.goals.length || membership.goals.some(each => each.archived || each.company !== company)) return false;
+      || goals && !membership.goals.length || membership.goals.some(each => each.archived || each.company !== company)) return undefined;
     const snapshot = this.store.ordinarySnapshot(id, company);
     // A binding of this session in any company disqualifies it; a team binding counts only in the pilot company.
     if (!snapshot || snapshot.mode !== 'hub' || snapshot.bindings.some(binding => binding.identityKey === id
-      || binding.company === company && membership.goals.some(each => teamBound([binding], each.goal)))) return false;
+      || binding.company === company && membership.goals.some(each => teamBound([binding], each.goal)))) return undefined;
     // A co-member whose binding is still in flight (pending adopt or import) or missing makes the goal bound already.
     for (const other of snapshot.inFlight) {
-      if (this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal))) return false;
+      if (this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal))) return undefined;
     }
-    return ordinaryRecord(snapshot.record);
+    return ordinaryRecord(snapshot.record) ? { storeId: snapshot.storeId, generation: snapshot.generation, version: snapshot.record?.version ?? 0 } : undefined;
+  }
+  /**
+   * SP-S7.3: the proof that a delegation is ordinary work, captured once. The caller and the target are both disjoint from
+   * the pilot (each with the ordinary proof, in hub mode), and the proof names the store, the company's mode generation and
+   * both record versions. `check()` reads it again and refuses on any difference, so a freeze, an adoption or a release that
+   * ends in a look-alike state never renews it. Undefined: not ordinary. An unreadable store throws, so a caller can wait.
+   */
+  ordinaryDelegation(owner: string, target: string): OrdinaryDelegation | undefined {
+    const canonicalOwner = canonicalSessionId(owner), canonicalTarget = canonicalSessionId(target);
+    const read = (): string | undefined => {
+      if (canonicalOwner === canonicalTarget) return undefined;
+      const to = this.ordinaryRead(canonicalTarget), from = this.ordinaryRead(canonicalOwner, false);
+      if (!to || !from || to.storeId !== from.storeId || to.generation !== from.generation) return undefined;
+      return JSON.stringify({ v: 1, store: to.storeId, generation: to.generation, target: to.version, owner: from.version });
+    };
+    const proof = read();
+    if (!proof) return undefined;
+    return { owner: canonicalOwner, target: canonicalTarget, proof, check: () => {
+      let now: string | undefined;
+      try { now = read(); } catch { throw new HubWriteRefused('hub_identity_unavailable', false); }
+      if (now !== proof) throw new HubWriteRefused('hub_identity_changed', false);
+    } };
   }
   /** The caller's own managed node, or undefined: what a delegated action needs to prove, read from the identity record. */
   callerNode(sessionId: string): ManagedNode | undefined {
@@ -519,6 +549,8 @@ export class HubInterlock {
    * a launch's first send go through admit(). A refusal throws before any provider effect.
    */
   route(state: SessionState, input: TurnInput, options: HubAdmitOptions): HubRoute {
+    const delegation = options.admission?.ordinaryDelegation;
+    if (delegation) return this.delegatedRoute(state, input, options, delegation);
     const ordinaryStart = !!options.ordinaryCodexStart && !options.requirePlainEvidence && !!this.pilotCompany
       && this.principalOf(input, options.admission).principal === 'agent';
     let current: Classified;
@@ -558,6 +590,22 @@ export class HubInterlock {
     const tag = this.principals.get(input);
     if (tag) this.principals.set(frozen, tag);
     return { local: false, input: frozen, admit: () => this.admit(state, frozen, options) };
+  }
+  /**
+   * SP-S7.3: a detached send that its own entry proved ordinary. Only the entry's captured proof for this very session
+   * takes this route; it writes no identity record. The proof is read here and again at the frame, and is never renewed.
+   */
+  private delegatedRoute(state: SessionState, input: TurnInput, options: HubAdmitOptions, delegation: OrdinaryDelegation): HubRoute {
+    const id = state.sessionId;
+    if (!this.pilotCompany || !id || options.requirePlainEvidence || !options.admission?.detached || this.launches.has(state)
+      || this.principalOf(input, options.admission).principal !== 'agent' || canonicalSessionId(id) !== delegation.target) {
+      refuse('hub_identity_changed', 'Ownership changed while this input was being admitted; nothing was written');
+    }
+    try { delegation.check(); }
+    catch (error) {
+      refuse(error instanceof HubWriteRefused ? error.code : 'hub_identity_unavailable', 'Managed identity uncertain: the ordinary proof is not current');
+    }
+    return { local: true, veto: () => delegation.check() };
   }
   /**
    * Owner input from the UI, and the reports and notices Argus itself delivers (`system`), to a

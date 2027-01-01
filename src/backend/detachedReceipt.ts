@@ -30,12 +30,16 @@ export interface IdleRequest {
   operation: string; session: string; company: string; goal: string; key: string;
   owner: string; stop: number; expires: number; text: string; revision: number;
   binding: string; digest: string; predecessor: string | null | undefined;
+  /** How the entry routed this row (SP-S7.3): under the pilot's ordinary proof, or as before with no Hub authority. */
+  route: 'legacy' | 'ordinary'; proof?: string;
 }
 type IdleSummaryRow = Pick<IdleRequest, 'operation' | 'session' | 'company' | 'goal' | 'key' | 'owner' | 'stop' | 'expires' | 'revision' | 'binding'>;
 
-export interface IdleRow extends IdleRequest {
+export interface IdleRow extends Omit<IdleRequest, 'route' | 'proof'> {
   parent: string | null;
   outcome: 'success' | 'error' | 'interrupted' | null;
+  /** Null: written before routes were recorded. It never counts as proved under a Hub route. */
+  route: 'legacy' | 'ordinary' | null; route_proof: string | null;
 }
 type PendingIdleRow = IdleRow & { hasUnresolvedDispatch: 0 | 1 };
 const unresolvedDispatchStatus = "status IN ('dispatch-unknown','admitted')";
@@ -109,16 +113,23 @@ export class DetachedReceipts {
 
   enableIdle(): void {
     try {
-      this.database(db => db.exec(`CREATE TABLE IF NOT EXISTS detached_idle (
+      this.database(db => {
+      db.exec(`CREATE TABLE IF NOT EXISTS detached_idle (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, operation TEXT UNIQUE NOT NULL,
         session TEXT NOT NULL, company TEXT NOT NULL, goal TEXT NOT NULL, key TEXT NOT NULL,
         owner TEXT NOT NULL, stop INTEGER NOT NULL, expires INTEGER NOT NULL,
         text TEXT, bytes INTEGER NOT NULL, predecessor TEXT, parent TEXT, evidence TEXT,
         state TEXT NOT NULL CHECK(state IN ('queued','dispatched','cancelled','expired')),
+        route TEXT CHECK(route IN ('legacy','ordinary')), route_proof TEXT,
         CHECK((state='queued')=(text IS NOT NULL))
       );
       CREATE INDEX IF NOT EXISTS detached_idle_native ON detached_send_v1(session,native) WHERE status='terminal';
-      CREATE INDEX IF NOT EXISTS detached_idle_target ON detached_idle(session,seq) WHERE state='queued';`), 'queue');
+      CREATE INDEX IF NOT EXISTS detached_idle_target ON detached_idle(session,seq) WHERE state='queued';`);
+      // A table from an earlier build gets the route columns; its rows keep them null, which is never a proved route.
+      const columns = (db.prepare('PRAGMA table_info(detached_idle)').all() as { name: string }[]).map(column => column.name);
+      if (!columns.includes('route')) db.exec("ALTER TABLE detached_idle ADD COLUMN route TEXT CHECK(route IN ('legacy','ordinary'))");
+      if (!columns.includes('route_proof')) db.exec('ALTER TABLE detached_idle ADD COLUMN route_proof TEXT');
+      }, 'queue');
       this.idleEnabled = true;
     } catch { /* Unavailable A3 schema leaves A4 usable. */ }
   }
@@ -150,10 +161,10 @@ export class DetachedReceipts {
         .get(row.session) as { operation: string } | undefined;
       db.prepare("INSERT INTO detached_send_v1 (operation,session,binding,digest,revision,boot,status) VALUES (?,?,?,?,?,?,'prepared')")
         .run(row.operation, row.session, row.binding, row.digest, row.revision, incarnation);
-      db.prepare(`INSERT INTO detached_idle (operation,session,company,goal,key,owner,stop,expires,text,bytes,predecessor,parent,evidence,state)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'queued')`).run(row.operation, row.session, row.company, row.goal, row.key, row.owner,
+      db.prepare(`INSERT INTO detached_idle (operation,session,company,goal,key,owner,stop,expires,text,bytes,predecessor,parent,evidence,state,route,route_proof)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`).run(row.operation, row.session, row.company, row.goal, row.key, row.owner,
         row.stop, row.expires, row.text, bytes, tail ? null : row.predecessor, tail?.operation ?? null,
-        !tail && !row.predecessor ? 'success' : null);
+        !tail && !row.predecessor ? 'success' : null, row.route, row.route === 'ordinary' ? row.proof ?? null : null);
       return true;
     });
   }
@@ -239,6 +250,22 @@ export class DetachedReceipts {
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     });
+  }
+
+  /**
+   * What the ledger stored for an operation (SP-S7.3): its session and binding, whether the Hub route wrote its receipt,
+   * and for a queued row the route and proof recorded at enqueue. Read only; undefined when the operation is unknown.
+   */
+  provenance(operation: string): { session: string; binding: string; hub: boolean; route?: string | null; proof?: string | null } | undefined {
+    return this.database(db => {
+      const row = db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(operation) as Row | undefined;
+      if (!row) return undefined;
+      const idle = this.idleEnabled
+        ? db.prepare('SELECT route, route_proof FROM detached_idle WHERE operation=?').get(operation) as { route: string | null; route_proof: string | null } | undefined
+        : undefined;
+      return { session: row.session, binding: row.binding, hub: !!row.hub_receipt,
+        ...(idle && { route: idle.route, proof: idle.route_proof }) };
+    }, 'read');
   }
 
   lookup(operation: string, binding: string, digest?: string) {
