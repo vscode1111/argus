@@ -21,10 +21,12 @@ function LinkedStatusIcon({ node }: { node: GraphNode }) {
       </svg> : statusIcon(node)}
   </span>;
 }
-function PendingActionIcon({ node }: { node: GraphNode }) {
+function PendingActionIcon({ node, waitingFor }: { node: GraphNode; waitingFor?: 'owner' | 'parent' }) {
   const icon = useRef<HTMLSpanElement>(null);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const label = node.pendingInteraction?.kind === 'question' ? 'Answer a question' : 'Review an approval';
+  const waitingForOwner = waitingFor === 'owner';
+  const tooltip = waitingForOwner ? 'Waiting for you' : waitingFor === 'parent' ? 'Waiting for the parent' : label;
   useLayoutEffect(() => {
     const button = icon.current?.closest('button'); if (!button) return;
     const show = () => { const rect = icon.current?.getBoundingClientRect(); if (rect) setPosition({ left: Math.max(4, Math.min(rect.left, window.innerWidth - 180)), top: Math.max(4, rect.top - 30) }); };
@@ -36,9 +38,14 @@ function PendingActionIcon({ node }: { node: GraphNode }) {
     return () => { button.removeEventListener('focus', show); button.removeEventListener('blur', blur); button.removeEventListener('mouseenter', show); button.removeEventListener('mouseleave', leave); window.removeEventListener('scroll', reposition, true); window.removeEventListener('resize', reposition); };
   }, [node.pendingInteraction]);
   if (!node.pendingInteraction) return null;
-  return <><span ref={icon} className={styles.pendingAction} role="img" aria-label={label} title={label}>
-    <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" /><path d="M8 4v5m0 2v1" stroke="currentColor" strokeWidth="1.5" /></svg>
-  </span>{position && createPortal(<span className={styles.pendingTooltip} role="tooltip" style={position}>{label}</span>, document.body)}</>;
+  return <><span ref={icon} className={styles.pendingAction} role="img" aria-label={label}
+    aria-description={waitingFor ? tooltip : undefined} title={tooltip} data-owner-waiting={waitingForOwner ? '' : undefined}>
+    {waitingForOwner
+      ? <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4">
+        <circle cx="8" cy="5.25" r="2.3" /><path d="M3.6 12.7a4.4 4.4 0 0 1 8.8 0" strokeLinecap="round" />
+      </svg>
+      : <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" /><path d="M8 4v5m0 2v1" stroke="currentColor" strokeWidth="1.5" /></svg>}
+  </span>{position && createPortal(<span className={styles.pendingTooltip} role="tooltip" style={position}>{tooltip}</span>, document.body)}</>;
 }
 // Most recently active first: the live event clock when this server saw one, else the transcript mtime.
 export function lastActivity(node: GraphNode): number {
@@ -221,6 +228,9 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   if (!sessionId || !visible) return missing ? <section className={styles.panel} aria-label="Linked sessions">{missing}</section> : null;
   const children = new Set(snapshot?.edges.filter(e => e.kind !== 'peer' && e.from === sessionId).map(e => e.to));
   const own = snapshot?.nodes.find(n => n.id === sessionId);
+  // An asynchronous question can keep needs-input visible after its parent turn has ended.
+  const parentQuestionAfterTurn = own?.status === 'needs-input' && own.pendingInteraction?.async && own.turn?.endedAt != null;
+  const waitingFor = own?.status && (!isActive(own) || parentQuestionAfterTurn) ? 'owner' : 'parent';
   if (snapshot && !parents.size && !children.size && own?.role !== 'orchestrator') return null;
   const hasAgents = children.size > 0 || own?.role === 'orchestrator';
   const childNodes = (snapshot?.nodes.filter(node => children.has(node.id)) ?? [])
@@ -251,7 +261,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
       role="img" aria-label={`Subagents, ${belowRunning} of ${below.length} running`} title={`Subagents: ${belowRunning} of ${below.length} running`}>
       🤖 {belowRunning}/{below.length}</span>}
     <LinkedStatusIcon node={node} />
-    <PendingActionIcon node={node} />
+    <PendingActionIcon node={node} waitingFor={waitingFor} />
     <span className={styles.metaRow}>
       {node.lastEventSummary && <LastEventIcon summary={node.lastEventSummary} />}
       {node.turn && <TurnStats turn={node.turn} lastEventAt={node.lastEventAt} />}

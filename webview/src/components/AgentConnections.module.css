@@ -56,6 +56,11 @@
 .status { font-size: 13px; line-height: 1; display: inline-flex; align-items: center; align-self: center; }
 .status svg { width: 14px; height: 14px; display: block; }
 .pendingAction { position: relative; display: inline-flex; align-self: center; color: var(--vscode-charts-yellow); }
+.pendingAction[data-owner-waiting] {
+  color: var(--vscode-charts-orange, #d18616);
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 50%;
+}
 .pendingAction svg { width: 14px; height: 14px; display: block; }
 .pendingTooltip { position: fixed; z-index: 200; padding: 4px 6px; color: var(--vscode-editorHoverWidget-foreground, var(--fg)); background: var(--vscode-editorHoverWidget-background, var(--assistant-bg)); border: 1px solid var(--border); border-radius: 4px; white-space: nowrap; pointer-events: none; }
 .session[data-status="running"] .status { color: var(--vscode-charts-green); }
