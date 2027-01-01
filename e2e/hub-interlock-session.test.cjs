@@ -3801,6 +3801,59 @@ for (const variant of ['without Retry', 'with Retry', 'child error before the ve
   });
 }
 
+test('SP-A6-3 a plain Codex report vetoed at entry keeps its queue and the previous Retry input', async t => {
+  const ws = await panel('plain-report-entry');
+  const runtime = await firstTurn(ws, 'Check receiving records');
+  await complete(runtime);
+  const { state } = runtime;
+  await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+  assert.equal(store.identity(state.sessionId)?.state, 'plain');
+  const previousInput = state.lastMessage;
+  assert.equal(previousInput?.text, 'Check receiving records');
+  const fixture = retryGuardDelivery(t, state, true);
+  const callMark = calls.length, eventMark = ws.seen.length;
+  const starts = () => calls.slice(callMark).filter(call => call.method === 'turn/start');
+
+  const transition = 'plain-report-entry-adoption';
+  const route = interlock.route.bind(interlock);
+  let adopted = false;
+  t.mock.method(interlock, 'route', (target, input, options) => {
+    const routed = route(target, input, options);
+    if (target === state && options.admission?.consumeLocalReport && !adopted) {
+      assert.equal(routed.local, true);
+      assert.equal(routed.unbound, undefined);
+      store.beginTransition(state.sessionId, 'adopt', transition, 'correction-stock');
+      adopted = true;
+    }
+    return routed;
+  });
+
+  fixture.delivery.observe(fixture.child, { type: 'done' });
+  try {
+    await fixture.flush();
+    assert.equal(adopted, true, 'the identity changed after routing');
+    assert.equal(fixture.delivery.stats().reports, 1, 'the unwritten report stays queued');
+    assert.strictEqual(state.lastMessage, previousInput);
+    assert.strictEqual(runtimeOf(state), runtime);
+    assert.equal(runtime.closed, false);
+    assert.deepEqual(calls.slice(callMark), [], 'provider preparation did not start');
+    assert.equal(fixture.graph.snapshot().edges[0].reverse, null);
+    await request(ws, { type: 'getSessionControl' }, 'sessionControl');
+    assert.deepEqual(ws.seen.slice(eventMark).filter(frame =>
+      ['message', 'thinking_start', 'user_inject', 'error', 'done', 'providerNotice'].includes(frame.type)), []);
+  } finally {
+    if (adopted) store.resolveTransition(state.sessionId, transition, 'abort');
+  }
+
+  await fixture.flush();
+  assert.equal(starts().length, 1);
+  assert.match(starts()[0].input.input[0].text, /turn ended/);
+  assert.equal(fixture.graph.snapshot().edges[0].reverse?.summary, 'Child turn report');
+  await complete(runtime);
+  await fixture.flush();
+  assert.deepEqual([starts().length, fixture.delivery.stats().reports], [1, 0], 'the report is delivered once');
+});
+
 // SP-A6 slice A6-1, Q5, as decided in correction 4 (supervisor decision 2026-12-27, Fable round 4 option 1): the pilot
 // orchestrator of a frozen company is refused at entry with `hub_identity_unknown` because the unbound exception declines
 // during the freeze. The interlock marks that refusal (the exception's proof holds; correction 5 drops the mode check), so

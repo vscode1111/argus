@@ -542,6 +542,8 @@ export class CodexSession implements AgentSession {
       if (!route.local) return this.sendThroughInterlock(route.input, admission, route.admit);
       localVeto = route.veto;
       automaticUnbound = !!(route.unbound && admission?.automatic);
+      // A plain automatic report must pass the entry check before touching provider or Retry state.
+      if (!route.unbound && admission?.automatic && admission.consumeLocalReport) localVeto();
     }
     hubGate?.check(hubGate.kind);
     if (!admission?.detached) this.pendingIdleStart?.();
