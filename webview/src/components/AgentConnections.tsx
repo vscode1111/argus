@@ -50,6 +50,29 @@ export function lastActivity(node: GraphNode): number {
 function isActive(node: GraphNode): boolean {
   return node.status === 'running' || node.status === 'needs-input';
 }
+// Every session below `id` through non-peer edges, at any depth. The visited set stops a
+// cycle in a broken graph from looping, and `id` itself never counts as its own descendant.
+export function descendantNodes(snapshot: { nodes: GraphNode[]; edges: { from: string; to: string; kind?: string }[] } | null | undefined, id: string): GraphNode[] {
+  if (!snapshot) return [];
+  const below = new Map<string, string[]>();
+  for (const edge of snapshot.edges) {
+    if (edge.kind === 'peer') continue;
+    const list = below.get(edge.from);
+    if (list) list.push(edge.to); else below.set(edge.from, [edge.to]);
+  }
+  const seen = new Set<string>([id]);
+  const queue = [id];
+  while (queue.length) {
+    for (const next of below.get(queue.shift()!) ?? []) {
+      if (seen.has(next)) continue;
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  seen.delete(id);
+  return snapshot.nodes.filter(node => seen.has(node.id));
+}
+
 export function compareChildren(a: GraphNode, b: GraphNode): number {
   const active = Number(isActive(b)) - Number(isActive(a));
   if (active) return active;
@@ -202,19 +225,31 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
   const hasAgents = children.size > 0 || own?.role === 'orchestrator';
   const childNodes = (snapshot?.nodes.filter(node => children.has(node.id)) ?? [])
     .sort(compareChildren);
-  const runningCount = childNodes.filter(node => node.status === 'running').length;
+  // The header counts the whole subtree, not only direct children, so work running in a
+  // grandchild still shows that someone is busy.
+  const allBelow = descendantNodes(snapshot, sessionId);
+  const runningCount = allBelow.filter(node => node.status === 'running').length;
   const toggle = hasAgents && <button type="button" className={styles.toggle}
-    aria-label={`Agents, ${runningCount} of ${children.size} running`} aria-expanded={expanded} aria-controls={listId}
+    aria-label={`Agents, ${runningCount} of ${allBelow.length} running`} aria-expanded={expanded} aria-controls={listId}
     onClick={() => setOpenFor(expanded ? null : sessionId)}>
     <span aria-hidden="true">{expanded ? '▾' : '▸'} 🤖</span>{' '}
-    <span className={runningCount > 0 ? styles.runningCount : undefined}>{runningCount}/{children.size}</span>
+    <span className={runningCount > 0 ? styles.runningCount : undefined}>{runningCount}/{allBelow.length}</span>
   </button>;
-  const link = (node: GraphNode) => <button type="button" key={node.id} className={styles.session} data-status={node.status ?? 'unknown'} onClick={() => parents.has(node.id) ? goParent(node) : go(node.workspace, node.id)}>
+  const link = (node: GraphNode) => {
+    const below = descendantNodes(snapshot, node.id);
+    const belowRunning = below.filter(n => n.status === 'running').length;
+    // A session that is not running itself but waits on a running descendant gets a light green tint.
+    const waitingOnActive = node.status !== 'running' && belowRunning > 0;
+    return <button type="button" key={node.id} className={styles.session} data-status={node.status ?? 'unknown'}
+      data-descendant-active={waitingOnActive ? '' : undefined} onClick={() => parents.has(node.id) ? goParent(node) : go(node.workspace, node.id)}>
     <span className={styles.title}>
       <ProviderIcon providerId={node.providerId} label size={13} className={styles.provider}
         title={(node.activeSelection ?? node.selected)?.model || 'Model unknown'} />
       <span className={styles.titleText} title={node.title || undefined}>{node.title || 'Untitled session'}</span>
     </span>
+    {below.length > 0 && <span className={`${styles.descendantCount} ${belowRunning > 0 ? styles.runningCount : ''}`}
+      role="img" aria-label={`Subagents, ${belowRunning} of ${below.length} running`} title={`Subagents: ${belowRunning} of ${below.length} running`}>
+      🤖 {belowRunning}/{below.length}</span>}
     <LinkedStatusIcon node={node} />
     <PendingActionIcon node={node} />
     <span className={styles.metaRow}>
@@ -223,6 +258,7 @@ export function AgentConnections({ graph, sessionId, visible, toggleHost, onOpen
       <SessionTotals totals={node.sessionTotals} />
     </span>
   </button>;
+  };
   // Parents are one compact line, so they sit in the header beside the agents toggle instead of
   // taking a row of their own. Details that do not fit one line move to the tooltip.
   const parentChip = (node: GraphNode) => {
