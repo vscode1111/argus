@@ -125,7 +125,7 @@ export class HubAdapter {
   async agentGraph(): Promise<GraphView> {
     if (!this.deps.hub.projection) return this.localGraph();
     let projection: Awaited<ReturnType<HubProjectionApi['projection']>>;
-    try { projection = await this.withTimeout(this.deps.hub.projection()); }
+    try { projection = await this.withTimeout(this.deps.hub.projection(this.deps.company)); }
     catch { throw new AdapterError('hub_unavailable', 'Hub unavailable: the team graph cannot be read'); }
     const worker = (b: ProjectedBinding) => ({ role: b.node.role, providerId: b.selection.providerId, model: b.selection.model,
       effort: b.selection.effort, mode: b.mode, thinking: b.selection.thinking, workspace: b.node.workspace, sessionId: b.sessionId,

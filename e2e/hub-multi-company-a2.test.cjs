@@ -1,0 +1,136 @@
+// MC-A2: the Hub service adapter, shadow and projection take the company from each call, never from one captured value.
+// A connection bound to a company refuses a call naming another before anything is sent; an unbound connection routes by the
+// call and refuses a call that names none. Existing defaults (a call naming no company on a bound connection) are kept, and no
+// company other than scub111g gains a shadow or a Hub scope through this slice.
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const out = path.resolve(process.env.ARGUS_TEST_OUT || path.join(__dirname, '../out'));
+const base = path.resolve(__dirname, '../tmp'); fs.mkdirSync(base, { recursive: true });
+const dir = fs.mkdtempSync(path.join(base, 'hub-mc-a2-'));
+process.env.ARGUS_CONFIG = path.join(dir, 'settings.json');
+process.env.ARGUS_USAGE_POLL = '0';
+process.env.ARGUS_HUB_DATA = path.join(dir, 'hub-data');
+process.env.ARGUS_HUB_SHADOW_DB = path.join(dir, 'shadow.sqlite');
+process.env.ARGUS_HUB_INTERLOCK_DB = path.join(dir, 'interlock.sqlite');
+fs.mkdirSync(process.env.ARGUS_HUB_DATA, { recursive: true });
+fs.writeFileSync(process.env.ARGUS_CONFIG, JSON.stringify({ claudeVpnMode: 'normal' }));
+
+const svc = require(path.join(out, 'backend/hubService'));
+const { HubAdapter } = require(path.join(out, 'backend/hubAdapter'));
+const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
+const { HubUnavailable, hubClientByCompany } = require(path.join(out, 'backend/hubInterlock'));
+const shadowModule = require(path.join(out, 'backend/hubShadow'));
+const after_ = [];
+after(() => { for (const fn of after_) try { fn(); } catch { /* best effort */ } fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+
+// A fake service channel: records every call and answers the shape each method needs.
+function channel() {
+  const calls = [];
+  const client = { call: async (method, args) => {
+    calls.push({ method, args });
+    switch (method) {
+      case 'admit': return { result: 'authorized', operationKey: args.operationKey, windowMs: 1000, bindingGeneration: 1 };
+      case 'report': return { operationKey: args.operationKey, applied: true, version: args.version, state: args.state };
+      case 'lookup': return { operationKey: args.operationKey, state: 'unknown-key' };
+      case 'decide': return { transitionId: args.transitionId, decision: args.decision };
+      case 'shadow.observe': return { recorded: true, would: 'authorize', wouldCode: null, difference: 'none' };
+      default: return { company: args.company, super: null, teams: [], omitted: [] };
+    }
+  } };
+  return { calls, client };
+}
+const admit = (company, key = 'op-1') => ({ operationKey: key, digest: 'd', identityKey: 'codex:w', bindingGeneration: 1, principal: 'owner-ui', kind: 'start', ...(company && { company }) });
+const fact = (company, key = 'op-1') => ({ operationKey: key, state: 'terminal', version: 1, outcome: 'completed', ...(company && { company }) });
+const context = (company, kind = 'import') => ({ company, identityKey: 'codex:w', kind });
+
+test('an unbound connection routes each call by the company the call names', async () => {
+  const { calls, client } = channel(); const hub = svc.serviceHub(client, {});
+  await hub.admit(admit('alpha')); await hub.admit(admit('beta', 'op-2'));
+  await (await hub.prepareAdmission(admit('beta', 'op-3')))();
+  await hub.report(fact('alpha')); await hub.decide('t1', 'commit', 1, context('beta'));
+  await hub.lookup('op-1', 'alpha'); await (await hub.prepareLookup('op-1', 'beta'))();
+  await hub.projection('alpha'); await hub.pilotProjection('beta');
+  await hub.observe({ company: 'alpha', operationKey: 'o', digest: 'd', identityKey: 'i', bindingGeneration: 1, callerKey: 'c', argus: { outcome: 'admitted' } });
+  assert.deepEqual(calls.map(c => [c.method, c.args.company]), [
+    ['admit', 'alpha'], ['admit', 'beta'], ['admit', 'beta'], ['report', 'alpha'], ['decide', 'beta'], ['lookup', 'alpha'], ['lookup', 'beta'],
+    ['team.projection', 'alpha'], ['team.pilot-projection', 'beta'], ['shadow.observe', 'alpha']]);
+});
+
+test('an unbound connection refuses a call that names no company, and sends nothing', async () => {
+  const { calls, client } = channel(); const hub = svc.serviceHub(client, {});
+  assert.deepEqual(await hub.admit(admit()), { result: 'refused', code: 'hub_company_unknown' });
+  assert.deepEqual(await (await hub.prepareAdmission(admit()))(), { result: 'refused', code: 'hub_company_unknown' });
+  for (const run of [() => hub.report(fact()), () => hub.decide('t', 'commit', 1, context(undefined)), () => hub.lookup('op'), () => hub.projection(),
+    () => hub.pilotProjection(), () => hub.observe({ operationKey: 'o', digest: 'd', identityKey: 'i', bindingGeneration: 1, callerKey: 'c', argus: { outcome: 'admitted' } })]) {
+    await assert.rejects(run, error => error.code === 'hub_company_unknown');
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('a bound connection refuses a call naming another company before sending, and keeps the default for a call naming none', async () => {
+  const { calls, client } = channel(); const hub = svc.serviceHub(client, { company: 'alpha' });
+  assert.deepEqual(await hub.admit(admit('beta')), { result: 'refused', code: 'hub_company_mismatch' });
+  assert.deepEqual(await (await hub.prepareAdmission(admit('beta')))(), { result: 'refused', code: 'hub_company_mismatch' });
+  for (const run of [() => hub.report(fact('beta')), () => hub.decide('t', 'commit', 1, context('beta')), () => hub.lookup('op', 'beta'), () => hub.prepareLookup('op', 'beta'),
+    () => hub.projection('beta'), () => hub.pilotProjection('beta'),
+    () => hub.observe({ company: 'beta', operationKey: 'o', digest: 'd', identityKey: 'i', bindingGeneration: 1, callerKey: 'c', argus: { outcome: 'admitted' } })]) {
+    await assert.rejects(run, error => error.code === 'hub_company_mismatch');
+  }
+  assert.equal(calls.length, 0, 'nothing reached the channel');
+  // The live default: a call naming no company is the bound company's.
+  await hub.admit(admit()); await hub.report(fact()); await hub.lookup('op'); await hub.projection(); await hub.pilotProjection();
+  assert.deepEqual(calls.map(c => [c.method, c.args.company]), [['admit', 'alpha'], ['report', 'alpha'], ['lookup', 'alpha'], ['team.projection', 'alpha'], ['team.pilot-projection', 'alpha']]);
+});
+
+test('a decision carries the kind of its own context, and only an import is decided', async () => {
+  const { calls, client } = channel(); const hub = svc.serviceHub(client, {});
+  await hub.decide('t1', 'commit', 2, context('alpha'));
+  assert.equal(calls[0].args.kind, 'import');
+  assert.deepEqual(svc.decideArgs('alpha', 't', 'abort', undefined, context('alpha', 'adopt')).kind, 'adopt', 'the argument builder states the context kind');
+  await assert.rejects(hub.decide('t2', 'commit', 2, context('alpha', 'adopt')), error => error.code === 'hub_request_unsupported');
+  assert.equal(calls.length, 1);
+});
+
+test('the shadow is closed to one company: another gets none, and the default is unchanged', () => {
+  assert.deepEqual([...shadowModule.SHADOW_COMPANIES], ['scub111g']);
+  assert.equal(shadowModule.hubShadow('ccs'), undefined);
+  assert.equal(shadowModule.hubShadow('gmtrade'), undefined);
+  const first = shadowModule.hubShadow();
+  assert.ok(first, 'the default company has its shadow');
+  assert.equal(shadowModule.hubShadow('scub111g'), first, 'the default is the same instance');
+  after_.push(() => first.dispose());
+});
+
+test('the shadow reads the projection of its own company', async () => {
+  const seen = []; const { HubShadowStore } = require(path.join(out, 'backend/hubShadowStore'));
+  const hub = { observe: async () => ({ recorded: true, would: 'authorize', wouldCode: null, difference: 'none' }), report: async () => {},
+    projection: async company => { seen.push(company); return { company, super: null, teams: [], omitted: [] }; } };
+  const shadow = new shadowModule.HubShadow({ company: 'alpha', hub, store: new HubShadowStore(path.join(dir, 'shadow-a.sqlite')), isLegacy: () => true, sweepMs: 1e6 });
+  shadow.observeSend({ operationId: 'op9', company: 'alpha', sessionId: 'codex:work1', callerKey: 'codex:super1', text: 'hi', outcome: 'refused', code: 'target_busy' });
+  await new Promise(resolve => setImmediate(resolve)); await shadow.idle(); shadow.dispose();
+  assert.ok(seen.length >= 1, 'the projection was read');
+  assert.deepEqual([...new Set(seen)], ['alpha']);
+});
+
+test('the adapter reads the projection of its own company', async () => {
+  const seen = []; const store = new HubInterlockStore(path.join(dir, 'adapter.sqlite')); store.setCompanyMode('alpha', 'hub', 1);
+  const hub = { projection: async company => { seen.push(company); return { company, super: null, teams: [], omitted: [] }; } };
+  const adapter = new HubAdapter({ company: 'alpha', store, hub, owner: { pid: process.pid, instance: 'a2' }, resolveCaller: () => undefined, pilotSupervisor: () => undefined,
+    dispatch: async () => ({ nativeTurn: 't' }), stopDecision: async () => ({}), cancel: () => {}, captureStop: () => undefined, interrupt: () => {} });
+  await adapter.agentGraph();
+  assert.deepEqual(seen, ['alpha']);
+});
+
+test('no company outside the Hub scope gets a connection through the routing client', async () => {
+  const opened = [];
+  const { hub, apiFor } = hubClientByCompany(() => ['scub111g'], company => { opened.push(company); return svc.serviceHub(channel().client, { company }); });
+  assert.equal(apiFor('ccs'), undefined);
+  await assert.rejects(hub.admit({ ...admit('ccs'), principal: 'owner-ui' }), HubUnavailable);
+  await assert.rejects(hub.report(fact('ccs')), HubUnavailable);
+  await assert.rejects(hub.decide('t', 'commit', 1, context('ccs')), HubUnavailable);
+  assert.deepEqual(opened, [], 'no connection was opened for a company outside the scope');
+  assert.ok(apiFor('scub111g'));
+});
