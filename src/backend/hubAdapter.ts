@@ -99,7 +99,7 @@ export function receiptOfDisposition(operationId: string, disposition: { state: 
     default: return { ...base, status: 'dispatch-unknown' };
   }
 }
-const operationKeyOf = (operationId: string): string => 'op:' + createHash('sha256').update(`detached:${operationId}`).digest('hex').slice(0, 48);
+export const operationKeyOf = (operationId: string): string => 'op:' + createHash('sha256').update(`detached:${operationId}`).digest('hex').slice(0, 48);
 const hash = (...parts: unknown[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
 export class HubAdapter {

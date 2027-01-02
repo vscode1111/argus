@@ -27,7 +27,7 @@ import { serveAgentScope } from './agentIdentity';
 import { createSuperNotify } from './superNotify';
 import { HOST_WORKER_AUTHORITY_PATH, HOST_WORKER_AUTHORITY_HEADER, loadHostWorkerAuthority } from './hostWorkerAuthority';
 import { TLSSocket } from 'node:tls';
-import { bindDetachedOwner, detachedReceipts } from './detachedOwner';
+import { bindDetachedOwner, detachedHealthOf, detachedReceipts } from './detachedOwner';
 import { acquireGraphRuntimeLease, validProtectedGraphLease } from './graphRuntimeLease';
 import { agentGraphPath, bindAgentGraphPath, agentGraphService } from './agentGraphRequests';
 import { createTransferHttp, validateTransferOperator, type TransferOperatorOptions } from './agentTransferHttp';
@@ -151,9 +151,7 @@ export function startServer(options: StartServerOptions = {}): Promise<ArgusServ
   let transferHttp: ReturnType<typeof createTransferHttp> | undefined;
   let runtimeReady = !transferOptions && !options.detachedOwner;
   let detachedUnavailable = protectedMode ? 'receipt_store_unavailable' : 'exclusive_graph_required';
-  const detachedHealth = () => detachedReceipts(graphLease.canonical)
-    ? { state: 'ready' }
-    : { state: 'unavailable', reason: detachedUnavailable };
+  const detachedHealth = () => detachedHealthOf(detachedReceipts(graphLease.canonical), detachedUnavailable);
   const superNotify = createSuperNotify(nonce, () => graphDelivery?.delivery);
 
   // Serve the built webview directly over HTTP so a plain browser can use Argus at

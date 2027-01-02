@@ -216,11 +216,11 @@ test('personal config seals a fresh graph and a restart needs no detached enviro
   const f = await fixture(t);
   f.settings({ detachedMode: true });
   let child = f.launch();
-  assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready' });
+  assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready', ordinaryQueued: 0 });
   const fingerprint = fs.statSync(f.graph, { bigint: true }).ino;
   await f.stop(child);
   child = f.launch();
-  assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready' });
+  assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready', ordinaryQueued: 0 });
   assert.equal(fs.statSync(f.graph, { bigint: true }).ino, fingerprint);
   await f.stop(child);
   const before = fs.readFileSync(f.graph);
@@ -243,7 +243,7 @@ test('a populated graph reports detached mode unavailable while continuing to se
   db.close();
   f.settings({ detachedMode: true });
   const child = f.launch();
-  assert.deepEqual((await f.health(child.pid)).detached, { state: 'unavailable', reason: 'graph_not_empty' });
+  assert.deepEqual((await f.health(child.pid)).detached, { state: 'unavailable', reason: 'graph_not_empty', ordinaryQueued: 'unknown' });
   const verified = new DatabaseSync(f.graph, { readOnly: true });
   assert.equal(verified.prepare("SELECT 1 FROM sqlite_schema WHERE name='graph_runtime_mode'").get(), undefined);
   assert.equal(verified.prepare('SELECT value FROM populated').get().value, 'preserve');
@@ -1368,7 +1368,7 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
     assert.equal(f.env.ARGUS_HUB_DATA, undefined);
     f.settings({ ...bare, detachedMode: true, hubShadow: true, hubData: data, hubVaultLib: vault });
     child = f.launch({}, entry);
-    assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready' });
+    assert.deepEqual((await f.health(child.pid)).detached, { state: 'ready', ordinaryQueued: 0 });
     assert.equal((await ownerCommand(f, operatorKey, 'resume-graph')).exitCode, 0);
     assert.equal(hub.ledger.orchestration.graphWindow('resume', company, owner).paused, false);
     assert.deepEqual(storedGoals(), []);
@@ -1429,14 +1429,14 @@ test('two sealed cutovers and rollbacks restore the same copied graph and observ
     assert.notEqual(current.pid, firstPid);
     f.adoptedPids.add(current.pid);
     assert.deepEqual(JSON.parse(handover.stdout), { restarted: true, pid: current.pid });
-    assert.deepEqual(current.detached, { state: 'ready' });
+    assert.deepEqual(current.detached, { state: 'ready', ordinaryQueued: 0 });
     assert.deepEqual(current.hubDataDir, { source: 'config', state: 'ready' });
     assert.deepEqual(current.hubVaultLib, { source: 'config', keyLoaded: true });
     assert.equal((await ownerCommand(f, operatorKey, 'drain')).exitCode, 0);
     await stop(current.pid);
     child = f.launch({}, entry);
     const restarted = await f.health(child.pid);
-    assert.deepEqual(restarted.detached, { state: 'ready' });
+    assert.deepEqual(restarted.detached, { state: 'ready', ordinaryQueued: 0 });
     assert.deepEqual(restarted.hubDataDir, { source: 'config', state: 'ready' });
     await until(async () => (await f.health(child.pid)).hubVaultLib?.keyLoaded === true);
     assert.equal((await ownerCommand(f, operatorKey, 'resume-graph')).exitCode, 0);

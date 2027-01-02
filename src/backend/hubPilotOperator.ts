@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { agentGraphPath, agentGraphService } from './agentGraphRequests';
 import { broadcastToAllChannels, listAgentStates } from './channel';
@@ -46,6 +47,17 @@ export function runGraphDrainStatus() {
   } catch {
     return { fenced: graphDraining(), live, approvals, admitting, notifications, ready: false, error: 'graph_family_unreadable' };
   }
+}
+
+/**
+ * True only when the ordinary queue is verified settled: the ledger was read and its queued ordinary rows cancelled, or no
+ * ledger exists beside the graph. A ledger that exists but cannot be read or opened is unknown, never empty.
+ */
+function settleOrdinaryQueue(): boolean {
+  const file = agentGraphPath();
+  const receipts = detachedReceipts(file);
+  if (receipts) { try { receipts.settleOrdinaryIdle(); return true; } catch { return false; } }
+  return !existsSync(file + '.detached.sqlite');
 }
 
 function status(store?: HubInterlockStore) {
@@ -254,6 +266,8 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           // Work may have started during the lookup; the check and the write below run with no await between them.
           if ((live = localWork(states()))) return fail('hub_lost_state_provider_alive', live);
         }
+        // The same precondition as the ordinary exit to legacy; there is no await between it and the write.
+        if (to === 'legacy' && !settleOrdinaryQueue()) return fail('detached_ordinary_queue_unsettled');
         const exit = store.ownerExitLostState(company, quote, quoteDate, to ?? 'frozen');
         return { ok: true, exit, status: status(store) };
       }
@@ -404,6 +418,9 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           if (nodes.some(({ identity }) => !projected.some(binding => binding.sessionId === identity.key
             && binding.bindingGeneration === identity.bindingGeneration))) return fail('hub_binding_changed');
         }
+        // SP-S7.3: a queued ordinary row carries a proof only this build reads. Leaving legacy settles them first, as a single
+        // precondition of the mode write (the company is frozen, so no ordinary row can be enqueued in between).
+        if (action === 'legacy' && !settleOrdinaryQueue()) return fail('detached_ordinary_queue_unsettled');
         store.setCompanyMode(company, action, current.generation + 1, current.transitionId, current.generation);
       }
       return { ok: true, status: status(store) };

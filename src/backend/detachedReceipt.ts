@@ -30,12 +30,19 @@ export interface IdleRequest {
   operation: string; session: string; company: string; goal: string; key: string;
   owner: string; stop: number; expires: number; text: string; revision: number;
   binding: string; digest: string; predecessor: string | null | undefined;
+  /** How the entry routed this row (SP-S7.3): under the pilot's ordinary proof, or as before with no Hub authority. */
+  route: 'legacy' | 'ordinary'; proof?: string;
+  /** The company mode generation the proof was taken under: queued ordinary rows of an earlier generation are settled at enqueue. */
+  generation?: number;
 }
-type IdleSummaryRow = Pick<IdleRequest, 'operation' | 'session' | 'company' | 'goal' | 'key' | 'owner' | 'stop' | 'expires' | 'revision' | 'binding'>;
+type IdleSummaryRow = Pick<IdleRequest, 'operation' | 'session' | 'company' | 'goal' | 'key' | 'owner' | 'stop' | 'expires' | 'revision' | 'binding'>
+  & { route: 'legacy' | 'ordinary' | null; route_proof: string | null };
 
-export interface IdleRow extends IdleRequest {
+export interface IdleRow extends Omit<IdleRequest, 'route' | 'proof'> {
   parent: string | null;
   outcome: 'success' | 'error' | 'interrupted' | null;
+  /** Null: written before routes were recorded. It never counts as proved under a Hub route. */
+  route: 'legacy' | 'ordinary' | null; route_proof: string | null;
 }
 type PendingIdleRow = IdleRow & { hasUnresolvedDispatch: 0 | 1 };
 const unresolvedDispatchStatus = "status IN ('dispatch-unknown','admitted')";
@@ -109,16 +116,23 @@ export class DetachedReceipts {
 
   enableIdle(): void {
     try {
-      this.database(db => db.exec(`CREATE TABLE IF NOT EXISTS detached_idle (
+      this.database(db => {
+      db.exec(`CREATE TABLE IF NOT EXISTS detached_idle (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, operation TEXT UNIQUE NOT NULL,
         session TEXT NOT NULL, company TEXT NOT NULL, goal TEXT NOT NULL, key TEXT NOT NULL,
         owner TEXT NOT NULL, stop INTEGER NOT NULL, expires INTEGER NOT NULL,
         text TEXT, bytes INTEGER NOT NULL, predecessor TEXT, parent TEXT, evidence TEXT,
         state TEXT NOT NULL CHECK(state IN ('queued','dispatched','cancelled','expired')),
+        route TEXT CHECK(route IN ('legacy','ordinary')), route_proof TEXT,
         CHECK((state='queued')=(text IS NOT NULL))
       );
       CREATE INDEX IF NOT EXISTS detached_idle_native ON detached_send_v1(session,native) WHERE status='terminal';
-      CREATE INDEX IF NOT EXISTS detached_idle_target ON detached_idle(session,seq) WHERE state='queued';`), 'queue');
+      CREATE INDEX IF NOT EXISTS detached_idle_target ON detached_idle(session,seq) WHERE state='queued';`);
+      // A table from an earlier build gets the route columns; its rows keep them null, which is never a proved route.
+      const columns = (db.prepare('PRAGMA table_info(detached_idle)').all() as { name: string }[]).map(column => column.name);
+      if (!columns.includes('route')) db.exec("ALTER TABLE detached_idle ADD COLUMN route TEXT CHECK(route IN ('legacy','ordinary'))");
+      if (!columns.includes('route_proof')) db.exec('ALTER TABLE detached_idle ADD COLUMN route_proof TEXT');
+      }, 'queue');
       this.idleEnabled = true;
     } catch { /* Unavailable A3 schema leaves A4 usable. */ }
   }
@@ -139,6 +153,12 @@ export class DetachedReceipts {
       if (db.prepare('SELECT 1 FROM detached_send_v1 WHERE operation=?').get(row.operation)) return false;
       if (row.predecessor === undefined) throw Error('idle_predecessor_unproven');
       this.expireIdleRows(db);
+      // A row whose proof is of an earlier mode generation can never dispatch; a new row must not chain to it, because its
+      // expiry or cancellation would cancel the successor.
+      if (row.route === 'ordinary' && row.generation !== undefined) {
+        db.prepare(`UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE session=? AND state='queued' AND route='ordinary'
+          AND COALESCE(json_extract(route_proof,'$.generation'),-1)<>?`).run(row.session, row.generation);
+      }
       const usage = db.prepare(`SELECT count(*) AS total, coalesce(sum(bytes),0) AS bytes,
         coalesce(sum(session=?),0) AS target, coalesce(sum(CASE WHEN session=? THEN bytes ELSE 0 END),0) AS targetBytes,
         coalesce(sum(company=?),0) AS company, coalesce(sum(CASE WHEN company=? THEN bytes ELSE 0 END),0) AS companyBytes
@@ -150,10 +170,10 @@ export class DetachedReceipts {
         .get(row.session) as { operation: string } | undefined;
       db.prepare("INSERT INTO detached_send_v1 (operation,session,binding,digest,revision,boot,status) VALUES (?,?,?,?,?,?,'prepared')")
         .run(row.operation, row.session, row.binding, row.digest, row.revision, incarnation);
-      db.prepare(`INSERT INTO detached_idle (operation,session,company,goal,key,owner,stop,expires,text,bytes,predecessor,parent,evidence,state)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'queued')`).run(row.operation, row.session, row.company, row.goal, row.key, row.owner,
+      db.prepare(`INSERT INTO detached_idle (operation,session,company,goal,key,owner,stop,expires,text,bytes,predecessor,parent,evidence,state,route,route_proof)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`).run(row.operation, row.session, row.company, row.goal, row.key, row.owner,
         row.stop, row.expires, row.text, bytes, tail ? null : row.predecessor, tail?.operation ?? null,
-        !tail && !row.predecessor ? 'success' : null);
+        !tail && !row.predecessor ? 'success' : null, row.route, row.route === 'ordinary' ? row.proof ?? null : null);
       return true;
     });
   }
@@ -174,16 +194,54 @@ export class DetachedReceipts {
 
   idleSummary(owner: string, company: string, goal: string, key: string): IdleSummaryRow[] {
     return this.database(db => db.prepare(`SELECT q.operation, q.session, q.company, q.goal, q.key, q.owner,
-      q.stop, q.expires, r.revision, r.binding FROM detached_idle q
+      q.stop, q.expires, r.revision, r.binding, q.route, q.route_proof FROM detached_idle q
       JOIN detached_send_v1 r ON r.operation=q.operation
       WHERE q.owner=? AND q.company=? AND (?='' OR q.goal=?) AND (?='' OR q.key=?)
         AND q.state='queued' AND q.expires>? ORDER BY q.seq`)
       .all(owner, company, goal, goal, key, key, Date.now()) as IdleSummaryRow[], 'read');
   }
 
-  cancelIdle(operation: string): void {
+  /**
+   * Cancels a queued row. With `match` (SP-S7.3) the cancellation is one statement conditioned on the receipt the caller verified
+   * and on the route and proof it read, so a row that is not that receipt's own, or changed since, is left untouched.
+   */
+  cancelIdle(operation: string, match?: { session: string; binding: string; digest: string; route: string | null; proof: string | null }): void {
     this.queueTransaction(db => {
-      db.prepare("UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE operation=? AND state='queued'").run(operation);
+      if (!match) {
+        db.prepare("UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE operation=? AND state='queued'").run(operation);
+        return;
+      }
+      db.prepare(`UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE operation=? AND state='queued'
+        AND session=? AND route IS ? AND route_proof IS ?
+        AND EXISTS (SELECT 1 FROM detached_send_v1 r WHERE r.operation=detached_idle.operation AND r.session=? AND r.binding=? AND r.digest=?)`)
+        .run(operation, match.session, match.route, match.proof, match.session, match.binding, match.digest);
+    });
+  }
+
+  /** Queued rows enqueued under an ordinary proof. A build from before routes existed would arm and dispatch them without it. */
+  ordinaryQueued(): number {
+    return this.database(db => this.ordinaryCount(db), 'read');
+  }
+
+  /**
+   * The durable count, read from the table itself and not from whether this handle enabled the queue: a table that cannot
+   * hold an ordinary row (absent, or without route columns) counts 0 in a ledger that could be read; an unreadable ledger throws.
+   */
+  private ordinaryCount(db: ReceiptDatabase): number {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='detached_idle'").get()) return 0;
+    if (!(db.prepare('PRAGMA table_info(detached_idle)').all() as { name: string }[]).some(column => column.name === 'route')) return 0;
+    return Number((db.prepare("SELECT count(*) AS n FROM detached_idle WHERE state='queued' AND route='ordinary'").get() as { n: number }).n);
+  }
+
+  /** Cancels every queued ordinary row, so that no reader of this ledger that ignores the recorded proof can dispatch one. */
+  settleOrdinaryIdle(): number {
+    return this.queueTransaction(db => {
+      if (this.ordinaryCount(db) === 0) return 0;
+      // The receipts of those rows are proven unwritten, so the drain inventory does not count them as open sends; the public
+      // disposition stays the queue's ('cancelled').
+      db.prepare(`UPDATE detached_send_v1 SET status='refused' WHERE status='prepared' AND operation IN
+        (SELECT operation FROM detached_idle WHERE state='queued' AND route='ordinary')`).run();
+      return Number(db.prepare("UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE state='queued' AND route='ordinary'").run().changes);
     });
   }
 
@@ -239,6 +297,22 @@ export class DetachedReceipts {
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     });
+  }
+
+  /**
+   * What the ledger stored for an operation (SP-S7.3): its session and binding, whether the Hub route wrote its receipt,
+   * and for a queued row the route and proof recorded at enqueue. Read only; undefined when the operation is unknown.
+   */
+  provenance(operation: string): { session: string; binding: string; hub: boolean; route?: string | null; proof?: string | null } | undefined {
+    return this.database(db => {
+      const row = db.prepare('SELECT * FROM detached_send_v1 WHERE operation=?').get(operation) as Row | undefined;
+      if (!row) return undefined;
+      const idle = this.idleEnabled
+        ? db.prepare('SELECT route, route_proof FROM detached_idle WHERE operation=?').get(operation) as { route: string | null; route_proof: string | null } | undefined
+        : undefined;
+      return { session: row.session, binding: row.binding, hub: !!row.hub_receipt,
+        ...(idle && { route: idle.route, proof: idle.route_proof }) };
+    }, 'read');
   }
 
   lookup(operation: string, binding: string, digest?: string) {

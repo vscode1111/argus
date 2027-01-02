@@ -2,6 +2,7 @@ import type { ProviderDescriptor, ProviderModel, ProviderSelection, ProviderInte
 import type { ReplayMessage, SessionSummary } from '../sessions';
 import type { AccountInfo, RateLimitInfo } from '../accountUsage';
 import type { SessionState } from '../sessionState';
+import type { OrdinaryDelegation } from '../hubInterlock';
 
 export interface TurnInput {
   expectedInteractionId?: string;
@@ -27,6 +28,8 @@ export interface SendAdmission {
   consumeLocalReport?(): void;
   /** Interlock only: the producer's stable ID for this request; every retry of it names the same operation. */
   operationKey?: string;
+  /** Interlock only (SP-S7.3): a detached send that its entry proved ordinary; the route re-reads this proof, never widens it. */
+  ordinaryDelegation?: OrdinaryDelegation;
 }
 export class AdmissionCancelled extends Error { constructor() { super('Automatic input is no longer current'); } }
 /** A runtime Stop ended the start before its write (SP-A6 A6-2); a validator's AdmissionCancelled is not one. */

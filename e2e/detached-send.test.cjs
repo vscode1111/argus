@@ -3832,6 +3832,58 @@ test('SP-S6 an existing ordinary goal queue remains readable during the company 
   assert.deepEqual(visible.entries?.map(entry => entry.operationId), [operation.operationId]);
 });
 
+// SP-S7.3: the real Codex provider, the real interlock and the real ledger; one ordinary goal, a bound pilot goal, hub mode.
+function pilotHubMode(server) {
+  const { HubInterlockStore } = require('../out/backend/hubInterlockStore');
+  const store = new HubInterlockStore(path.join(server.dir, 'interlock.sqlite'));
+  const id = 'codex:bound-pilot-stock';
+  store.recordFirst(id, 'plain');
+  store.beginTransition(id, 'adopt', 'bind-stock', 'scub111g');
+  store.resolveTransition(id, 'bind-stock', 'commit', { bindingGeneration: 1, node: {
+    team: 'pilot-stock', nodeKey: 'worker', role: 'work', workspace: server.dir, parent: 'super',
+  } });
+  store.setCompanyMode('scub111g', 'hub', 1);
+  return store;
+}
+
+test('SP-S7.3 an ordinary worker takes a detached send and a queued successor through the real provider in hub mode', async t => {
+  const { server, parent, client, operation, request } = await fixture(t, true, undefined, false, 'claude', undefined, true, undefined, 'scub111g');
+  const store = pilotHubMode(server);
+  const lookup = input => request(parent, { ...input, text: undefined, type: 'getDetachedReceipt' });
+  const immediate = { ...operation, type: 'sendDetached', text: 'Prepare inventory', operationId: randomUUID() };
+  const sent = await request(parent, immediate);
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  await until(() => writes(server) === 1);
+  await until(async () => (await lookup(immediate)).receipt?.status === 'terminal');
+  assert.deepEqual([(await lookup(immediate)).receipt.outcome, writes(server)], ['success', 1]);
+  assert.deepEqual((await request(parent, immediate)).receipt, (await lookup(immediate)).receipt, 'the replay writes nothing');
+  assert.equal(writes(server), 1);
+  // The queue: a successor behind a running turn, released by that turn's success.
+  await beginStreaming(client, 'Complete stocktake');
+  const successor = { ...operation, type: 'sendWhenIdle', text: 'Prepare inventory', operationId: randomUUID() };
+  const queued = await request(parent, successor);
+  assert.equal(queued.receipt?.status, 'queued', JSON.stringify(queued));
+  assert.equal(queueState(server, successor.operationId).state, 'queued');
+  assert.equal(writes(server), 1, 'the queued row waits for the running turn');
+  await until(() => writes(server) === 2);
+  await until(async () => (await lookup(successor)).receipt?.status === 'terminal');
+  assert.equal((await lookup(successor)).receipt.outcome, 'success');
+  assert.equal(queueState(server, successor.operationId).erased, 1);
+  assert.deepEqual((await request(parent, successor)).receipt, (await lookup(successor)).receipt, 'the replay writes nothing');
+  await sleep(150);
+  assert.equal(writes(server), 2);
+  // The same ordinary goal is refused again once the pilot owns it: zero writes, and the queue is refused for a bound goal.
+  store.recordFirst(operation.sessionId, 'plain');
+  store.beginTransition(operation.sessionId, 'adopt', 'bind-ordinary', 'scub111g');
+  store.resolveTransition(operation.sessionId, 'bind-ordinary', 'commit', { bindingGeneration: 1, node: {
+    team: operation.goal, nodeKey: 'worker', role: 'work', workspace: server.dir, parent: 'super',
+  } });
+  assert.equal((await request(parent, { ...immediate, operationId: randomUUID() })).ok, false);
+  assert.equal((await request(parent, { ...successor, operationId: randomUUID() })).ok, false);
+  await sleep(150);
+  assert.equal(writes(server), 2, 'a bound goal gets no local write');
+});
+
 async function fiveQueueTargets(t) {
   const { server, parent, operation, request, owner } = await fixture(t);
   const assignments = [operation];

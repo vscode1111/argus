@@ -43,6 +43,7 @@
 // Appends what it did to restart-daemon-detached.log next to it.
 
 const { spawn } = require('child_process');
+const { ordinaryQueueGate, ordinaryQueueRefusal } = require('./ordinary-queue-gate');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -186,6 +187,9 @@ async function stopRecordedOwner() {
   const health = await reply.json();
   const current = readOwner();
   if (!reply.ok || health.pid !== pid || current?.pid !== pid || current.port !== owner.port) throw Error('Serving daemon identity changed');
+  // Always, not only with --require-drained: a replacement that predates the ordinary proof would arm and dispatch these rows.
+  const refusal = ordinaryQueueRefusal(health);
+  if (refusal) throw Error(refusal);
   if (process.argv.includes('--require-drained') && (health.graphDrain?.ready !== true || health.graphDrain?.fenced !== true)) {
     throw Error('Graph window drain has not cleared. Keep the daemon running.');
   }
@@ -244,6 +248,19 @@ function attempt(n) {
     log(`daemon already v${targetVersion} (pid ${owner.pid}); nothing to do`);
     return;
   }
+  // The same downgrade gate as --stop-only: the old daemon is asked once more before anything starts, so a replacement that
+  // might not know the ordinary queue never opens the ledger while rows are queued or their state is unknown.
+  if (owner && owner.alive && Number.isInteger(owner.port)) {
+    ordinaryQueueGate(owner.port).then(refusal => {
+      if (refusal) { log(`refused: ${refusal}`); console.error(refusal); process.exitCode = 1; return; }
+      launch(n, owner);
+    });
+    return;
+  }
+  launch(n, owner);
+}
+
+function launch(n, owner) {
   const { env, stripped, restored } = buildDaemonEnv();
   if (process.platform === 'win32') {
     for (const name of Object.keys(env)) {
@@ -267,9 +284,20 @@ function attempt(n) {
   log(`attempt ${n}: started ${daemonJs} (pid ${child.pid}, force-start, camping on the port)`);
   log(`  env: stripped caller-scoped [${stripped.sort().join(', ')}]; persistent kept [${restored.sort().join(', ')}]`);
 
-  setTimeout(() => {
+  setTimeout(async () => {
     const cur = readOwner();
     if (mustReplace(cur) && (!requireReplacement || (cur.pid === expectedPid && child.pid && child.exitCode === null))) {
+      // A last read just before the stop, so rows queued since the first one are not left to the replacement.
+      const refusal = Number.isInteger(cur.port) ? await ordinaryQueueGate(cur.port) : undefined;
+      if (refusal) {
+        log(`refused before the stop: ${refusal}`);
+        console.error(refusal);
+        // The replacement was started first and retries for the port for several seconds: stop it, or it takes over once the
+        // old daemon goes, which is the outcome the gate refused.
+        try { process.kill(child.pid); log(`stopped the replacement pid ${child.pid}`); } catch { /* already gone */ }
+        process.exitCode = 1;
+        return;
+      }
       try {
         process.kill(cur.pid);
         log(`killed old daemon pid ${cur.pid} (v${cur.version}, port ${cur.port})`);

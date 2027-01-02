@@ -27,7 +27,11 @@ export function graphFamilyOutstanding(graph: string, interlock: string, shadow:
   }));
   if (!graphRows) throw Error('graph_family_missing');
   const detached = from(graph + '.detached.sqlite', db => ({
-    sends: count(db, 'detached_send_v1', "status NOT IN ('terminal','refused')"),
+    // A queue row that was cancelled or expired never wrote: idleBeforeWrite moves its receipt out of 'prepared' in the
+    // same transaction as the row, so that receipt is not an open send, whichever path cancelled the row.
+    sends: count(db, 'detached_send_v1', hasTable(db, 'detached_idle')
+      ? "status NOT IN ('terminal','refused') AND NOT (status='prepared' AND operation IN (SELECT operation FROM detached_idle WHERE state IN ('cancelled','expired')))"
+      : "status NOT IN ('terminal','refused')"),
     queued: count(db, 'detached_idle', "state='queued'"),
     relays: count(db, 'detached_relay', "disposition='pending'"),
   }));

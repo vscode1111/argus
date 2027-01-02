@@ -376,6 +376,12 @@ export class HubInterlockStore {
   }
 
   private database<T>(action: (db: Database) => T): T { return withDurableLedger(this.file, action, { failFast: this.retryingWrite }); }
+  /** SP-S7.3: reads inside `action` wait for no competing writer, so a held lock is an unavailable store at once, not after five seconds. */
+  failFastReads<T>(action: () => T): T {
+    const previous = this.retryingWrite;
+    this.retryingWrite = true;
+    try { return action(); } finally { this.retryingWrite = previous; }
+  }
   private attemptWrite<T>(attempt: number, write: () => T): T {
     const previous = this.retryingWrite;
     this.retryingWrite = previous || attempt > 0;
@@ -451,6 +457,8 @@ export class HubInterlockStore {
    * and the durable store ID must still be this store's and the durable lost-state flag clear (as unboundAuthority checks).
    */
   ordinarySnapshot(identityKey: string, company: string): { record?: IdentityRecord; mode: CompanyMode; inFlight: string[];
+    /** The store that answered and the company's mode generation, for a proof that is captured and compared later (SP-S7.3). */
+    storeId: string; generation: number;
     bindings: { identityKey: string; company: string; team: string }[] } | undefined {
     if (this.readMarker() !== this.storeId) return undefined;
     // Metadata, identity and bindings come from one read transaction, so no peer commit can slip between them.
@@ -460,16 +468,18 @@ export class HubInterlockStore {
       try {
         const meta = db.prepare('SELECT store_id AS storeId, lost_state AS lost FROM hub_meta WHERE id=1').get() as { storeId: string; lost: number } | undefined;
         if (!meta || meta.storeId !== this.storeId || meta.lost !== 0) return undefined;
-        const mode = (db.prepare('SELECT mode FROM hub_company_authority WHERE company=?').get(key(company, 'company')) as { mode: CompanyMode } | undefined)?.mode ?? 'legacy';
+        const authority = db.prepare('SELECT mode,generation FROM hub_company_authority WHERE company=?').get(key(company, 'company')) as
+          { mode: CompanyMode; generation: number } | undefined;
+        const mode = authority?.mode ?? 'legacy';
         // Identities of the company whose binding is in flight (adopt or import pending) or missing (managed, no row).
         const inFlight = (db.prepare(`SELECT key FROM hub_identity WHERE company=? AND key<>? AND key NOT LIKE 'launch:%' AND (state='pending' AND transition_kind IN ('adopt','import')
           OR state='managed' AND key NOT IN (SELECT identity_key FROM hub_binding))`).all(key(company, 'company'), key(identityKey, 'identity')) as { key: string }[])
           .map(row => row.key);
-        return { record: selectIdentity(db, identityKey), mode, inFlight, bindings: db.prepare(
+        return { record: selectIdentity(db, identityKey), mode, storeId: meta.storeId, generation: authority?.generation ?? 0, inFlight, bindings: db.prepare(
           'SELECT identity_key AS identityKey, company, team FROM hub_binding WHERE company=? OR identity_key=?')
           .all(key(company, 'company'), key(identityKey, 'identity')) as { identityKey: string; company: string; team: string }[] };
       } finally { db.exec('ROLLBACK'); }
-    }, { readOnly: true });
+    }, { readOnly: true, failFast: this.retryingWrite });
   }
 
   hiddenKeys(): Set<string> {
