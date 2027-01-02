@@ -118,6 +118,38 @@ test('MC-A1 + S7.3: the captured ordinary proof is per company, with that compan
   assert.equal(setup(['alpha']).interlock.pilotManaged('codex:b3'), false);
 });
 
+test('MC-A1 + S7.3: a delegation between two companies is refused even at equal generations', () => {
+  const env = setup(['alpha', 'beta']);
+  env.store.setCompanyMode('alpha', 'hub', 4);
+  env.store.setCompanyMode('beta', 'hub', 4);
+  env.join('codex:x-owner', 'goal-a', 'alpha'); env.join('codex:x-target', 'goal-b', 'beta');
+  assert.equal(env.interlock.ordinaryDelegation('codex:x-owner', 'codex:x-target'), undefined);
+  env.join('codex:y-owner', 'goal-a', 'alpha'); env.join('codex:y-target', 'goal-a2', 'alpha');
+  assert.ok(env.interlock.ordinaryDelegation('codex:y-owner', 'codex:y-target'), 'control: the same company at the same generation');
+});
+
+test('MC-A1 + S7.3: management evidence of a session is read in its own company of the scope', () => {
+  const env = setup(['alpha', 'beta']);
+  env.store.setCompanyMode('beta', 'hub', 1);
+  env.join('codex:m-a', 'goal-m', 'beta'); env.join('codex:m-b', 'goal-m', 'beta');
+  assert.equal(env.interlock.pilotManaged('codex:m-a'), false);
+  env.store.recordFirst('codex:m-b', 'plain', 'beta');
+  env.store.beginTransition('codex:m-b', 'adopt', 'adopt-m-b', 'beta');
+  assert.equal(env.interlock.pilotManaged('codex:m-a'), true, 'a co-member with an adopt in flight in beta');
+});
+
+test('MC-A1 + S7.3: a delegated route needs a Hub scope, and takes the local path inside one', () => {
+  const delegated = interlock => {
+    const state = createSessionState(dir);
+    state.sessionId = 'codex:route-target';
+    const input = { text: 'x', mode: 'edit' };
+    const delegation = { owner: 'codex:route-owner', target: 'codex:route-target', proof: 'p', check() {} };
+    return interlock.route(state, input, { active: false, admission: { detached: true, ordinaryDelegation: delegation } });
+  };
+  assert.equal(delegated(setup(['alpha']).interlock).local, true);
+  assert.throws(() => delegated(new HubInterlock({ store: setup([]).store })), error => error.code === 'hub_identity_changed');
+});
+
 test('MC-A1 classify: a frozen Hub company keeps its plain record, and a company outside the scope does not', () => {
   const evidence = company => ({ kind: 'company', company });
   const run = (scope, company) => {
