@@ -339,6 +339,8 @@ export class HubInterlockStore {
 
   /** The one wall clock of every ticket time, the same clock the journal rows use; tests may replace it. */
   clock: () => number = Date.now;
+  /** Companies configured for Hub mode. A row that carries no company is settled only while at most one is (A-REC M1); the interlock sets it. */
+  companyCount: () => number = () => 1;
 
   constructor(readonly file: string, private readonly capacityUnits = DEFAULT_JOURNAL_UNITS) {
     this.markerFile = file + '.store-id';
@@ -1293,7 +1295,7 @@ export class HubInterlockStore {
       const row = selectJournal(db, opKey);
       const pinned = db.prepare('SELECT company FROM hub_journal_company WHERE op_key=?').get(opKey) as { company: string } | undefined;
       const meta = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
-      const adoptable = !pinned && meta?.store_id === this.storeId && meta.lost_state === 1 && liveLostStateExit(db, company) !== undefined;
+      const adoptable = !pinned && this.companyCount() <= 1 && meta?.store_id === this.storeId && meta.lost_state === 1 && liveLostStateExit(db, company) !== undefined;
       if ((row?.state !== 'intent' && row?.state !== 'admitted') || (pinned ? pinned.company !== company : !adoptable))
         throw Error('hub_journal_settle_unavailable');
       if (!pinned) db.prepare('INSERT INTO hub_journal_company VALUES(?,?)').run(opKey, company);

@@ -119,6 +119,30 @@ test('an exit recorded for a store that no longer records a loss cannot settle a
   assert.throws(() => store.settleJournal('acme', 'op:none', QUOTE, DATE), /hub_journal_settle_unavailable/);
   assert.equal(state(store, 'op:none'), 'admitted');
 });
+test('a row that carries no company is refused while more than one company is configured, and settled again with one', () => {
+  const store = lost(openRows);
+  store.ownerExitLostState('acme', QUOTE, DATE, 'frozen');
+  store.companyCount = () => 2;
+  assert.throws(() => store.settleJournal('acme', 'op:none', QUOTE, DATE), /hub_journal_settle_unavailable/);
+  assert.equal(state(store, 'op:none'), 'admitted');
+  store.companyCount = () => 1;
+  assert.equal(store.settleJournal('acme', 'op:none', QUOTE, DATE).state, 'terminal');
+});
+test('the interlock reports every configured company to the store', () => {
+  const store = new HubInterlockStore(storeFile());
+  new HubInterlock({ store, evidenceOf: () => ({ kind: 'none' }), pilotCompany: 'acme', hubCompanies: () => ['beta', 'acme'],
+    reconcilePilot: async () => {}, readProcesses: emptyTable, ticketSweepMs: 0 });
+  assert.equal(store.companyCount(), 2);
+});
+test('a handle on a replaced file whose store ID differs cannot settle a row that carries no company, though an exit is live', () => {
+  const store = lost(openRows);
+  store.ownerExitLostState('acme', QUOTE, DATE, 'frozen');
+  const { DatabaseSync } = require('node:sqlite');
+  const raw = new DatabaseSync(lastFile);
+  try { raw.exec("UPDATE hub_meta SET store_id='replaced-file'"); } finally { raw.close(); }
+  assert.throws(() => store.settleJournal('acme', 'op:none', QUOTE, DATE), /hub_journal_settle_unavailable/);
+  assert.equal(state(store, 'op:none'), 'admitted');
+});
 test('a company that has not exited cannot settle a row after a loss even when another company has', () => {
   const store = lost(openRows);
   store.ownerExitLostState('acme', QUOTE, DATE, 'frozen');
@@ -146,6 +170,25 @@ test('a lapsed ticket of another process refuses a new launch of its key until t
   assert.throws(() => store.openTicket('k1', 'L-new', 'agent', at, 5000, SELF), /hub_idempotency_conflict/);
   store.purgeForeignTickets(SELF, () => true);
   assert.equal(store.openTicket('k1', 'L-new', 'agent', at, 5000, SELF).launchId, 'L-new');
+});
+test('the sweep keeps a lapsed ticket that shares only the pid, or only the instance, with this process', () => {
+  const store = new HubInterlockStore(storeFile(), 10 * UNITS_PER_OPERATION);
+  let at = 1000; store.clock = () => at;
+  store.openTicket('k-pid', 'L1', 'agent', at, 5000, { pid: SELF.pid, instance: 'elsewhere' });
+  store.openTicket('k-inst', 'L2', 'agent', at, 5000, { pid: 900_005, instance: SELF.instance });
+  at = 10_000;
+  assert.equal(store.purgeForeignTickets(SELF, () => true), 0);
+  assert.deepEqual(['k-pid', 'k-inst'].map(k => store.ticketOf(k) !== undefined), [true, true]);
+});
+test('a failing sweep is counted and reported once, never silent', () => {
+  const store = new HubInterlockStore(storeFile());
+  const interlock = new HubInterlock({ store, evidenceOf: () => ({ kind: 'none' }), pilotCompany: 'acme',
+    reconcilePilot: async () => {}, readProcesses: emptyTable, ticketSweepMs: 0 });
+  store.purgeForeignTickets = () => { throw Error('busy store'); };
+  const seen = []; const original = console.error; console.error = (...a) => seen.push(a.join(' '));
+  try { assert.equal(interlock.sweepTickets(), 0); assert.equal(interlock.sweepTickets(), 0); } finally { console.error = original; }
+  assert.equal(interlock.sweepFailures, 2);
+  assert.deepEqual(seen, ['hub ticket sweep failed: busy store']);
 });
 test('the interlock sweeps on its own schedule, and a zero interval turns the sweep off', async () => {
   const sweeping = new HubInterlockStore(storeFile()), idle = new HubInterlockStore(storeFile());

@@ -322,6 +322,7 @@ export class HubInterlock {
 
   constructor(options: HubInterlockOptions) {
     this.store = options.store;
+    this.store.companyCount = () => this.hubCompanyList().length;
     this.hub = options.hub ?? unavailableHub;
     this.grants = options.grants ?? noGrants;
     // A session the store holds as a managed node is placed by its own record; the graph is asked only for the rest.
@@ -375,8 +376,16 @@ export class HubInterlock {
     return [...list];
   }
   /** A-REC: the lapsed tickets of other processes hold no room; a busy store is swept next time. */
+  /** Failures are counted, never silent: a persistent one shows in sweepFailures and on stderr once per change of message. */
+  sweepFailures = 0;
+  private lastSweepError = '';
   sweepTickets(alive: (pid: number) => boolean = processAlive): number {
-    try { return this.store.purgeForeignTickets(this.owner, alive); } catch { return 0; }
+    try { return this.store.purgeForeignTickets(this.owner, alive); } catch (error) {
+      this.sweepFailures++;
+      const message = error instanceof Error ? error.message : 'unknown';
+      if (message !== this.lastSweepError) { this.lastSweepError = message; console.error(`hub ticket sweep failed: ${message}`); }
+      return 0;
+    }
   }
   stopTicketSweep(): void { if (this.sweepTimer) clearInterval(this.sweepTimer); this.sweepTimer = undefined; }
   async recoverPilotAtStartup(): Promise<void> {
