@@ -11,13 +11,23 @@ const base = path.resolve(__dirname, '../tmp'); fs.mkdirSync(base, { recursive: 
 const dir = fs.mkdtempSync(path.join(base, 'hub-multi-company-'));
 process.env.ARGUS_CONFIG = path.join(dir, 'settings.json');
 process.env.ARGUS_USAGE_POLL = '0';
+process.env.ARGUS_HUB_DATA = path.join(dir, 'hub-data'); // the real service cache reads this; no daemon is contacted
+process.env.ARGUS_HUB_INTERLOCK_DB = path.join(dir, 'switch-off.sqlite');
 fs.writeFileSync(process.env.ARGUS_CONFIG, JSON.stringify({ claudeVpnMode: 'normal' }));
 
 const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
-const { HubInterlock, HubUnavailable, hubClientByCompany, DEFAULT_HUB_COMPANY } = require(path.join(out, 'backend/hubInterlock'));
+const hubModule = require(path.join(out, 'backend/hubInterlock'));
+const { HubInterlock, HubUnavailable, HubWriteRefused, hubClientByCompany, hubPilotService, DEFAULT_HUB_COMPANY, installHubInterlockForTest, hubInterlockEnabled } = hubModule;
+const { CodexSession } = require(path.join(out, 'backend/providers/codex'));
+const { createSessionState } = require(path.join(out, 'backend/sessionState'));
 const { AgentGraph } = require(path.join(out, 'backend/agentGraph'));
 
-after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+const live = [];
+after(() => {
+  installHubInterlockForTest(undefined);
+  for (const runtime of live) { try { runtime.dispose(); } catch { /* fake transport */ } }
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
 
 let files = 0;
 const doc = workers => ({ version: 1, goal: { title: 'g', status: 'active', profile: 'normal', profileRevision: 1, createdAt: 1, updatedAt: 1 },
@@ -101,6 +111,9 @@ test('MC-A1 injection authority: only a company in the scope has pilot authority
   assert.deepEqual(env.interlock.pilotInjectAuthority(record('beta')), {}, 'beta is outside the scope');
   assert.deepEqual(env.interlock.pilotInjectAuthority(record('gamma')), { code: 'hub_company_frozen' });
   assert.deepEqual(env.interlock.pilotInjectAuthority({ ...record('alpha'), company: undefined }), {});
+  // A generation captured at admission outlives the scope: beta left it (or never was in it) and must refuse, not pass.
+  assert.deepEqual(env.interlock.pilotInjectAuthority(record('beta'), 5), { code: 'hub_company_frozen' });
+  assert.deepEqual(env.interlock.pilotInjectAuthority({ ...record('beta'), company: undefined }, 5), { code: 'hub_company_frozen' });
 });
 
 test('MC-A1 startup recovery: each company of the scope that is not legacy is reconciled under its own name', async () => {
@@ -119,6 +132,32 @@ test('MC-A1 startup recovery: each company of the scope that is not legacy is re
   assert.deepEqual(none, []);
 });
 
+test('MC-A1 startup recovery: one company\'s refusal never stops the recovery of the next, and is still reported', async () => {
+  const failing = async (order, broken) => {
+    const calls = [];
+    const adapters = Object.fromEntries(order.map(company => [company, async () => {
+      calls.push(company);
+      if (broken.includes(company)) throw Object.assign(Error(`hub_dispatch_pending:${company}`), { code: 'hub_dispatch_pending' });
+    }]));
+    const env = setup(order, { reconcilePilot: company => adapters[company]() });
+    for (const company of order) env.store.setCompanyMode(company, 'hub', 1);
+    let failure;
+    await env.interlock.recoverPilotAtStartup().catch(error => { failure = error; });
+    return { calls, failure };
+  };
+  const first = await failing(['alpha', 'beta'], ['alpha']);
+  assert.deepEqual(first.calls, ['alpha', 'beta'], 'beta is reconciled although alpha is pending');
+  assert.equal(first.failure?.message, 'hub_dispatch_pending:alpha', 'the failure is still reported');
+  const second = await failing(['alpha', 'beta'], ['beta']);
+  assert.deepEqual(second.calls, ['alpha', 'beta']);
+  assert.equal(second.failure?.message, 'hub_dispatch_pending:beta');
+  const both = await failing(['alpha', 'beta'], ['alpha', 'beta']);
+  assert.deepEqual(both.calls, ['alpha', 'beta']);
+  assert.equal(both.failure?.message, 'hub_dispatch_pending:alpha', 'the first failure is the one reported');
+  const healthy = await failing(['alpha', 'beta'], []);
+  assert.deepEqual([healthy.calls, healthy.failure], [['alpha', 'beta'], undefined]);
+});
+
 test('MC-A1 store scope: only recorded authority rows other than legacy name a company, and lost state adds none', () => {
   const env = setup([]);
   assert.deepEqual(env.store.hubAuthorityCompanies(), []);
@@ -127,7 +166,17 @@ test('MC-A1 store scope: only recorded authority rows other than legacy name a c
   env.store.setCompanyMode('beta', 'frozen', 2);
   env.store.setCompanyMode('alpha', 'hub', 1);
   assert.deepEqual(env.store.hubAuthorityCompanies(), ['alpha', 'beta']);
-  assert.equal(env.store.journalCompany('no-such-key'), undefined);
+});
+
+test('MC-A1 store scope: a store in lost state adds no company to the scope, although it reports every company frozen', () => {
+  const file = path.join(dir, `store-lost-${++files}.sqlite`);
+  fs.writeFileSync(`${file}.store-id`, 'lost-store-marker');
+  const lost = new HubInterlockStore(file);
+  assert.equal(lost.lostState, true);
+  assert.equal(lost.companyMode('beta').mode, 'frozen', 'control: the fail-closed mode is reported for a company with no row');
+  assert.deepEqual(lost.hubAuthorityCompanies(), []);
+  const interlock = new HubInterlock({ store: lost, hubCompanies: () => [DEFAULT_HUB_COMPANY, ...lost.hubAuthorityCompanies()] });
+  assert.deepEqual([interlock.isHubCompany('beta'), interlock.isHubCompany(DEFAULT_HUB_COMPANY)], [false, true]);
 });
 
 test('MC-A1 wiring: every Hub call goes to the connection of its own company, and any other company is refused', async () => {
@@ -140,16 +189,15 @@ test('MC-A1 wiring: every Hub call goes to the connection of its own company, an
   });
   const opened = [];
   const serviceOf = company => { opened.push(company); return service(company); };
-  const journal = { 'op-a': 'alpha', 'op-b': 'beta' };
   const scope = ['alpha', 'beta'];
-  const { hub } = hubClientByCompany({ journalCompany: key => journal[key] }, () => scope, serviceOf);
+  const { hub } = hubClientByCompany(() => scope, serviceOf);
   const owner = (company, operationKey) => ({ operationKey, digest: 'd', identityKey: 'codex:x', company, principal: 'owner-ui', kind: 'start' });
   await hub.admit(owner('alpha', 'k1'));
   await hub.admit(owner('beta', 'k2'));
   await (await hub.prepareAdmission(owner('beta', 'k3')))();
   await hub.decide('t1', 'commit', 1, { company: 'beta', identityKey: 'codex:x', kind: 'adopt' });
-  await hub.report({ operationKey: 'op-a', state: 'terminal', version: 1 });
-  await hub.report({ operationKey: 'op-b', state: 'terminal', version: 1 });
+  await hub.report({ operationKey: 'op-a', state: 'terminal', version: 1, company: 'alpha' });
+  await hub.report({ operationKey: 'op-b', state: 'terminal', version: 1, company: 'beta' });
   assert.deepEqual(seen, [
     ['admit', 'alpha', 'k1'], ['admit', 'beta', 'k2'], ['prepare', 'beta', 'k3'],
     ['decide', 'beta', 't1'], ['report', 'alpha', 'op-a'], ['report', 'beta', 'op-b'],
@@ -161,30 +209,209 @@ test('MC-A1 wiring: every Hub call goes to the connection of its own company, an
   await refused(hub.admit({ ...owner('alpha', 'k5'), principal: 'agent' }));
   await refused(hub.admit(owner(undefined, 'k6')));
   await refused(hub.prepareAdmission(owner('gamma', 'k7')));
-  // A decision with no context and a fact with no journal row mean the default company, which is outside this scope.
+  // No default company stands in for a missing one: a decision with no context and a fact that names no company
+  // are refused, even when the default company is in the scope.
+  scope.push(DEFAULT_HUB_COMPANY);
   await refused(hub.decide('t2', 'commit', 1));
-  await refused(hub.report({ operationKey: 'op-unjournaled', state: 'terminal', version: 1 }));
+  await refused(hub.report({ operationKey: 'op-unnamed', state: 'terminal', version: 1 }));
   await refused(hub.decide('t3', 'commit', 1, { company: 'gamma', identityKey: 'codex:x', kind: 'adopt' }));
-  journal['op-g'] = 'gamma';
-  await refused(hub.report({ operationKey: 'op-g', state: 'terminal', version: 1 }));
+  await refused(hub.report({ operationKey: 'op-g', state: 'terminal', version: 1, company: 'gamma' }));
+  scope.pop();
   assert.equal(seen.length, before);
-  assert.ok(!opened.includes('gamma'), 'no connection is opened for a company outside the scope');
+  assert.ok(!opened.includes('gamma') && !opened.includes(DEFAULT_HUB_COMPANY), 'no connection is opened for a company outside the scope');
   // Narrow the scope: beta is refused at once, alpha is not.
   scope.splice(1, 1);
   await refused(hub.admit(owner('beta', 'k8')));
   await hub.admit(owner('alpha', 'k9'));
 });
 
-test('MC-A1 wiring: with no company named, today\'s calls still mean the default company', async () => {
+test('MC-A1 wiring: the default company, named, is routed like any other', async () => {
   const seen = [];
   const service = company => ({
     admit: async request => { seen.push(['admit', company]); return { result: 'authorized', operationKey: request.operationKey, windowMs: 1 }; },
     decide: async transitionId => { seen.push(['decide', company]); return { transitionId, decision: 'commit' }; },
     report: async () => { seen.push(['report', company]); },
   });
-  const { hub } = hubClientByCompany({ journalCompany: () => undefined }, () => [DEFAULT_HUB_COMPANY], service);
+  const { hub } = hubClientByCompany(() => [DEFAULT_HUB_COMPANY], service);
   await hub.admit({ operationKey: 'k', digest: 'd', identityKey: 'codex:x', company: DEFAULT_HUB_COMPANY, principal: 'owner-ui', kind: 'start' });
-  await hub.decide('t', 'commit', 1);
-  await hub.report({ operationKey: 'k', state: 'terminal', version: 1 });
+  await hub.decide('t', 'commit', 1, { company: DEFAULT_HUB_COMPANY, identityKey: 'codex:x', kind: 'adopt' });
+  await hub.report({ operationKey: 'k', state: 'terminal', version: 1, company: DEFAULT_HUB_COMPANY });
   assert.deepEqual(seen, [['admit', DEFAULT_HUB_COMPANY], ['decide', DEFAULT_HUB_COMPANY], ['report', DEFAULT_HUB_COMPANY]]);
+});
+
+test('MC-A1 production cache: the real service connection is kept per company, and one company never gets another\'s', () => {
+  const a = hubPilotService('alpha');
+  const b = hubPilotService('beta');
+  assert.ok(a && b, 'the service is built from the selected data directory');
+  assert.notEqual(a, b);
+  assert.equal(hubPilotService('alpha'), a, 'A, B, A: alpha gets its own connection back');
+  assert.equal(hubPilotService('beta'), b);
+  assert.equal(hubPilotService(), hubPilotService(DEFAULT_HUB_COMPANY), 'no argument is the default company');
+  assert.notEqual(hubPilotService(), a);
+  // The connections the production wiring hands out are these.
+  const { apiFor } = hubClientByCompany(() => ['alpha', 'beta'], hubPilotService);
+  assert.deepEqual([apiFor('alpha') === a, apiFor('beta') === b, apiFor('gamma')], [true, true, undefined]);
+});
+
+// Codex over a scripted transport, as the production interlock tests drive it (request() runs beforeWrite right before the frame).
+let conversation = 0;
+function codexSession(sessionId) {
+  const state = createSessionState(dir);
+  state.selection = { providerId: 'codex', model: 'm-1', effort: 'medium', thinking: true };
+  const events = [], calls = [], atFrame = {};
+  const threadId = sessionId.slice('codex:'.length);
+  let turn = 0;
+  const rpc = {
+    pid: 4242, disposed: false, start: () => Promise.resolve(),
+    async request(method, params, beforeWrite, afterWrite, onResult) {
+      atFrame[method]?.();
+      beforeWrite?.();
+      calls.push({ method, params });
+      afterWrite?.();
+      const result = method === 'thread/start' || method === 'thread/resume' ? { thread: { id: threadId } }
+        : method === 'turn/start' ? { turn: { id: `mc-turn-${++turn}-${++conversation}` } } : {};
+      onResult?.(result);
+      return result;
+    },
+    dispose() { this.disposed = true; }, respond() {}, reject() {},
+  };
+  const runtime = new CodexSession(state, rpc, async () => {});
+  state.runtime = runtime; live.push(runtime);
+  state.broadcast = text => { if (hubInterlockEnabled()) hubModule.observeHubBroadcast(state, text); events.push(JSON.parse(text)); };
+  state.sessionId = sessionId; runtime.threadId = threadId;
+  const complete = () => rpc.onMessage('turn/completed', { threadId, turn: { id: runtime.activeTurnId, status: 'completed' } });
+  return { state, runtime, rpc, events, calls, atFrame, complete, steers: () => calls.filter(call => call.method === 'turn/steer').length };
+}
+const ownerSend = text => { const input = { text, mode: 'edit' }; hubModule.tagHubPrincipal(input, 'owner-ui'); return input; };
+function manage(store, sessionId, company) {
+  store.recordFirst(sessionId, 'plain');
+  store.beginTransition(sessionId, 'adopt', `adopt-${sessionId}`, company);
+  store.resolveTransition(sessionId, `adopt-${sessionId}`, 'commit',
+    { bindingGeneration: 7, selection: { providerId: 'codex', model: 'm-1', effort: 'medium', thinking: true }, mode: 'edit' });
+  store.setCompanyMode(company, 'hub', 1);
+}
+async function until(predicate, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!predicate()) {
+    if (Date.now() > end) assert.fail('condition timed out');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+/** Hub services that record what they are given, one per company. */
+function recordingServices(reply = value => value) {
+  const log = { admits: [], facts: [] };
+  const serviceOf = company => ({
+    prepareAdmission: async request => async () => { log.admits.push({ company, request }); return reply({ result: 'authorized', operationKey: request.operationKey, windowMs: 30000, bindingGeneration: request.bindingGeneration }); },
+    admit: async request => { log.admits.push({ company, request }); return reply({ result: 'authorized', operationKey: request.operationKey, windowMs: 30000, bindingGeneration: request.bindingGeneration }); },
+    decide: async () => { throw new HubUnavailable(); },
+    report: async fact => { log.facts.push({ company, fact }); },
+  });
+  return { log, serviceOf };
+}
+
+test('MC-A1 final gate: a steer prepared for a company that then leaves the Hub scope is refused at the frame', async () => {
+  const scope = ['alpha', 'beta'];
+  const store = new HubInterlockStore(path.join(dir, `store-gate-${++files}.sqlite`));
+  const { serviceOf } = recordingServices();
+  const { hub } = hubClientByCompany(() => scope, serviceOf);
+  installHubInterlockForTest(new HubInterlock({ store, hub, hubCompanies: () => scope, evidenceOf: () => ({ kind: 'none' }) }));
+  manage(store, 'codex:mc-gate-b', 'beta');
+  manage(store, 'codex:mc-gate-a', 'alpha');
+  const beta = codexSession('codex:mc-gate-b');
+  await beta.runtime.send(ownerSend('managed start'));
+  beta.atFrame['turn/steer'] = () => { delete beta.atFrame['turn/steer']; scope.splice(scope.indexOf('beta'), 1); };
+  await assert.rejects(beta.runtime.send(ownerSend('owner steer')), error => error instanceof HubWriteRefused && error.code === 'hub_company_frozen');
+  assert.deepEqual([beta.steers(), beta.events.filter(event => event.type === 'user_inject').length], [0, 0], 'nothing was written');
+  // Control: the same steer of a company that stays in scope is written.
+  const alpha = codexSession('codex:mc-gate-a');
+  await alpha.runtime.send(ownerSend('managed start'));
+  await alpha.runtime.send(ownerSend('owner steer'));
+  assert.equal(alpha.steers(), 1);
+});
+
+test('MC-A1 facts: every fact of a managed write reaches the service of its own company, stamped by the gate', async () => {
+  const scope = ['alpha', 'beta'];
+  const store = new HubInterlockStore(path.join(dir, `store-facts-${++files}.sqlite`));
+  const { log, serviceOf } = recordingServices();
+  const { hub } = hubClientByCompany(() => scope, serviceOf);
+  installHubInterlockForTest(new HubInterlock({ store, hub, hubCompanies: () => scope, evidenceOf: () => ({ kind: 'none' }) }));
+  manage(store, 'codex:mc-facts-a', 'alpha');
+  manage(store, 'codex:mc-facts-b', 'beta');
+  for (const [id, text] of [['codex:mc-facts-a', 'from alpha'], ['codex:mc-facts-b', 'from beta']]) {
+    const session = codexSession(id);
+    await session.runtime.send(ownerSend(text));
+    session.complete();
+  }
+  await until(() => log.facts.filter(each => each.fact.state === 'terminal').length === 2);
+  const stated = company => log.facts.filter(each => each.company === company).map(each => [each.fact.state, each.fact.company]);
+  assert.deepEqual(stated('alpha'), [['admitted', 'alpha'], ['terminal', 'alpha']]);
+  assert.deepEqual(stated('beta'), [['admitted', 'beta'], ['terminal', 'beta']]);
+  assert.deepEqual(log.admits.map(each => [each.company, each.request.company]), [['alpha', 'alpha'], ['beta', 'beta']]);
+});
+
+test('MC-A1 facts: an abandoned reservation is reported under the company of its write, and one with no company is not sent anywhere', async () => {
+  const scope = ['alpha', 'beta'];
+  const store = new HubInterlockStore(path.join(dir, `store-abandon-${++files}.sqlite`));
+  const { log, serviceOf } = recordingServices();
+  const { hub } = hubClientByCompany(() => scope, serviceOf);
+  const interlock = new HubInterlock({ store, hub, hubCompanies: () => scope });
+  const owner = { pid: process.pid, instance: 'mc-test' };
+  store.reserve('op-mc-1', 'codex:mc-abandon', 'digest-1', owner);
+  store.reserve('op-mc-2', 'codex:mc-abandon', 'digest-2', owner);
+  assert.equal(interlock.abandon('op-mc-1', 'hub_not_written', 'beta'), true);
+  await until(() => log.facts.length === 1);
+  assert.deepEqual(log.facts.map(each => [each.company, each.fact.operationKey, each.fact.state, each.fact.company]), [['beta', 'op-mc-1', 'abandoned', 'beta']]);
+  assert.equal(interlock.abandon('op-mc-2', 'hub_not_written'), true);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(log.facts.length, 1, 'a fact that names no company reaches no service; the journal keeps it');
+});
+
+test('MC-A1 facts: routing a report reads no store, so a locked journal cannot stall the caller', async () => {
+  const scope = ['beta'];
+  const store = new HubInterlockStore(path.join(dir, `store-noread-${++files}.sqlite`));
+  const { log, serviceOf } = recordingServices();
+  const { hub } = hubClientByCompany(() => scope, serviceOf);
+  const interlock = new HubInterlock({ store, hub, hubCompanies: () => scope });
+  let reads = 0;
+  for (const name of ['read', 'transaction']) {
+    const original = store[name];
+    store[name] = function (...args) { reads++; return original.apply(this, args); };
+  }
+  interlock.report({ operationKey: 'op-noread', state: 'terminal', version: 1, company: 'beta' });
+  assert.equal(reads, 0, 'no store read on the report path');
+  await until(() => log.facts.length === 1);
+});
+
+test('MC-A1 facts: every abandonment path of a managed start names its company', async () => {
+  const run = async (name, reply, act) => {
+    const scope = ['beta'];
+    const store = new HubInterlockStore(path.join(dir, `store-path-${++files}.sqlite`));
+    const { log, serviceOf } = recordingServices(reply);
+    const { hub } = hubClientByCompany(() => scope, serviceOf);
+    const interlock = new HubInterlock({ store, hub, hubCompanies: () => scope, evidenceOf: () => ({ kind: 'none' }) });
+    installHubInterlockForTest(interlock);
+    manage(store, `codex:mc-path-${name}`, 'beta');
+    const { state } = codexSession(`codex:mc-path-${name}`);
+    await act(interlock, state);
+    await until(() => log.facts.length >= 1);
+    return log.facts.map(each => [each.company, each.fact.state, each.fact.outcome, each.fact.company]);
+  };
+  const gateOf = (interlock, state) => interlock.admit(state, ownerSend('x'), { active: false });
+  assert.deepEqual(await run('close', undefined, async (interlock, state) => (await gateOf(interlock, state)).close()),
+    [['beta', 'abandoned', 'hub_not_written', 'beta']], 'the gate closed without writing');
+  assert.deepEqual(await run('refuse', undefined, async (interlock, state) => {
+    const gate = await gateOf(interlock, state);
+    hubModule.cancelHubStart(state);
+    assert.throws(() => gate.check('start'), error => error instanceof HubWriteRefused && error.code === 'hub_cancelled');
+  }), [['beta', 'abandoned', 'hub_cancelled', 'beta']], 'the owner stopped it before the frame');
+  assert.deepEqual(await run('revoke', undefined, async (interlock, state) => {
+    const gate = await gateOf(interlock, state);
+    assert.throws(() => gate.commit('start', () => { throw Error('admission_refused'); }), /admission_refused/);
+  }), [['beta', 'abandoned', 'admission_refused', 'beta']], 'the write was refused after the intent was claimed');
+  assert.deepEqual(await run('window', reply => ({ ...reply, windowMs: 1 }), async (interlock, state) => {
+    await assert.rejects(gateOf(interlock, state), error => error.code === 'hub_window_passed');
+  }), [['beta', 'abandoned', 'hub_window_passed', 'beta']], 'the window was too short');
+  assert.deepEqual(await run('binding', reply => ({ ...reply, bindingGeneration: 999 }), async (interlock, state) => {
+    await assert.rejects(gateOf(interlock, state), error => error.code === 'hub_binding_changed');
+  }), [['beta', 'abandoned', 'hub_binding_changed', 'beta']], 'the Hub authorized another binding');
 });

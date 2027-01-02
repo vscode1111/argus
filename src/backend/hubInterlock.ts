@@ -38,6 +38,8 @@ export interface HubDecision {
 }
 export interface HubFact {
   operationKey: string; state: 'abandoned' | 'admitted' | 'terminal'; version: number; nativeTurn?: string; outcome?: string;
+  /** The company of the write that produced the fact, taken from the interlock's own record; the routing client needs it. */
+  company?: string;
 }
 /** The Hub's answers this stage needs. The production Hub client arrives with stage S1. */
 export interface HubClient {
@@ -335,12 +337,17 @@ export class HubInterlock {
   }
   async recoverPilotAtStartup(): Promise<void> {
     let reconciled = false;
+    const failures: unknown[] = [];
+    // One company's refusal or outage never decides whether the next company is recovered.
     for (const company of this.hubCompanyList()) {
       if (this.store.companyMode(company).mode === 'legacy') continue;
-      if (this.reconcilePilot) await this.reconcilePilot(company);
-      else if (!reconciled) this.store.retryTransitions();
+      try {
+        if (this.reconcilePilot) await this.reconcilePilot(company);
+        else if (!reconciled) this.store.retryTransitions();
+      } catch (error) { failures.push(error); }
       reconciled = true;
     }
+    if (failures.length) throw failures[0];
   }
   // A send nobody tagged and no scheduler names is `derived` (an error retry, a continuation):
   // managed work refuses it rather than guessing which request it repeats.
@@ -863,11 +870,11 @@ export class HubInterlock {
       refuse('hub_operation_existing', `The Hub already holds this operation (${reply.state}); nothing was written`);
     }
     if (reply.operationKey !== operationKey || reply.bindingGeneration !== record.bindingGeneration) {
-      if (!this.abandon(operationKey, 'hub_binding_changed')) this.settle(operationKey);
+      if (!this.abandon(operationKey, 'hub_binding_changed', record.company)) this.settle(operationKey);
       refuse('hub_binding_changed', 'The Hub authorized a different binding');
     }
     if (!Number.isFinite(reply.windowMs) || reply.windowMs <= WINDOW_MARGIN_MS) {
-      if (!this.abandon(operationKey, 'hub_window_passed')) this.settle(operationKey);
+      if (!this.abandon(operationKey, 'hub_window_passed', record.company)) this.settle(operationKey);
       refuse('hub_window_passed', 'Hub authorization window is invalid or too short');
     }
     return sentAt + reply.windowMs - WINDOW_MARGIN_MS;
@@ -917,7 +924,8 @@ export class HubInterlock {
    * as a start does. Returns that generation, or the refusal; other companies have no pilot authority.
    */
   pilotInjectAuthority(approved: IdentityRecord, generation?: number): { generation?: number; code?: string } {
-    if (!this.isHubCompany(approved.company)) return {};
+    // A generation captured at admission outlives the scope: a company removed from it since must refuse, not pass.
+    if (!this.isHubCompany(approved.company)) return generation === undefined ? {} : { code: 'hub_company_frozen' };
     let authority: { mode: CompanyMode; generation: number };
     try { authority = this.store.companyMode(approved.company!); } catch { return { code: 'hub_identity_unavailable' }; }
     if (authority.mode !== 'hub' || (generation !== undefined && authority.generation !== generation)) return { code: 'hub_company_frozen' };
@@ -949,10 +957,10 @@ export class HubInterlock {
     };
   }
   report(fact: HubFact): void { void this.hub.report(fact).catch(() => { /* the journal keeps the fact for later delivery */ }); }
-  abandon(operationKey: string, code: string): boolean {
+  abandon(operationKey: string, code: string, company?: string): boolean {
     try {
       return !!this.store.persistTransition(operationKey, () => this.store.markAbandoned(operationKey, code), entry => {
-        this.report({ operationKey, state: 'abandoned', version: entry.version, outcome: code });
+        this.report({ operationKey, state: 'abandoned', version: entry.version, outcome: code, ...(company && { company }) });
       });
     } catch { return false; /* the reservation stays until recovery; it never authorizes a second write */ }
   }
@@ -1150,7 +1158,7 @@ class ManagedStartGate implements HubWriteGate {
       const runtime = state.runtime;
       this.interlock.store.supervise(this.operationKey, liveProof ?? (() => !!runtime?.active && state.runtime === runtime
         && (!nativeTurn || !runtime.activeTurnId || runtime.activeTurnId === nativeTurn)));
-      this.interlock.report({ operationKey: this.operationKey, state: 'admitted', version: entry.version, ...(nativeTurn && { nativeTurn }) });
+      this.interlock.report({ operationKey: this.operationKey, state: 'admitted', version: entry.version, ...(this.approved.company && { company: this.approved.company }), ...(nativeTurn && { nativeTurn }) });
     } catch { /* journal keeps `intent`: dispatch-uncertain until a fact or recovery */ }
   }
   ended(outcome: string, nativeTurn?: string, persisted?: () => void): void {
@@ -1159,17 +1167,17 @@ class ManagedStartGate implements HubWriteGate {
     this.interlock.store.recordProviderResult(this.operationKey, outcome, nativeTurn, entry => {
       persisted?.();
       const turn = entry.nativeTurn ?? nativeTurn;
-      this.interlock.report({ operationKey: this.operationKey, state: 'terminal', version: entry.version, outcome, ...(turn && { nativeTurn: turn }) });
+      this.interlock.report({ operationKey: this.operationKey, state: 'terminal', version: entry.version, outcome, ...(this.approved.company && { company: this.approved.company }), ...(turn && { nativeTurn: turn }) });
     });
   }
   close(): void {
     if (this.phase !== 'authorized') return;
     this.phase = 'closed';
-    this.interlock.abandon(this.operationKey, 'hub_not_written');
+    this.interlock.abandon(this.operationKey, 'hub_not_written', this.approved.company);
   }
   private refuse(code: string): never {
     this.phase = 'closed';
-    this.interlock.abandon(this.operationKey, code);
+    this.interlock.abandon(this.operationKey, code, this.approved.company);
     throw new HubWriteRefused(code, code === 'hub_cancelled');
   }
   // The intent existed only for the synchronous step before the write, which did not happen.
@@ -1177,7 +1185,7 @@ class ManagedStartGate implements HubWriteGate {
     this.phase = 'closed';
     try {
       const entry = this.interlock.store.revokeUnwrittenIntent(this.operationKey, reason);
-      this.interlock.report({ operationKey: this.operationKey, state: 'abandoned', version: entry.version, outcome: reason });
+      this.interlock.report({ operationKey: this.operationKey, state: 'abandoned', version: entry.version, outcome: reason, ...(this.approved.company && { company: this.approved.company }) });
     } catch { /* intent stays: dispatch-uncertain, resolved by recovery, never retried */ }
   }
 }
@@ -1250,12 +1258,12 @@ export function hubPilotService(company: string = DEFAULT_HUB_COMPANY): import('
 }
 /**
  * One service connection per company, each bound to its own company (MC-A1). The company comes from the interlock's own
- * record (the identity's company, the journal row of a fact, the decision context), never from a caller's field, and
+ * record (the identity's company, the company the writing gate stamped on a fact, the decision context), never from a caller's field, and
  * only a company in the Hub scope has a connection: any other is refused as unavailable. The per-call authority of the
  * Hub side (review round 2, blocker 3) is MC-A2.
  */
 export function hubClientByCompany(
-  store: Pick<HubInterlockStore, 'journalCompany'>, hubCompanies: () => Iterable<string>,
+  hubCompanies: () => Iterable<string>,
   serviceOf: (company: string) => import('./hubService').HubServiceApi | undefined,
 ): { apiFor: (company: string | undefined) => import('./hubService').HubServiceApi | undefined; hub: HubClient } {
   const apiFor = (company: string | undefined) => company && [...hubCompanies()].includes(company) ? serviceOf(company) : undefined;
@@ -1263,9 +1271,9 @@ export function hubClientByCompany(
   const hub: HubClient = {
     prepareAdmission: request => ownerAdmission(request)?.prepareAdmission(request) ?? Promise.reject(new HubUnavailable()),
     admit: request => ownerAdmission(request)?.admit(request) ?? Promise.reject(new HubUnavailable()),
-    decide: (transitionId, decision, expectedGeneration, context) => apiFor(context?.company ?? DEFAULT_HUB_COMPANY)?.decide(transitionId, decision, expectedGeneration, context)
+    decide: (transitionId, decision, expectedGeneration, context) => apiFor(context?.company)?.decide(transitionId, decision, expectedGeneration, context)
       ?? Promise.reject(new HubUnavailable()),
-    report: fact => apiFor(store.journalCompany(fact.operationKey) ?? DEFAULT_HUB_COMPANY)?.report(fact) ?? Promise.reject(new HubUnavailable()),
+    report: fact => apiFor(fact.company)?.report(fact) ?? Promise.reject(new HubUnavailable()),
   };
   return { apiFor, hub };
 }
@@ -1277,7 +1285,7 @@ export function hubInterlock(): HubInterlock {
   // The Hub scope: the default company plus every company the store records an authority for. Read each time.
   const hubCompanies = (): string[] => [DEFAULT_HUB_COMPANY, ...store.hubAuthorityCompanies().filter(each => each !== DEFAULT_HUB_COMPANY)];
   if (!hubPilotService()) return instance = new HubInterlock({ store, hubCompanies });
-  const { apiFor, hub } = hubClientByCompany(store, hubCompanies, hubPilotService);
+  const { apiFor, hub } = hubClientByCompany(hubCompanies, hubPilotService);
   return instance = new HubInterlock({ store, hub, hubCompanies, reconcilePilot: company => {
     const { HubAdapter } = require('./hubAdapter') as typeof import('./hubAdapter');
     const { preserveRecoveredReceipt } = require('./detachedSend') as typeof import('./detachedSend');

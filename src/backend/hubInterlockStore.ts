@@ -758,10 +758,6 @@ export class HubInterlockStore {
     return this.read(db => (db.prepare("SELECT company FROM hub_company_authority WHERE mode <> 'legacy' ORDER BY company").all() as { company: string }[])
       .map(row => row.company));
   }
-  /** The company a journal row was written for, or undefined when no row names one. */
-  journalCompany(opKey: string): string | undefined {
-    return (this.read(db => db.prepare('SELECT company FROM hub_journal_company WHERE op_key=?').get(opKey)) as { company: string } | undefined)?.company;
-  }
   setCompanyMode(company: string, mode: CompanyMode, generation: number, transitionId?: string, expectedGeneration?: number): void {
     if (!['legacy', 'frozen', 'hub'].includes(mode) || !Number.isSafeInteger(generation) || generation < 0) throw Error('hub_company_mode_invalid');
     this.transaction(db => {
