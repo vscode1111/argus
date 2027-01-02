@@ -179,7 +179,18 @@ export function lookupManagedApproval(store: AgentGraph, message: Record<string,
   return current.approval;
 }
 
+/** A-GRANT: the holder-grant check of an offline answer. None until a grant module installs one, so nothing changes by default. */
+let grantAnswerCheck: ((state: SessionState, message: Record<string, unknown>) => string | undefined) | undefined;
+export function setGrantAnswerCheck(check: typeof grantAnswerCheck): void { grantAnswerCheck = check; }
+
 export function checkManagedApprovalAnswer(ws: WebSocket, state: SessionState, message: Record<string, unknown>): void {
+  if (message.grantProof !== undefined) {
+    // A grant proof is the only credential of this path: it never rides along with the edge proof.
+    if (message.approvalProof !== undefined) throw Error('approval_proof_ambiguous');
+    const code = grantAnswerCheck ? grantAnswerCheck(state, message) : 'approval_unavailable';
+    if (code) throw Error(code);
+    return;
+  }
   if (!isProtectedApproval(state)) {
     if (message.approvalProof !== undefined) throw Error('approval_unavailable');
     return;
