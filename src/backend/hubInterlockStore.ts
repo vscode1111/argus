@@ -90,6 +90,7 @@ export type IntentResult = { won: true } | { won: false; code: string; dispositi
 // after admission. They are reserved before the Hub is asked, so a terminal write always
 // has room (design "Journal capacity").
 export const UNITS_PER_OPERATION = 3;
+export interface CapacityTicket { opKey: string; launchId: string; principal: string; units: number; digest?: string; expiresAt: number }
 export const DEFAULT_JOURNAL_UNITS = 3 * 512;
 const SCHEMA_VERSION = 1;
 const KEY = /^[A-Za-z0-9_:.-]{1,200}$/;
@@ -168,6 +169,12 @@ function insertImportProof(db: Database, identityKey: string, transitionId: stri
     ON CONFLICT (identity_key, transition_id) DO UPDATE SET proof=excluded.proof, recorded_at=excluded.recorded_at,
       store_id=excluded.store_id, lost=excluded.lost, exit_id=excluded.exit_id`)
     .run(identityKey, transitionId, proof, Date.now(), authority.storeId, authority.lost ? 1 : 0, authority.exitId ?? null);
+}
+function selectTicket(db: Database, opKey: string): CapacityTicket | undefined {
+  const row = db.prepare('SELECT * FROM hub_capacity_ticket WHERE op_key=?').get(opKey) as
+    { op_key: string; launch_id: string; principal: string; units: number; digest: string | null; expires_at: number } | undefined;
+  return row && { opKey: row.op_key, launchId: row.launch_id, principal: row.principal, units: row.units, expiresAt: row.expires_at,
+    ...(row.digest !== null && { digest: row.digest }) };
 }
 function selectJournal(db: Database, opKey: string): JournalRecord | undefined {
   const row = db.prepare('SELECT * FROM hub_dispatch_journal WHERE op_key=?').get(key(opKey, 'operation')) as JournalRow | undefined;
@@ -254,6 +261,9 @@ const SCHEMA = `
     op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), disposition TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS hub_journal_company (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), company TEXT NOT NULL);
+  -- A1: room for one operation's three records, held before the Hub is asked; the digest is sealed once, when the input exists.
+  CREATE TABLE IF NOT EXISTS hub_capacity_ticket (op_key TEXT PRIMARY KEY, launch_id TEXT NOT NULL, principal TEXT NOT NULL,
+    units INTEGER NOT NULL, digest TEXT, expires_at REAL NOT NULL);
   CREATE TABLE IF NOT EXISTS hub_legacy_fence (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key),
     digest TEXT, confirmed INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS hub_legacy_recovery (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), context TEXT NOT NULL);
@@ -812,6 +822,45 @@ export class HubInterlockStore {
         AND (j.outcome='owner_lost' OR json_extract(e.disposition,'$.state')='terminal')))
       ORDER BY j.op_key`).all(key(company, 'company')) as JournalRow[]).map(journalFromRow));
   }
+  /**
+   * A1: a ticket holds room for the operation's records from before the Hub is asked until the journal row takes it over.
+   * One ticket per key; it carries no input digest until the final input exists, and the digest is sealed once. A replay returns the
+   * stored ticket and never renews an expired one, and an expired ticket no longer holds room.
+   */
+  openTicket(opKey: string, launchId: string, principal: string, now: number, ttlMs: number): CapacityTicket {
+    return this.transaction(db => {
+      const row = selectTicket(db, opKey);
+      if (row) {
+        if (row.launchId !== launchId || row.principal !== principal) throw Error('hub_idempotency_conflict');
+        if (row.expiresAt <= now) throw Error('hub_ticket_expired');
+        return row;
+      }
+      if (selectJournal(db, opKey)) throw Error('hub_idempotency_conflict');
+      if (this.heldUnits(db, now, opKey) + UNITS_PER_OPERATION > this.capacityUnits) throw Error('hub_journal_pressure');
+      db.prepare('INSERT INTO hub_capacity_ticket VALUES(?,?,?,?,NULL,?)').run(opKey, launchId, principal, UNITS_PER_OPERATION, now + ttlMs);
+      return selectTicket(db, opKey)!;
+    });
+  }
+  /** Seals the exact final input digest on the ticket: once. A second, different digest is a conflict; the same digest is a replay. */
+  sealTicket(opKey: string, digest: string, now: number): CapacityTicket {
+    return this.transaction(db => {
+      const row = selectTicket(db, opKey);
+      if (!row) throw Error('hub_ticket_unknown');
+      if (row.expiresAt <= now) throw Error('hub_ticket_expired');
+      if (row.digest === undefined) db.prepare('UPDATE hub_capacity_ticket SET digest=? WHERE op_key=?').run(digest, opKey);
+      else if (row.digest !== digest) throw Error('hub_idempotency_conflict');
+      return selectTicket(db, opKey)!;
+    });
+  }
+  ticketOf(opKey: string): CapacityTicket | undefined { return this.database(db => selectTicket(db, opKey)); }
+  releaseTicket(opKey: string): void { this.transaction(db => { db.prepare('DELETE FROM hub_capacity_ticket WHERE op_key=?').run(opKey); }); }
+  /** Units held by unfinished journal rows and by live tickets, leaving out one key. */
+  private heldUnits(db: Database, now: number, exceptKey: string): number {
+    const journal = (db.prepare("SELECT COALESCE(SUM(units),0) AS used FROM hub_dispatch_journal WHERE state <> 'acknowledged'").get() as { used: number }).used;
+    const tickets = (db.prepare('SELECT COALESCE(SUM(units),0) AS used FROM hub_capacity_ticket WHERE expires_at > ? AND op_key <> ?')
+      .get(now, exceptKey) as { used: number }).used;
+    return journal + tickets;
+  }
   usedUnits(): number {
     const row = this.database(db => db.prepare("SELECT COALESCE(SUM(units),0) AS used FROM hub_dispatch_journal WHERE state <> 'acknowledged'").get());
     return (row as { used: number }).used;
@@ -822,7 +871,7 @@ export class HubInterlockStore {
    * unchanged with created false: the same operation is never reserved twice.
    */
   reserve(opKey: string, identityKey: string, digest: string, owner: JournalOwner, legacyDigest?: string,
-    authority?: PilotReservation, recovery?: Omit<LegacyRecovery, 'digest'>): { created: boolean; record: JournalRecord } {
+    authority?: PilotReservation, recovery?: Omit<LegacyRecovery, 'digest'>, ticketNow: number = Date.now()): { created: boolean; record: JournalRecord } {
     return this.transaction(db => {
       const existing = selectJournal(db, opKey);
       if (existing) {
@@ -835,9 +884,15 @@ export class HubInterlockStore {
         const refusal = this.pilotRefusal(db, authority);
         if (refusal) throw Error(refusal);
       }
-      const used = (db.prepare("SELECT COALESCE(SUM(units),0) AS used FROM hub_dispatch_journal WHERE state <> 'acknowledged'")
-        .get() as { used: number }).used;
-      if (used + UNITS_PER_OPERATION > this.capacityUnits) throw Error('hub_journal_pressure');
+      // A ticket for this key is the room already held: its digest must be sealed and equal, and it is gone once the row exists.
+      const ticket = selectTicket(db, opKey);
+      if (ticket) {
+        if (ticket.expiresAt <= ticketNow) throw Error('hub_ticket_expired');
+        if (ticket.digest === undefined) throw Error('hub_ticket_unsealed');
+        if (ticket.digest !== digest) throw Error('hub_idempotency_conflict');
+      }
+      if (this.heldUnits(db, ticketNow, opKey) + UNITS_PER_OPERATION > this.capacityUnits) throw Error('hub_journal_pressure');
+      if (ticket) db.prepare('DELETE FROM hub_capacity_ticket WHERE op_key=?').run(opKey);
       const now = Date.now();
       if (existing) {
         db.prepare(`UPDATE hub_dispatch_journal SET state='reserved', units=?, outcome=NULL, owner_pid=?, owner_instance=?,
@@ -859,7 +914,9 @@ export class HubInterlockStore {
     if (authority?.mode !== 'hub' || authority.generation !== expected.generation) return 'hub_company_frozen';
     for (const identity of [expected.identity, ...(expected.caller ? [expected.caller] : [])]) {
       const current = selectIdentity(db, identity.key);
-      if (current?.state !== 'managed' || current.version !== identity.version || current.company !== expected.company
+      // A1: a fresh launch reserves while its identity is still the pending one of its own transition.
+      if (identity.state === 'pending' ? current?.state !== 'pending' || current.transitionId !== identity.transitionId || current.company !== expected.company
+        : current?.state !== 'managed' || current.version !== identity.version || current.company !== expected.company
         || current.bindingGeneration !== identity.bindingGeneration) return 'hub_identity_changed';
     }
     if (expected.cancellation !== undefined && selectCancellation(db, expected.identity.key) !== expected.cancellation) return 'hub_cancelled';

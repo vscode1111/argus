@@ -161,8 +161,15 @@ export interface HubAdmitOptions {
 }
 
 const ADMIT_TIMEOUT_MS = 1500;
+/** A1: an unsealed capacity ticket releases its room after this long. */
+const TICKET_TTL_MS = 30_000;
 export const WINDOW_MARGIN_MS = 1000;
 
+export interface ForwardGates {
+  agent?: (company: string) => boolean;
+  launch?: (company: string) => boolean;
+  owner?: (company: string, role: string) => boolean;
+}
 export interface HubInterlockOptions {
   store: HubInterlockStore;
   hub?: HubClient;
@@ -181,6 +188,15 @@ export interface HubInterlockOptions {
    */
   hubCompanies?: () => Iterable<string>;
   reconcilePilot?: (company: string) => Promise<void>;
+  /**
+   * A1 forward gates, all closed when absent (the live defaults). `agent`: an agent start of a managed child is sent to the Hub with
+   * its authenticated caller key. `launch`: a fresh managed launch may start. `owner`: an owner start of a Work or Review binding.
+   */
+  forward?: ForwardGates;
+  /** The session an agent token belongs to, from the graph's own token table; absent or undefined means unauthenticated. */
+  resolveCaller?: (token: unknown) => string | undefined;
+  /** How long a capacity ticket holds its room without being sealed. */
+  ticketTtlMs?: number;
   /** Tests only: when this host booted (epoch ms); defaults to the system uptime. */
   bootedAt?: number;
 }
@@ -238,6 +254,8 @@ function fenceBefore(state: SessionState, receipt: number): void {
 /** What admission saw; every commit compares the live state against it. */
 interface AdmittedTarget {
   state: SessionState;
+  /** A1: the authenticated session of an agent caller; the Hub admits an agent start only with it. */
+  callerKey?: string;
   input: TurnInput;
   kind: HubWriteKind;
   principal: HubPrincipal;
@@ -281,6 +299,9 @@ export class HubInterlock {
   private readonly pilotCompany?: string;
   private readonly hubCompanies?: () => Iterable<string>;
   private readonly reconcilePilot?: (company: string) => Promise<void>;
+  private readonly forward?: ForwardGates;
+  private readonly resolveCaller?: (token: unknown) => string | undefined;
+  private readonly ticketTtlMs: number;
   private readonly owner: JournalOwner = { pid: process.pid, instance: randomUUID() };
   private readonly launches = new WeakMap<SessionState, string>();
   private readonly principals = new WeakMap<object, { principal: HubPrincipal; token?: unknown }>();
@@ -312,6 +333,9 @@ export class HubInterlock {
     this.pilotCompany = options.pilotCompany;
     this.hubCompanies = options.hubCompanies;
     this.reconcilePilot = options.reconcilePilot;
+    this.forward = options.forward;
+    this.resolveCaller = options.resolveCaller;
+    this.ticketTtlMs = options.ticketTtlMs ?? TICKET_TTL_MS;
     // Only a reservation whose process is gone becomes unknown (row 13); a live peer keeps its own.
     this.store.recoverDeadReservations(this.owner, options.alive ?? processAlive);
     // An intent or admitted row from an earlier boot becomes terminal (owner_lost), so startup reconciliation can report it.
@@ -776,9 +800,10 @@ export class HubInterlock {
     }
     if (this.isHubCompany(identity.record.company)) {
       const authority = this.store.companyMode(identity.record.company!);
-      if (identity.kind === 'launch') refuse('hub_s3b_only', 'Fresh managed launches require S3b');
+      if (identity.kind === 'launch' && !this.forward?.launch?.(identity.record.company!)) refuse('hub_s3b_only', 'Fresh managed launches require S3b');
       if (authority.mode !== 'hub') refuse('hub_company_frozen', 'Pilot authority is not active');
       target.pilotGeneration = authority.generation;
+      this.forwardChecks(target, identity);
     }
     if (identity.kind === 'managed') this.checkApproved(target, identity.record);
     if (target.pilotGeneration !== undefined && this.reconcilePilot) {
@@ -793,7 +818,8 @@ export class HubInterlock {
           { previousTurn: { pid, startedAt, name } });
       }
     }
-    const operationKey = this.reserveOperation(target, identity.record, options.admission?.operationKey);
+    const operationKey = this.reserveOperation(target, identity.record, options.admission?.operationKey,
+      target.pilotGeneration !== undefined && this.forwardStart(target, identity));
     const deadline = await this.authorize(operationKey, target, identity.record).catch((error: unknown) => {
       throw error instanceof HubStartRefused ? new HubStartRefused(error.code, error.message, error.disposition, true) : error;
     });
@@ -817,18 +843,27 @@ export class HubInterlock {
   }
   // A caller's stable operation ID names the same right on every retry: a repeat never gets
   // a second key, and returns the stored disposition instead of calling the Hub again.
-  private reserveOperation(target: AdmittedTarget, record: IdentityRecord, callerKey?: string): string {
+  private reserveOperation(target: AdmittedTarget, record: IdentityRecord, callerKey?: string, ticketed = false): string {
     const operationKey = callerKey ? 'op:' + createHash('sha256').update(callerKey).digest('hex').slice(0, 48) : randomUUID();
+    const digest = digestOf(record.key, target.input);
     let reserved: ReturnType<HubInterlockStore['reserve']>;
     try {
-      reserved = this.store.reserve(operationKey, record.key, digestOf(record.key, target.input), this.owner, undefined,
+      // A1: the room is held first (the ticket carries no digest), then the exact final input is sealed on it, then the row is reserved.
+      // A replayed key that already has its journal row skips the ticket and gets its stored disposition below.
+      const at = this.now();
+      if (ticketed && !this.store.journal(operationKey)) {
+        this.store.openTicket(operationKey, target.launchKey ?? operationKey, target.principal, at, this.ticketTtlMs);
+        this.store.sealTicket(operationKey, digest, at);
+      }
+      reserved = this.store.reserve(operationKey, record.key, digest, this.owner, undefined,
         target.pilotGeneration === undefined ? undefined : { company: record.company!, generation: target.pilotGeneration,
-          identity: record, cancellation: target.durableGenerations.get(record.key) });
+          identity: record, cancellation: target.durableGenerations.get(record.key) }, undefined, at);
     }
     catch (error) {
       const code = (error as Error).message;
       if (code === 'hub_journal_pressure') refuse(code, 'Journal pressure: no room to record this operation');
       if (code === 'hub_idempotency_conflict') refuse(code, 'This operation ID was already used for different input');
+      if (code === 'hub_ticket_expired' || code === 'hub_ticket_unsealed') refuse(code, 'The capacity ticket for this operation is not usable');
       if (['hub_company_frozen', 'hub_identity_changed', 'hub_cancelled'].includes(code)) refuse(code, 'Pilot authority changed before reservation');
       refuse('hub_identity_unavailable', 'Managed identity uncertain: the dispatch journal is unavailable');
     }
@@ -883,8 +918,30 @@ export class HubInterlock {
     if (write && this.store.persistTransition(operationKey, write)) return;
     refuse('hub_admission_unknown', 'Hub admission outcome unknown: the journal write is still pending');
   }
+  /** A1: whether this start goes through the capacity ticket and carries a caller key (the forward agent route, or a fresh launch). */
+  private forwardStart(target: AdmittedTarget, identity: Identity): boolean {
+    const company = identity.kind === 'local' ? undefined : identity.record.company;
+    if (!company) return false;
+    return identity.kind === 'launch' || target.principal === 'agent' && !!this.forward?.agent?.(company);
+  }
+  /** A1 refusals that run before any reservation: the caller must be authenticated, and the owner's forward start must be open. */
+  private forwardChecks(target: AdmittedTarget, identity: Identity): void {
+    if (identity.kind === 'local' || !this.forward) return;
+    const company = identity.record.company!;
+    if (target.principal === 'agent' && this.forward.agent?.(company)) {
+      const caller = this.resolveCaller?.(target.token);
+      const node = caller ? this.callerNode(caller) : undefined;
+      if (!caller || !node || node.company !== company) refuse('hub_caller_unauthenticated', 'The caller is not an authenticated member of this company');
+      target.callerKey = caller;
+    }
+    if (target.principal === 'owner-ui' && identity.kind === 'managed') {
+      const role = this.callerNode(identity.record.key)?.node.role;
+      if (role && role !== 'super' && !this.forward.owner?.(company, role)) refuse('hub_owner_forward_closed', 'Owner starts of this binding are not open');
+    }
+  }
   private admissionRequest(operationKey: string, target: AdmittedTarget, record: IdentityRecord): HubAdmissionRequest {
     return { operationKey, digest: digestOf(record.key, target.input), identityKey: record.key, company: record.company,
+      ...(target.callerKey && { callerKey: target.callerKey }),
       ...(record.key.startsWith('launch:') && { launchId: record.key }),
       bindingGeneration: record.bindingGeneration, principal: target.principal, kind: 'start', expectedMode: record.mode };
   }
@@ -1264,11 +1321,14 @@ export function hubPilotService(company: string = DEFAULT_HUB_COMPANY): import('
 export function hubClientByCompany(
   hubCompanies: () => Iterable<string>,
   serviceOf: (company: string) => import('./hubService').HubServiceApi | undefined,
+  forwardAgent?: (company: string) => boolean,
 ): { apiFor: (company: string | undefined) => import('./hubService').HubServiceApi | undefined; hub: HubClient } {
   // The default company is always in the scope (the production scope lists it first), so it needs no store read.
   const apiFor = (company: string | undefined) => company === DEFAULT_HUB_COMPANY || company && [...hubCompanies()].includes(company)
     ? serviceOf(company) : undefined;
-  const ownerAdmission = (request: HubAdmissionRequest) => request.principal === 'owner-ui' ? apiFor(request.company) : undefined;
+  // A1: an agent start is routed only with its authenticated caller key and only for a company whose forward agent gate is open.
+  const ownerAdmission = (request: HubAdmissionRequest) => request.principal === 'owner-ui' ? apiFor(request.company)
+    : request.principal === 'agent' && request.callerKey && request.company && forwardAgent?.(request.company) ? apiFor(request.company) : undefined;
   const hub: HubClient = {
     prepareAdmission: request => ownerAdmission(request)?.prepareAdmission(request) ?? Promise.reject(new HubUnavailable()),
     admit: request => ownerAdmission(request)?.admit(request) ?? Promise.reject(new HubUnavailable()),
