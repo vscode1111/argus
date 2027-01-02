@@ -87,6 +87,37 @@ test('MC-A1 ordinary proof: a session of a Hub company is ordinary in its own co
   assert.deepEqual([wide.interlock.ordinary('codex:a-2'), wide.interlock.ordinary('codex:b-2')], [true, true]);
 });
 
+test('MC-A1 + S7.3: the captured ordinary proof is per company, with that company\'s own mode generation', () => {
+  const env = setup(['alpha', 'beta']);
+  env.store.setCompanyMode('alpha', 'hub', 3);
+  env.store.setCompanyMode('beta', 'hub', 5);
+  env.join('codex:a-owner', 'goal-a', 'alpha'); env.join('codex:a-target', 'goal-a2', 'alpha');
+  env.join('codex:b-owner', 'goal-b', 'beta'); env.join('codex:b-target', 'goal-b2', 'beta');
+  const alpha = env.interlock.ordinaryDelegation('codex:a-owner', 'codex:a-target');
+  const beta = env.interlock.ordinaryDelegation('codex:b-owner', 'codex:b-target');
+  assert.ok(alpha && beta, 'each company gets a proof');
+  assert.equal(JSON.parse(alpha.proof).company, 'alpha');
+  assert.equal(JSON.parse(alpha.proof).generation, 3);
+  assert.equal(JSON.parse(beta.proof).company, 'beta');
+  assert.equal(JSON.parse(beta.proof).generation, 5, 'the generation is the company\'s own, not the first company\'s');
+  assert.equal(env.interlock.ordinaryDelegation('codex:a-owner', 'codex:b-target'), undefined, 'an owner and a target of two companies are never one proof');
+  // A freeze of one company refuses only its own captured proof.
+  env.store.setCompanyMode('beta', 'frozen', 6);
+  assert.doesNotThrow(() => alpha.check());
+  assert.throws(() => beta.check(), error => error instanceof HubWriteRefused);
+  // A company outside the scope has no proof, and pilotManaged reads the scope, not one fixed company.
+  const narrow = setup(['alpha']);
+  narrow.store.setCompanyMode('beta', 'hub', 1);
+  narrow.join('codex:b2-owner', 'goal-b', 'beta'); narrow.join('codex:b2-target', 'goal-b2', 'beta');
+  assert.equal(narrow.interlock.ordinaryDelegation('codex:b2-owner', 'codex:b2-target'), undefined);
+  const managed = setup(['alpha', 'beta']);
+  managed.store.setCompanyMode('beta', 'hub', 1);
+  managed.store.recordFirst('codex:b3', 'plain', 'beta');
+  managed.store.beginTransition('codex:b3', 'adopt', 'adopt-b3', 'beta');
+  assert.equal(managed.interlock.pilotManaged('codex:b3'), true, 'a pending adopt in beta is management evidence');
+  assert.equal(setup(['alpha']).interlock.pilotManaged('codex:b3'), false);
+});
+
 test('MC-A1 classify: a frozen Hub company keeps its plain record, and a company outside the scope does not', () => {
   const evidence = company => ({ kind: 'company', company });
   const run = (scope, company) => {
