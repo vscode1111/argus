@@ -77,7 +77,8 @@ export function detachedCommand(store: AgentGraph, msg: Record<string, unknown>,
   // SP-S7.3: while the interlock is active the policy follows the company the target is stored under; the company the request
   // asserts is only checked against it. A target that is not stored keeps the asserted company, and its claim fails closed.
   const stored = hubInterlockActive() ? storedCompany(store, msg.sessionId) : undefined;
-  if (stored === PILOT && msg.company !== PILOT) return Promise.reject(Error('agent_forbidden'));
+  // Either mismatch is refused before a policy is chosen.
+  if (stored !== undefined && msg.company !== stored) return Promise.reject(Error('agent_forbidden'));
   if ((stored ?? msg.company) === PILOT && hubInterlockActive()) {
     try {
       if (hubInterlock().store.companyMode('scub111g').mode !== 'legacy') {
@@ -121,12 +122,13 @@ function ordinaryRoute(graph: AgentGraph, msg: Record<string, unknown>): Route |
   const { sessionId, operationId } = msg;
   const owner = findAgentState(msg.agentToken)?.sessionId;
   if (typeof sessionId !== 'string' || typeof operationId !== 'string' || !owner || owner === sessionId) return;
+  const interlock = hubInterlock();
+  // A queue request for a target the pilot positively manages is refused by the pilot route before the receipt ledger is opened.
+  // A target that is only not proved ordinary (frozen, for one) still lets an exact replay of a stored local request through.
+  if (msg.type === 'sendWhenIdle' && (pilotSlotHolder(graph, owner) || interlock.pilotManaged(sessionId))) return;
   const receipts = detachedReceipts(graph.file);
   if (!receipts) return;
   const { operationKeyOf } = require('./hubAdapter') as typeof import('./hubAdapter');
-  const interlock = hubInterlock();
-  // A queue request whose target is not proved ordinary is refused by the pilot route, which reads no receipt first.
-  if (msg.type === 'sendWhenIdle' && (pilotSlotHolder(graph, owner) || !interlock.ordinaryDelegation(owner, sessionId))) return;
   if (interlock.store.journal(operationKeyOf(operationId))) return;
   const stored = receipts.provenance(operationId);
   if (stored?.hub) return;
@@ -361,7 +363,8 @@ async function detachedCommandOriginal(store: AgentGraph, msg: Record<string, un
     }
     const created = receipts.enqueueIdle({ operation: operationId, session: sessionId, owner, company, goal, key, revision,
       stop: selected.stop, expires: Date.now() + idleQueue!.ttl, text, binding: identity, digest, predecessor,
-      route: route?.delegation ? 'ordinary' : 'legacy', proof: route?.delegation?.proof }, idleQueue!.limits);
+      route: route?.delegation ? 'ordinary' : 'legacy', proof: route?.delegation?.proof,
+      ...(route?.delegation && { generation: Number(JSON.parse(route.delegation.proof).generation) }) }, idleQueue!.limits);
     if (!created && route?.delegation) {
       // A replay re-arms only the row this very proof enqueued. The receipt must be this request's own (session, binding and
       // digest) before anything is cancelled; a different row is fenced by a cancel that names that receipt, and it needs a fresh operation.
@@ -469,7 +472,24 @@ function queueLimit(name: string, fallback: number, maximum: number): number {
 
 type RowRoute = 'legacy' | 'hold' | 'cancel' | OrdinaryDelegation;
 /** What a scan learned about the Hub: after one failed read every later Hub-dependent row of that scan is held without another read. */
-interface HubScan { down: boolean; mode?: string }
+interface HubScan { down: boolean; mode?: string; generation?: number }
+/** The company mode and generation, read once per scan and fail-fast; one failure marks the scan down. */
+function scanMode(scan: HubScan): { mode: string; generation: number } | undefined {
+  if (scan.down) return undefined;
+  try {
+    const store = hubInterlock().store;
+    if (scan.mode === undefined) store.failFastReads(() => { const current = store.companyMode(PILOT); scan.mode = current.mode; scan.generation = current.generation; });
+    return { mode: scan.mode!, generation: scan.generation! };
+  } catch { scan.down = true; return undefined; }
+}
+/** An ordinary row whose mode generation is no longer the company's, or whose company is legacy: it can never dispatch. */
+function provablyStale(row: { company: string; route: string | null; route_proof: string | null }, scan: HubScan): boolean {
+  if (row.route !== 'ordinary' || row.company !== PILOT || unreadRoute(row)) return false;
+  const current = scanMode(scan);
+  if (!current) return false;
+  if (current.mode === 'legacy') return true;
+  try { return Number(JSON.parse(row.route_proof ?? '{}').generation) !== current.generation; } catch { return true; }
+}
 /** The decision that needs no Hub read: another company, or an inactive interlock. */
 const unreadRoute = (row: { company: string; route: string | null }): 'legacy' | 'cancel' | undefined =>
   row.company !== PILOT || !hubInterlockActive() ? row.route === 'ordinary' ? 'cancel' : 'legacy' : undefined;
@@ -486,7 +506,8 @@ export function rowRoute(row: { company: string; owner: string; session: string;
   try {
     const interlock = hubInterlock();
     return interlock.store.failFastReads((): RowRoute => {
-      const mode = scan.mode ??= interlock.store.companyMode(PILOT).mode;
+      const mode = scanMode(scan)?.mode;
+      if (!mode) throw Error('hub_identity_unavailable');
       if (mode === 'legacy') return row.route === 'ordinary' ? 'cancel' : 'legacy';
       if (row.route !== 'ordinary' || !row.route_proof || mode !== 'hub') return 'hold';
       const current = interlock.ordinaryDelegation(row.owner, row.session);
@@ -580,7 +601,7 @@ class IdleQueue {
           continue;
         }
         if (row.outcome && row.outcome !== 'success') { ledger.cancelIdle(row.operation); continue; }
-        if (unreadRoute(row) === 'cancel') { ledger.cancelIdle(row.operation); continue; }
+        if (unreadRoute(row) === 'cancel' || provablyStale(row, scan)) { ledger.cancelIdle(row.operation); continue; }
         if (heads.has(row.session)) continue;
         heads.add(row.session);
         // The receipt snapshot saves a slot. Native admission still takes the transactional fence.

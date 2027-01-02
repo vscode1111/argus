@@ -439,6 +439,23 @@ export class HubInterlock {
     return ordinaryRecord(snapshot.record) ? { storeId: snapshot.storeId, generation: snapshot.generation, version: snapshot.record?.version ?? 0 } : undefined;
   }
   /**
+   * SP-S7.3: positive evidence that the pilot manages this session: a binding of it, a team binding of its goal, a co-member
+   * whose binding is in flight, or a managed or pending identity. False is only "not shown to be managed". An unreadable
+   * store throws; it is never read as either answer.
+   */
+  pilotManaged(sessionId: string): boolean {
+    const company = this.pilotCompany;
+    if (!company) return false;
+    const id = canonicalSessionId(sessionId);
+    const membership = this.membershipOf(id);
+    const snapshot = this.store.ordinarySnapshot(id, company);
+    if (!snapshot) throw new HubWriteRefused('hub_identity_unavailable', false);
+    return snapshot.bindings.some(binding => binding.identityKey === id
+        || binding.company === company && membership.goals.some(each => teamBound([binding], each.goal)))
+      || snapshot.record?.state === 'managed' || snapshot.record?.state === 'pending'
+      || snapshot.inFlight.some(other => this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal)));
+  }
+  /**
    * SP-S7.3: the proof that a delegation is ordinary work, captured once. The caller and the target are both disjoint from
    * the pilot (each with the ordinary proof, in hub mode), and the proof names the store, the company's mode generation and
    * both record versions. `check()` reads it again and refuses on any difference, so a freeze, an adoption or a release that

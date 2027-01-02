@@ -32,6 +32,8 @@ export interface IdleRequest {
   binding: string; digest: string; predecessor: string | null | undefined;
   /** How the entry routed this row (SP-S7.3): under the pilot's ordinary proof, or as before with no Hub authority. */
   route: 'legacy' | 'ordinary'; proof?: string;
+  /** The company mode generation the proof was taken under: queued ordinary rows of an earlier generation are settled at enqueue. */
+  generation?: number;
 }
 type IdleSummaryRow = Pick<IdleRequest, 'operation' | 'session' | 'company' | 'goal' | 'key' | 'owner' | 'stop' | 'expires' | 'revision' | 'binding'>
   & { route: 'legacy' | 'ordinary' | null; route_proof: string | null };
@@ -151,6 +153,12 @@ export class DetachedReceipts {
       if (db.prepare('SELECT 1 FROM detached_send_v1 WHERE operation=?').get(row.operation)) return false;
       if (row.predecessor === undefined) throw Error('idle_predecessor_unproven');
       this.expireIdleRows(db);
+      // A row whose proof is of an earlier mode generation can never dispatch; a new row must not chain to it, because its
+      // expiry or cancellation would cancel the successor.
+      if (row.route === 'ordinary' && row.generation !== undefined) {
+        db.prepare(`UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE session=? AND state='queued' AND route='ordinary'
+          AND COALESCE(json_extract(route_proof,'$.generation'),-1)<>?`).run(row.session, row.generation);
+      }
       const usage = db.prepare(`SELECT count(*) AS total, coalesce(sum(bytes),0) AS bytes,
         coalesce(sum(session=?),0) AS target, coalesce(sum(CASE WHEN session=? THEN bytes ELSE 0 END),0) AS targetBytes,
         coalesce(sum(company=?),0) AS company, coalesce(sum(CASE WHEN company=? THEN bytes ELSE 0 END),0) AS companyBytes
@@ -212,16 +220,29 @@ export class DetachedReceipts {
 
   /** Queued rows enqueued under an ordinary proof. A build from before routes existed would arm and dispatch them without it. */
   ordinaryQueued(): number {
-    if (!this.idleEnabled) return 0;
-    return this.database(db => Number((db.prepare("SELECT count(*) AS n FROM detached_idle WHERE state='queued' AND route='ordinary'")
-      .get() as { n: number }).n), 'read');
+    return this.database(db => this.ordinaryCount(db), 'read');
+  }
+
+  /**
+   * The durable count, read from the table itself and not from whether this handle enabled the queue: a table that cannot
+   * hold an ordinary row (absent, or without route columns) counts 0 in a ledger that could be read; an unreadable ledger throws.
+   */
+  private ordinaryCount(db: ReceiptDatabase): number {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='detached_idle'").get()) return 0;
+    if (!(db.prepare('PRAGMA table_info(detached_idle)').all() as { name: string }[]).some(column => column.name === 'route')) return 0;
+    return Number((db.prepare("SELECT count(*) AS n FROM detached_idle WHERE state='queued' AND route='ordinary'").get() as { n: number }).n);
   }
 
   /** Cancels every queued ordinary row, so that no reader of this ledger that ignores the recorded proof can dispatch one. */
   settleOrdinaryIdle(): number {
-    if (!this.idleEnabled) return 0;
-    return this.queueTransaction(db => Number(db.prepare(
-      "UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE state='queued' AND route='ordinary'").run().changes));
+    return this.queueTransaction(db => {
+      if (this.ordinaryCount(db) === 0) return 0;
+      // The receipts of those rows are proven unwritten, so the drain inventory does not count them as open sends; the public
+      // disposition stays the queue's ('cancelled').
+      db.prepare(`UPDATE detached_send_v1 SET status='refused' WHERE status='prepared' AND operation IN
+        (SELECT operation FROM detached_idle WHERE state='queued' AND route='ordinary')`).run();
+      return Number(db.prepare("UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE state='queued' AND route='ordinary'").run().changes);
+    });
   }
 
   idleTerminal(session: string, turn: string, outcome: NativeOutcome): void {
