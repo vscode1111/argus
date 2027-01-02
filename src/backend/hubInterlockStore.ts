@@ -389,8 +389,8 @@ export class HubInterlockStore {
   }
   private transaction<T>(action: (db: Database) => T): T { return this.database(db => inImmediateTransaction(db, action)); }
   /** A read that never creates a missing ledger: a missing file at the path is not this store. */
-  private read<T>(action: (db: Database) => T): T {
-    try { return withDurableLedger(this.file, action, { failFast: this.retryingWrite, readOnly: true }); } catch (error) {
+  private read<T>(action: (db: Database) => T, failFast = this.retryingWrite): T {
+    try { return withDurableLedger(this.file, action, { failFast, readOnly: true }); } catch (error) {
       if (!fs.existsSync(this.file)) throw refusal('hub_store_authority_changed', NOT_THIS_STORE);
       throw error;
     }
@@ -754,9 +754,9 @@ export class HubInterlockStore {
    * `companyMode` reports for every company after lost state is not a company entering Hub mode. A row is written
    * only by the owner's transition path, so this list never grows by itself (MC-A1).
    */
-  hubAuthorityCompanies(): string[] {
+  hubAuthorityCompanies(options: { failFast?: boolean } = {}): string[] {
     return this.read(db => (db.prepare("SELECT company FROM hub_company_authority WHERE mode <> 'legacy' ORDER BY company").all() as { company: string }[])
-      .map(row => row.company));
+      .map(row => row.company), options.failFast);
   }
   setCompanyMode(company: string, mode: CompanyMode, generation: number, transitionId?: string, expectedGeneration?: number): void {
     if (!['legacy', 'frozen', 'hub'].includes(mode) || !Number.isSafeInteger(generation) || generation < 0) throw Error('hub_company_mode_invalid');

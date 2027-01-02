@@ -27,6 +27,7 @@ HubServiceClient.prototype.call = async function (method, args) {
 after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
 const fact = (operationKey, company) => ({ operationKey, state: 'terminal', version: 1, ...(company && { company }) });
+const until = async (predicate, ms = 3000) => { const end = Date.now() + ms; while (!predicate()) { if (Date.now() > end) assert.fail('condition timed out'); await new Promise(resolve => setTimeout(resolve, 5)); } };
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setTimeout(resolve, 10)); };
 
 test('MC-A1 singleton: a report reaches the real adapter of its own company, default then Beta then default', async () => {
@@ -59,11 +60,17 @@ test('MC-A1 singleton: a locked store neither blocks nor throws in the report ca
     await settle();
     assert.deepEqual(wire.slice(before).map(each => [each.operationKey, each.company]), [['op-lock-default', hub.DEFAULT_HUB_COMPANY]],
       'the default company is reported without reading the store');
-    // Another company needs the scope read; that read fails in the promise, never in the caller, and nothing is sent.
+    // Another company needs the scope read: it fails fast inside its promise, sends nothing, and holds up neither
+    // the next report nor the event loop while the lock is still held.
     const sync = Date.now();
+    let timerAt = 0;
+    setTimeout(() => { timerAt = Date.now(); }, 10);
     assert.doesNotThrow(() => interlock.report(fact('op-lock-beta', 'beta')));
-    assert.ok(Date.now() - sync < 500, 'the caller is not held by the scope read');
-    await settle(); // the deferred scope read waits out the lock and fails inside its own promise
+    assert.doesNotThrow(() => interlock.report(fact('op-lock-default-2', hub.DEFAULT_HUB_COMPANY)));
+    await until(() => wire.some(each => each.operationKey === 'op-lock-default-2'));
+    await until(() => timerAt > 0);
+    assert.ok(Date.now() - sync < 1000, `the default report and a timer ran promptly behind the locked Beta read (${Date.now() - sync} ms)`);
+    await settle();
   } finally { locker.exec('ROLLBACK'); locker.close(); }
   assert.ok(!wire.some(each => each.operationKey === 'op-lock-beta'), 'nothing was sent for the company whose scope could not be read');
 });

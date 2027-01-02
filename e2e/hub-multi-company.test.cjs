@@ -170,6 +170,26 @@ test('MC-A1 startup recovery: a failing company-mode read for one company does n
   assert.deepEqual(calls, ['beta'], 'beta is still reconciled, and the first failure is reported');
 });
 
+test('MC-A1 startup recovery: without a Hub client an unreadable first company does not use up the store-wide retry', async () => {
+  const env = setup(['alpha', 'beta']);
+  env.store.setCompanyMode('alpha', 'hub', 1);
+  env.store.setCompanyMode('beta', 'hub', 1);
+  const original = env.store.companyMode.bind(env.store);
+  let reads = 0, retries = 0;
+  env.store.companyMode = company => { if (++reads === 1) throw Error('mode_read_failed'); return original(company); };
+  env.store.retryTransitions = () => { retries++; };
+  await assert.rejects(env.interlock.recoverPilotAtStartup(), /mode_read_failed/);
+  assert.equal(retries, 1, 'the healthy second company still triggers the one retry');
+  // And a healthy pair retries once, not twice.
+  const healthy = setup(['alpha', 'beta']);
+  healthy.store.setCompanyMode('alpha', 'hub', 1);
+  healthy.store.setCompanyMode('beta', 'hub', 1);
+  let again = 0;
+  healthy.store.retryTransitions = () => { again++; };
+  await healthy.interlock.recoverPilotAtStartup();
+  assert.equal(again, 1);
+});
+
 test('MC-A1 store scope: only recorded authority rows other than legacy name a company, and lost state adds none', () => {
   const env = setup([]);
   assert.deepEqual(env.store.hubAuthorityCompanies(), []);
@@ -178,6 +198,20 @@ test('MC-A1 store scope: only recorded authority rows other than legacy name a c
   env.store.setCompanyMode('beta', 'frozen', 2);
   env.store.setCompanyMode('alpha', 'hub', 1);
   assert.deepEqual(env.store.hubAuthorityCompanies(), ['alpha', 'beta']);
+});
+
+test('MC-A1 store scope: the fail-fast scope read refuses at once on a locked ledger', () => {
+  const env = setup([]);
+  env.store.setCompanyMode('beta', 'hub', 1);
+  const { DatabaseSync } = require('node:sqlite');
+  const locker = new DatabaseSync(env.store.file);
+  locker.exec('BEGIN EXCLUSIVE');
+  try {
+    const started = Date.now();
+    assert.throws(() => env.store.hubAuthorityCompanies({ failFast: true }), /locked|busy/i);
+    assert.ok(Date.now() - started < 1000, 'no busy wait');
+  } finally { locker.exec('ROLLBACK'); locker.close(); }
+  assert.deepEqual(env.store.hubAuthorityCompanies({ failFast: true }), ['beta']);
 });
 
 test('MC-A1 store scope: a store in lost state adds no company to the scope, although it reports every company frozen', () => {

@@ -343,9 +343,8 @@ export class HubInterlock {
       try {
         if (this.store.companyMode(company).mode === 'legacy') continue;
         if (this.reconcilePilot) await this.reconcilePilot(company);
-        else if (!reconciled) this.store.retryTransitions();
+        else if (!reconciled) { reconciled = true; this.store.retryTransitions(); }
       } catch (error) { failures.push(error); }
-      reconciled = true;
     }
     if (failures.length) throw failures[0];
   }
@@ -1288,8 +1287,10 @@ export function hubInterlock(): HubInterlock {
   const store = new HubInterlockStore(hubInterlockDbPath());
   // The Hub scope: the default company plus every company the store records an authority for. Read each time.
   const hubCompanies = (): string[] => [DEFAULT_HUB_COMPANY, ...store.hubAuthorityCompanies().filter(each => each !== DEFAULT_HUB_COMPANY)];
+  // The routing client's scope never waits on a locked store: a busy store reads as unreadable and the call is refused.
+  const routedCompanies = (): string[] => [DEFAULT_HUB_COMPANY, ...store.hubAuthorityCompanies({ failFast: true }).filter(each => each !== DEFAULT_HUB_COMPANY)];
   if (!hubPilotService()) return instance = new HubInterlock({ store, hubCompanies });
-  const { apiFor, hub } = hubClientByCompany(hubCompanies, hubPilotService);
+  const { apiFor, hub } = hubClientByCompany(routedCompanies, hubPilotService);
   return instance = new HubInterlock({ store, hub, hubCompanies, reconcilePilot: company => {
     const { HubAdapter } = require('./hubAdapter') as typeof import('./hubAdapter');
     const { preserveRecoveredReceipt } = require('./detachedSend') as typeof import('./detachedSend');
