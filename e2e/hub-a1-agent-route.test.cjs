@@ -96,10 +96,11 @@ test('the journal row takes the ticket over: the sealed digest must match, and t
 // --- the interlock: closed by default, open per gate -------------------------------------------------------------------------------
 test('live defaults: with no forward gates an agent start carries no caller key and opens no ticket', async () => {
   const { store, admits, interlock } = world();
+  let opened = 0; const open = store.openTicket.bind(store); store.openTicket = (...args) => { opened++; return open(...args); };
   await send(interlock);
   assert.equal(admits.length, 1);
   assert.equal(admits[0].callerKey, undefined);
-  assert.equal(store.ticketOf(opKeyOf('call-1')), undefined);
+  assert.equal(opened, 0, 'no ticket is opened while the forward gates are closed');
 });
 test('the agent route needs an authenticated caller of the same company, and refuses before any Hub call', async () => {
   const { admits, interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN });
