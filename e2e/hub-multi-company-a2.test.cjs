@@ -178,3 +178,64 @@ test('an unbound reconcile looks an unknown operation up under the journal compa
   assert.deepEqual(calls.filter(c => c.method === 'lookup').map(c => c.args.company), ['alpha']);
   assert.equal(store.unsettled('alpha').length, 0, 'the operation was settled');
 });
+
+// Round 2, finding 2: the three receipt lookups of getDetachedReceipt, driven through an unbound connection. Each hop is one row, so a
+// hop that drops the company fails its own row: the existing-disposition refresh, the terminal receipt check and the unknown record.
+{
+  const { operationKeyOf } = require(path.join(out, 'backend/hubAdapter'));
+  const SELECTION = { providerId: 'codex', model: 'm', effort: 'low', thinking: false };
+  const SUPER = 'codex:super1', WORK = 'codex:work1', OWNER = { pid: process.pid, instance: 'a2' };
+  let receiptFiles = 0;
+  function receiptFixture(answers) {
+    const store = new HubInterlockStore(path.join(dir, `receipt-${++receiptFiles}.sqlite`)); store.setCompanyMode('alpha', 'hub', 1);
+    const manage = (key, node, mode) => { store.recordFirst(key, 'plain'); store.beginTransition(key, 'adopt', 't-' + key.replace(/[^A-Za-z0-9]/g, ''), 'alpha');
+      store.resolveTransition(key, 't-' + key.replace(/[^A-Za-z0-9]/g, ''), 'commit', { bindingGeneration: 1, selection: SELECTION, mode, node }); };
+    manage(SUPER, { nodeKey: 'super', role: 'super', workspace: 'D:/w/super' }, 'full-access');
+    manage(WORK, { team: 'task-1', nodeKey: 'work', role: 'work', workspace: 'D:/w/work', parent: 'super' }, 'edit');
+    const { calls, client } = channel(answers);
+    const adapter = new HubAdapter({ company: 'alpha', store, hub: svc.serviceHub(client, {}), owner: OWNER, resolveCaller: token => token === 'token-super' ? SUPER : undefined,
+      pilotSupervisor: () => SUPER, dispatch: async () => ({ nativeTurn: 't' }), stopDecision: async () => ({}), cancel: () => {}, captureStop: () => undefined, interrupt: () => {} });
+    const opKey = operationKeyOf('op-r');
+    const receipt = () => adapter.getDetachedReceipt({ type: 'getDetachedReceipt', operationId: 'op-r', sessionId: WORK, company: 'alpha', goal: 'task-1', key: 'work', agentToken: 'token-super' });
+    return { store, calls, opKey, receipt };
+  }
+  const lookupsOf = calls => calls.filter(c => c.method === 'lookup').map(c => c.args.company);
+  const remote = (over = {}) => args => ({ operationKey: args.operationKey, state: 'terminal', version: 2, nativeTurn: 't1', outcome: 'completed', ...over });
+
+  test('an unbound receipt lookup refreshes an existing disposition under the adapter company', async () => {
+    const { store, calls, opKey, receipt } = receiptFixture({ lookup: remote() });
+    store.reserve(opKey, WORK, 'fingerprint', OWNER); store.markUnknown(opKey);
+    store.recordExistingDisposition(opKey, { operationKey: opKey, state: 'admitted', version: 1, nativeTurn: 't1' });
+    await receipt();
+    assert.deepEqual(lookupsOf(calls), ['alpha']);
+    assert.equal(store.existingDisposition(opKey).state, 'terminal', 'the refreshed proof was kept');
+  });
+
+  test('an unbound receipt lookup checks a terminal record with the Hub under the adapter company', async () => {
+    const { store, calls, opKey, receipt } = receiptFixture({ lookup: remote({ version: 9 }) });
+    store.reserve(opKey, WORK, 'fingerprint', OWNER); store.claimIntent(opKey, () => undefined);
+    store.markAdmitted(opKey, 't1'); store.markTerminal(opKey, 'completed', 't1');
+    assert.equal(store.journal(opKey).state, 'terminal', 'precondition: a terminal record');
+    await receipt();
+    assert.deepEqual(lookupsOf(calls), ['alpha']);
+    assert.equal(store.journal(opKey).state, 'acknowledged', 'the matching Hub answer settled the record');
+  });
+
+  test('an unbound receipt lookup resolves an unknown record under the adapter company', async () => {
+    const { store, calls, opKey, receipt } = receiptFixture({ lookup: remote({ version: 1 }) });
+    store.reserve(opKey, WORK, 'fingerprint', OWNER); store.markUnknown(opKey);
+    const reply = await receipt();
+    assert.deepEqual(lookupsOf(calls), ['alpha']);
+    assert.notEqual(reply.status, 'dispatch-unknown', 'the Hub answer reached the receipt');
+  });
+}
+
+test('an unbound reconcile reports a locally abandoned operation under the journal company', async () => {
+  const store = new HubInterlockStore(path.join(dir, 'recover-report.sqlite')); store.setCompanyMode('alpha', 'hub', 1);
+  store.recordFirst('codex:rep', 'plain'); store.beginTransition('codex:rep', 'adopt', 't-rep', 'alpha');
+  store.reserve('op:rep', 'codex:rep', 'fingerprint', { pid: process.pid, instance: 'a2' }); store.markUnknown('op:rep');
+  const { calls, client } = channel({ lookup: args => ({ operationKey: args.operationKey, state: 'authorized', version: 1 }) });
+  await HubAdapter.reconcile(store, svc.serviceHub(client, {}), 'alpha');
+  assert.deepEqual(calls.filter(c => c.method === 'report').map(c => [c.args.company, c.args.state]), [['alpha', 'abandoned']]);
+  assert.equal(store.unsettled('alpha').length, 0);
+});
