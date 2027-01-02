@@ -14,6 +14,8 @@ import { HubShadowStore, type ShadowRow } from './hubShadowStore';
 // being logged. The observer sends an end only after a Hub observation acknowledgement. If the end reply is lost,
 // the same version and outcome can be replayed.
 export const SHADOW_COMPANY = 'scub111g';
+/** MC-A2: the companies a production shadow may observe. Closed: a forward company is added by its own decision, not here. */
+export const SHADOW_COMPANIES: readonly string[] = [SHADOW_COMPANY];
 
 export interface ShadowSend {
   operationId: string; company: string; sessionId: string; callerKey: string; expectedMode?: string; text: string;
@@ -224,7 +226,7 @@ export class HubShadow {
     const fresh = (at: number, age: number) => Date.now() - at < age;
     if (this.cache && fresh(this.cache.at, ttl) && this.cache.generations.has(sessionId)) return this.cache.generations.get(sessionId);
     // A cache miss needs a fresh projection before it can count as an absent binding.
-    const projection = await this.bounded(this.options.hub.projection());
+    const projection = await this.bounded(this.options.hub.projection(this.options.company));
     const generations = new Map<string, number>();
     for (const b of [projection.super, ...projection.teams.flatMap(t => t.bindings)]) if (b) generations.set(b.sessionId, b.bindingGeneration);
     this.cache = { at: Date.now(), generations };
@@ -266,7 +268,7 @@ export class HubShadow {
   private async end(row: ShadowRow): Promise<Called> {
     const { store, hub } = this.options;
     try {
-      await this.bounded(hub.report({ operationKey: row.opKey, state: row.endState!, version: 1, ...(row.endOutcome && { outcome: row.endOutcome }) }));
+      await this.bounded(hub.report({ operationKey: row.opKey, company: row.company, state: row.endState!, version: 1, ...(row.endOutcome && { outcome: row.endOutcome }) }));
       return 'ok';
     } catch (error) {
       const code = this.noteRefusal(error, row.opKey, 'end');
@@ -315,19 +317,22 @@ export class HubShadow {
 }
 
 // --- the production instance ----------------------------------------------------------
-let instance: HubShadow | undefined;
+const instances = new Map<string, HubShadow>();
 let override: HubShadow | undefined;
 /** The process's shadow, or undefined when no Hub directory is configured. Callers check the switch first. */
-export function hubShadow(): HubShadow | undefined {
+export function hubShadow(company: string = SHADOW_COMPANY): HubShadow | undefined {
   if (override) return override;
-  if (instance) return instance;
+  if (!SHADOW_COMPANIES.includes(company)) return undefined;
+  const known = instances.get(company);
+  if (known) return known;
   const data = hubDataDir();
   if (!data) return undefined;
   const client = new HubServiceClient({ data, keys: vaultServiceKey, callTimeoutMs: 2000, connectTimeoutMs: 2000 });
-  const hub = serviceHub(client, { company: SHADOW_COMPANY, onCallRefusal: (code, method) => console.warn(`[hub-shadow] shadow_call_refused:${code} ${method}`) });
+  const hub = serviceHub(client, { company, onCallRefusal: (code, method) => console.warn(`[hub-shadow] shadow_call_refused:${code} ${method}`) });
   const db = process.env.ARGUS_HUB_SHADOW_DB || join(dirname(CONFIG_PATH), 'hub-shadow.sqlite');
-  instance = new HubShadow({ company: SHADOW_COMPANY, hub, store: new HubShadowStore(db), isLegacy: () => isLegacy(SHADOW_COMPANY) });
-  return instance;
+  const created = new HubShadow({ company, hub, store: new HubShadowStore(db), isLegacy: () => isLegacy(company) });
+  instances.set(company, created);
+  return created;
 }
 function isLegacy(company: string): boolean {
   const { hubInterlockEnabled, hubInterlock } = require('./hubInterlock') as typeof import('./hubInterlock');

@@ -270,9 +270,9 @@ export class HubServiceClient {
 /** What the lookup of an operation returns: the Hub's disposition for a key (the Hub never answers `refused`). */
 export interface HubDisposition { operationKey: string; state: 'unknown-key' | 'authorized' | 'abandoned' | 'admitted' | 'terminal'; version?: number; nativeTurn?: string; outcome?: string }
 export interface HubLookup {
-  lookup(operationKey: string): Promise<HubDisposition>;
+  lookup(operationKey: string, company?: string): Promise<HubDisposition>;
   /** Connects first, so a caller can time the lookup alone; a failed connect throws `HubUnavailable`. */
-  prepareLookup?(operationKey: string): Promise<() => Promise<HubDisposition>>;
+  prepareLookup?(operationKey: string, company?: string): Promise<() => Promise<HubDisposition>>;
 }
 
 /** `team.projection`: the super and every team's bindings with approved selection (design M2b `getAgentGraph`). */
@@ -285,7 +285,7 @@ export interface HubProjection {
   company: string; super: ProjectedBinding | null;
   teams: { obligationId: string; alias: string; state: string; supervisor: string; bindings: ProjectedBinding[] }[]; omitted: string[];
 }
-export interface HubProjectionApi { projection(): Promise<HubProjection> }
+export interface HubProjectionApi { projection(company?: string): Promise<HubProjection> }
 
 /** `shadow.observe`: what Argus did for a detached send. A retry resends these fields byte for byte. */
 export interface ShadowObserveArgs {
@@ -298,12 +298,15 @@ export interface HubShadowApi extends HubProjectionApi {
   /** The end of an observed, admitted send: only a terminal or abandoned fact releases the Hub's shadow occupancy. */
   report(fact: HubFact): Promise<void>;
 }
-export type HubServiceApi = HubClient & Required<Pick<HubClient, 'prepareAdmission'>> & HubLookup & HubShadowApi & { pilotProjection(): Promise<HubProjection> };
+export type HubServiceApi = HubClient & Required<Pick<HubClient, 'prepareAdmission'>> & HubLookup & HubShadowApi & { pilotProjection(company?: string): Promise<HubProjection> };
 
 // --- request shapes. The Hub validates every request with a strict schema (extra or missing fields are refused as
 // `invalid_arguments`), so each shape is built here, in one place, and a conformance test runs them through the Hub's
 // own schemas. Hub refusal codes carry no `hub_` prefix; local refusals do.
 export const HUB_UNSUPPORTED = 'hub_request_unsupported';
+/** MC-A2: a call names no company and the connection has none, or names another than the connection's own. Nothing is sent. */
+export const HUB_COMPANY_UNKNOWN = 'hub_company_unknown';
+export const HUB_COMPANY_MISMATCH = 'hub_company_mismatch';
 const bounded = (value: string | undefined, max: number): string | undefined => value === undefined ? undefined : value.slice(0, max) || undefined;
 
 /** Undefined when Argus cannot state this request in the Hub's terms (the generic path has no caller session). */
@@ -323,7 +326,7 @@ export function admitArgs(company: string, request: HubAdmissionRequest): Record
 }
 export function decideArgs(company: string, transitionId: string, decision: 'commit' | 'abort', expectedGeneration: number | undefined,
   context: HubDecisionContext): Record<string, unknown> {
-  return { company, transitionId, decision, kind: 'import', identityKey: context.identityKey,
+  return { company, transitionId, decision, kind: context.kind, identityKey: context.identityKey,
     ...(expectedGeneration !== undefined && { expectedGeneration }) };
 }
 export function reportArgs(company: string, fact: HubFact): Record<string, unknown> {
@@ -352,7 +355,11 @@ function dispositionReply(body: Record<string, unknown>, operationKey: string): 
 /** Hub refusals that commit nothing and mean the call itself is wrong or switched off: logged apart from decisions. */
 export const DEFINITE_CALL_REFUSALS = ['unknown_method', 'invalid_arguments'];
 export interface ServiceHubOptions {
-  company: string;
+  /**
+   * Binds the connection to one company: a call naming another is refused before it is sent. Without it the company comes from each
+   * call (the request, fact or decision context, which the interlock stamps from its own record), and a call naming none is refused.
+   */
+  company?: string;
   /** Called for a definite call refusal (`unknown_method`, `invalid_arguments`) with the method that drew it. */
   onCallRefusal?: (code: string, method: string) => void;
 }
@@ -362,7 +369,17 @@ export interface ServiceHubOptions {
  * A refusal on `admit` is a definite refusal; everything else keeps the error classes above.
  */
 export function serviceHub(client: Pick<HubServiceClient, 'call'> & Partial<Pick<HubServiceClient, 'ready'>>, options: ServiceHubOptions): HubServiceApi {
-  const { company } = options;
+  const bound = options.company;
+  const routeOf = (named?: string): string => {
+    const routed = named ?? bound;
+    if (!routed) throw new HubRefusal(HUB_COMPANY_UNKNOWN, 'The call names no company');
+    if (bound !== undefined && routed !== bound) throw new HubRefusal(HUB_COMPANY_MISMATCH, 'The call names another company than this connection');
+    return routed;
+  };
+  const admitArgsOf = (request: HubAdmissionRequest): { args?: Record<string, unknown>; refusal?: string } => {
+    try { return { args: admitArgs(routeOf(request.company), request) }; }
+    catch (error) { if (error instanceof HubRefusal) return { refusal: error.code }; throw error; }
+  };
   const transport = client.call.bind(client);
   const call = async (method: string, args: unknown, send = transport): Promise<unknown> => {
     try { return await send(method, args); }
@@ -372,7 +389,8 @@ export function serviceHub(client: Pick<HubServiceClient, 'call'> & Partial<Pick
     }
   };
   const admit = async (request: HubAdmissionRequest, args: Record<string, unknown> | undefined,
-    send?: HubServiceClient['call']): Promise<HubAdmissionReply> => {
+    send?: HubServiceClient['call'], refusal?: string): Promise<HubAdmissionReply> => {
+    if (refusal) return { result: 'refused', code: refusal };
     if (!args) return { result: 'refused', code: HUB_UNSUPPORTED };
     try {
       const body = replyRecord(await call('admit', args, send));
@@ -388,29 +406,30 @@ export function serviceHub(client: Pick<HubServiceClient, 'call'> & Partial<Pick
     catch (error) { if (error instanceof HubRefusal) return { result: 'refused', code: error.code }; throw error; }
   };
   return {
-    admit: request => admit(request, admitArgs(company, request)),
+    admit: request => { const { args, refusal } = admitArgsOf(request); return admit(request, args, undefined, refusal); },
     async prepareAdmission(request) {
-      const args = admitArgs(company, request);
+      const { args, refusal } = admitArgsOf(request);
       const send = args && await client.ready?.();
-      return () => admit(request, args, send);
+      return () => admit(request, args, send, refusal);
     },
     decide: async (transitionId, decision, expectedGeneration, context) => {
       // The M2 Hub decides imports only; any other transition stays pending, like a lost reply.
       if (!context || context.kind !== 'import') throw new HubRefusal(HUB_UNSUPPORTED, 'The Hub decides imports only');
-      return await call('decide', decideArgs(company, transitionId, decision, expectedGeneration, context)) as HubDecision;
+      return await call('decide', decideArgs(routeOf(context.company), transitionId, decision, expectedGeneration, context)) as HubDecision;
     },
     report: async (fact: HubFact) => {
-      const body = replyRecord(await call('report', reportArgs(company, fact)));
+      const body = replyRecord(await call('report', reportArgs(routeOf(fact.company), fact)));
       if (body.operationKey !== fact.operationKey || typeof body.applied !== 'boolean' || !Number.isSafeInteger(body.version)
         || body.state !== fact.state || (body.version as number) < fact.version) throw new HubOutcomeUnknown();
     },
-    lookup: async operationKey => dispositionReply(replyRecord(await call('lookup', lookupArgs(company, operationKey))), operationKey),
-    async prepareLookup(operationKey) {
+    lookup: async (operationKey, named) => dispositionReply(replyRecord(await call('lookup', lookupArgs(routeOf(named), operationKey))), operationKey),
+    async prepareLookup(operationKey, named) {
+      const company = routeOf(named);
       const send = await client.ready?.();
       return async () => dispositionReply(replyRecord(await call('lookup', lookupArgs(company, operationKey), send)), operationKey);
     },
-    projection: async () => await call('team.projection', projectionArgs(company)) as HubProjection,
-    pilotProjection: async () => await call('team.pilot-projection', projectionArgs(company)) as HubProjection,
-    observe: async args => await call('shadow.observe', args) as ShadowObserveReply,
+    projection: async named => await call('team.projection', projectionArgs(routeOf(named))) as HubProjection,
+    pilotProjection: async named => await call('team.pilot-projection', projectionArgs(routeOf(named))) as HubProjection,
+    observe: async args => await call('shadow.observe', { ...args, company: routeOf(args.company) }) as ShadowObserveReply,
   };
 }
