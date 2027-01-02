@@ -373,7 +373,8 @@ test('13 an answer with the right proof passes; an accept needs a delegated cate
 
 test('14 an offline answer naming a different option, directory, command, generation, turn, interaction or grant is refused', async t => {
   const cases = [
-    ['wrong option', w => undefined, { decision: 'accept-always' }, 'hub_grant_required'],
+    ['wrong option', w => undefined, { decision: 'accept-always' }, 'approval_unavailable'],
+    ['decline not offered', w => { w.state.ix = { ...w.state.ix, options: ['accept'] }; }, {}, 'hub_grant_required'],
     ['no decision', w => undefined, { decision: undefined }, 'approval_unavailable'],
     ['directory', w => { w.state.ix = { ...w.state.ix, cwd: 'D:\\other' }; }, {}, 'approval_unavailable'],
     ['command', w => { w.state.ix = { ...w.state.ix, command: 'git push' }; }, {}, 'approval_unavailable'],
@@ -422,7 +423,7 @@ test('15 the approval check: a grant proof is refused by default, beside an edge
   // A protected approval (the classification is injected here) reaches the grant check and its answer counts.
   approval.setGrantAnswerCheck(grantAnswerCheck(w.grants, () => true));
   assert.equal(run({}), 'no error');
-  assert.equal(run({ response: { decision: 'accept-always' } }), 'hub_grant_required', 'a wrong option');
+  assert.equal(run({ response: { decision: 'accept-always' } }), 'approval_unavailable', 'a wrong option');
   assert.equal(run({ id: 'i-2' }), 'approval_unavailable', 'another interaction');
   assert.equal(run({ agentToken: 'other' }), 'hub_grant_required', 'another caller');
   assert.equal(run({ grantProof: '0'.repeat(64) }), 'approval_unavailable', 'a wrong proof');
@@ -492,6 +493,73 @@ test('22 a renewal reply that names another version, digest, generation or an ea
   assert.equal(shorter.ok, true);
   shorter.w.clock.now = T0 + 3 * MIN;
   assert.equal(shorter.w.grants.holderGrant('tok', TARGET, 'stop'), undefined, 'the copy follows the Hub deadline');
+});
+
+// --- correction 1 ------------------------------------------------------------------------------------------------------
+test('23 what the grant is bound to is read before the send: a Stop or a rebind inside the request refuses the copy', async t => {
+  for (const [name, move] of [
+    ['cancellation generation', w => { w.state.cancel[TARGET] = 1; }],
+    ['target generation', w => { w.state.ids[TARGET] = { state: 'managed', bindingGeneration: 2 }; }],
+    ['holder generation', w => { w.state.ids[HOLDER] = { state: 'managed', bindingGeneration: 2 }; }],
+    ['target no longer managed', w => { w.state.ids[TARGET] = { state: 'unknown', bindingGeneration: 1 }; }],
+  ]) {
+    const w = world(t);
+    const moving = new HolderGrants({ ...w.transport, issue: async r => { const reply = await w.transport.issue(r); move(w); return reply; } }, w.facts);
+    moving.clock = () => w.clock.now;
+    assert.equal(await codeOf(() => moving.issue(w.args())), 'grant_target_moved', name);
+    assert.equal(moving.holderGrant('tok', TARGET, 'stop'), undefined, name);
+    assert.equal(moving.version('g-1'), undefined, `${name}: no copy`);
+  }
+  // Nothing moved: the copy is made with the value read before the send.
+  const quiet = world(t);
+  await quiet.grants.issue(quiet.args());
+  quiet.state.cancel[TARGET] = 1;
+  assert.equal(quiet.grants.holderGrant('tok', TARGET, 'stop'), undefined, 'a later Stop still ends it');
+});
+
+test('24 an accept names a command and a directory; without either it is refused, a decline is not', async t => {
+  for (const [name, ix] of [['no command', { command: undefined }], ['empty command', { command: '' }], ['no directory', { cwd: undefined }], ['empty directory', { cwd: '' }]]) {
+    const w = world(t);
+    await w.grants.issue(w.args());
+    w.state.ix = { ...w.state.ix, ...ix };
+    const proof = w.grants.answerProof('tok', TARGET);
+    assert.equal(w.grants.verifyAnswer({ agentToken: 'tok', targetKey: TARGET, interactionId: 'i-1', decision: 'accept', proof }), 'approval_unavailable', name);
+    assert.equal(w.grants.verifyAnswer({ agentToken: 'tok', targetKey: TARGET, interactionId: 'i-1', decision: 'decline', proof }), undefined, `${name}: a decline approves nothing`);
+  }
+});
+
+test('25 only accept and decline are answers, as on the edge path, even when the provider offers other options', async t => {
+  const w = world(t);
+  await w.grants.issue(w.args());
+  w.state.ix = { ...w.state.ix, options: ['accept', 'acceptForSession', 'decline', 'cancel'] };
+  const proof = w.grants.answerProof('tok', TARGET);
+  for (const decision of ['acceptForSession', 'cancel', 'ACCEPT', '', 1, null, {}]) {
+    assert.equal(w.grants.verifyAnswer({ agentToken: 'tok', targetKey: TARGET, interactionId: 'i-1', decision, proof }), 'approval_unavailable', String(decision));
+  }
+  assert.equal(w.grants.verifyAnswer({ agentToken: 'tok', targetKey: TARGET, interactionId: 'i-1', decision: 'decline', proof }), undefined);
+  assert.equal(w.grants.verifyAnswer({ agentToken: 'tok', targetKey: TARGET, interactionId: 'i-1', decision: 'accept', proof }), undefined);
+});
+
+test('26 a reply broader than the request is not adopted as broader', async t => {
+  const w = world(t);
+  const broad = over => new HolderGrants({ ...w.transport, issue: async r => ({ ...(await w.transport.issue(r)), ...over }) }, w.facts);
+  for (const [name, over] of [['another action', { actions: ['stop', 'steer'] }], ['another category', { approvalCategories: ['git.read', 'test.run'] }], ['no categories list', { approvalCategories: undefined }]]) {
+    const grants = broad(over); grants.clock = () => w.clock.now;
+    assert.equal(await codeOf(() => grants.issue(w.args({ grantId: `g-${name.replace(/ /g, '-')}`, actions: name === 'another category' ? ['approve'] : ['stop'], approvalCategories: name === 'another category' ? ['git.read'] : [] }))), 'grant_reply_broader', name);
+    assert.equal(grants.holderGrant('tok', TARGET, 'inject'), undefined, name);
+  }
+  // A narrower reply is taken as narrower.
+  const narrow = broad({ actions: ['stop'] }); narrow.clock = () => w.clock.now;
+  await narrow.issue(w.args({ grantId: 'g-narrow' }));
+  assert.ok(narrow.holderGrant('tok', TARGET, 'stop'));
+  assert.equal(narrow.holderGrant('tok', TARGET, 'inject'), undefined, 'the steer the Hub did not grant is not covered');
+  // A renewal reply that is broader is ignored.
+  const fake = fakeWorld(t);
+  await fake.grants.issue(fake.args({ actions: ['stop'], approvalCategories: [] }));
+  fake.clock.now = T0 + MIN;
+  fake.box.renewView = { actions: ['stop', 'steer'] };
+  assert.equal(await fake.grants.renew('g-1'), false);
+  assert.equal(fake.grants.version('g-1'), 1);
 });
 
 // --- the seam on the real interlock ------------------------------------------------------------------------------------

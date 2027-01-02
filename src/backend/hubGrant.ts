@@ -61,6 +61,8 @@ interface Copy {
   latestRenewal?: string;
 }
 
+const nonEmpty = (value: unknown) => typeof value === 'string' && value !== '';
+
 export class HolderGrants implements HubGrantStore {
   /** Tests replace the clock; it is the only time source. */
   clock: () => number = Date.now;
@@ -73,15 +75,19 @@ export class HolderGrants implements HubGrantStore {
   /** Ask the Hub for a grant. The window counts from this request's send time, not from the reply. */
   async issue(args: IssueArgs): Promise<string> {
     const sentAt = this.clock();
+    // What the grant is bound to is read before the send: every await after it is a window in which an owner Stop or a
+    // rebind can land, and a baseline read after the reply would absorb it.
+    const cancellation = this.facts.cancellation(args.targetKey), before = this.baseline(args.holderKey, args.targetKey);
     const view = await this.transport.issue({ company: args.company, grantId: args.grantId, holder: args.holder, holderGeneration: args.holderGeneration,
       target: args.target, targetGeneration: args.targetGeneration, operationKey: args.operationKey, nativeTurn: args.nativeTurn, actions: args.actions,
       approvalCategories: args.approvalCategories ?? [], callerKey: args.holderKey, sentAt });
     const problem = this.mismatch(view, args);
     if (problem) throw Error(problem);
+    if (this.baseline(args.holderKey, args.targetKey) !== before) throw Error('grant_target_moved');
     this.copies.set(args.grantId, { company: args.company, grantId: args.grantId, holderKey: args.holderKey, holder: args.holder, holderGeneration: view.holderGeneration,
       targetKey: args.targetKey, target: args.target, targetGeneration: view.targetGeneration, nativeTurn: view.nativeTurn, actions: view.actions,
       approvalCategories: view.approvalCategories, digest: view.grantDigest, version: view.version, expiresAt: this.deadline(view, sentAt),
-      cancellation: this.facts.cancellation(args.targetKey) });
+      cancellation });
     // A second grant for the same holder and target replaces the first (the Hub supersedes it): the old copy is void.
     for (const [id, other] of this.copies) if (id !== args.grantId && other.holderKey === args.holderKey && other.targetKey === args.targetKey) this.copies.delete(id);
     return args.grantId;
@@ -124,12 +130,21 @@ export class HolderGrants implements HubGrantStore {
     return reply.valid === true;
   }
 
+  /** The cancellation generation of the target and both binding generations, as one comparable value. */
+  private baseline(holderKey: string, targetKey: string) {
+    const holder = this.facts.identity(holderKey), target = this.facts.identity(targetKey);
+    return [this.facts.cancellation(targetKey), holder?.state, holder?.bindingGeneration, target?.state, target?.bindingGeneration].join('|');
+  }
   private deadline(view: GrantView, sentAt: number) { return Math.min(sentAt + grantWindowMs, Date.parse(view.expiresAt)); }
-  private mismatch(view: GrantView, want: { grantId: string; holder: string; holderGeneration: number; target: string; targetGeneration: number; nativeTurn: string }) {
+  private mismatch(view: GrantView, want: { grantId: string; holder: string; holderGeneration: number; target: string; targetGeneration: number; nativeTurn: string;
+    actions: readonly string[]; approvalCategories?: readonly string[] }) {
     if (view.state !== 'active') return 'grant_not_active';
     if (view.grantId !== want.grantId || view.holder !== want.holder || view.target !== want.target || view.holderGeneration !== want.holderGeneration
       || view.targetGeneration !== want.targetGeneration || view.nativeTurn !== want.nativeTurn) return 'grant_reply_mismatch';
     if (!Number.isFinite(Date.parse(view.expiresAt)) || !Array.isArray(view.actions) || typeof view.grantDigest !== 'string') return 'grant_reply_malformed';
+    // A reply may be narrower than the request, never broader: what the Hub names beyond it is not adopted.
+    if (!view.actions.every(action => want.actions.includes(action)) || !Array.isArray(view.approvalCategories)
+      || !view.approvalCategories.every(name => (want.approvalCategories ?? []).includes(name))) return 'grant_reply_broader';
     return undefined;
   }
 
@@ -181,8 +196,9 @@ export class HolderGrants implements HubGrantStore {
     const interaction = this.facts.interaction(request.targetKey);
     if (!interaction || interaction.id !== request.interactionId) return 'approval_unavailable';
     if (typeof request.proof !== 'string' || !/^[0-9a-f]{64}$/.test(request.proof)) return 'approval_proof_required';
-    // An answer names its decision: an approval of a command is accepted or declined, nothing else.
-    if (request.decision === undefined) return 'approval_unavailable';
+    // An answer is `accept` or `decline`, as on the edge path; an accept names the command and the directory it approves.
+    if (request.decision !== 'accept' && request.decision !== 'decline') return 'approval_unavailable';
+    if (request.decision === 'accept' && !(nonEmpty(interaction.command) && nonEmpty(interaction.cwd))) return 'approval_unavailable';
     if (!this.coversAnswer(copy, interaction, request.decision)) return 'hub_grant_required';
     return timingSafeEqual(Buffer.from(request.proof, 'hex'), Buffer.from(this.proofOf(copy, interaction), 'hex')) ? undefined : 'approval_unavailable';
   }
