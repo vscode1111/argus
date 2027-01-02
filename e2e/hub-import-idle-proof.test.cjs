@@ -87,7 +87,8 @@ function setup(t, { id = WORK, node = WORK_NODE, claudeSuper = false, seed, lost
   const patches = [
     [interlockModule, 'hubPilotService', () => ({ projection: async () => view })],
     [interlockModule, 'graphEvidence', () => evidence.current],
-    [detachedOwner, 'detachedReceipts', () => ({})],
+    // SP-S7.3: leaving for legacy settles the ordinary queue through the receipts, so the stand-in must answer it (nothing queued).
+    [detachedOwner, 'detachedReceipts', () => ({ settleOrdinaryIdle: () => 0 })],
   ];
   const saved = patches.map(([target, name, value]) => { const old = target[name]; target[name] = value; return [target, name, old]; });
   const states = [];
