@@ -27,10 +27,11 @@ const after_ = [];
 after(() => { for (const fn of after_) try { fn(); } catch { /* best effort */ } fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 // A fake service channel: records every call and answers the shape each method needs.
-function channel() {
-  const calls = [];
-  const client = { call: async (method, args) => {
+function channel(answers = {}) {
+  const calls = []; const ready = { count: 0 };
+  const client = { ready: async () => { ready.count++; return client.call; }, call: async (method, args) => {
     calls.push({ method, args });
+    if (answers[method]) return answers[method](args);
     switch (method) {
       case 'admit': return { result: 'authorized', operationKey: args.operationKey, windowMs: 1000, bindingGeneration: 1 };
       case 'report': return { operationKey: args.operationKey, applied: true, version: args.version, state: args.state };
@@ -40,7 +41,7 @@ function channel() {
       default: return { company: args.company, super: null, teams: [], omitted: [] };
     }
   } };
-  return { calls, client };
+  return { calls, client, ready };
 }
 const admit = (company, key = 'op-1') => ({ operationKey: key, digest: 'd', identityKey: 'codex:w', bindingGeneration: 1, principal: 'owner-ui', kind: 'start', ...(company && { company }) });
 const fact = (company, key = 'op-1') => ({ operationKey: key, state: 'terminal', version: 1, outcome: 'completed', ...(company && { company }) });
@@ -133,4 +134,47 @@ test('no company outside the Hub scope gets a connection through the routing cli
   await assert.rejects(hub.decide('t', 'commit', 1, context('ccs')), HubUnavailable);
   assert.deepEqual(opened, [], 'no connection was opened for a company outside the scope');
   assert.ok(apiFor('scub111g'));
+});
+
+// Correction 1, finding 3: a refused prepare never contacts the Hub (ready() would open and authenticate the connection).
+test('a refused prepareAdmission or prepareLookup neither connects nor sends', async () => {
+  for (const options of [{}, { company: 'alpha' }]) {
+    const { calls, client, ready } = channel(); const hub = svc.serviceHub(client, options);
+    const refusedCode = options.company ? 'hub_company_mismatch' : 'hub_company_unknown';
+    const request = options.company ? admit('beta') : admit();
+    assert.equal((await (await hub.prepareAdmission(request))()).code, refusedCode);
+    await assert.rejects(() => hub.prepareLookup('op', options.company ? 'beta' : undefined), error => error.code === refusedCode);
+    assert.equal(ready.count, 0, 'no connection was opened for a refused prepare');
+    assert.equal(calls.length, 0);
+  }
+  // Control: a routable prepare does connect, so the spy can see it.
+  const { client, ready } = channel(); const hub = svc.serviceHub(client, {});
+  await hub.prepareAdmission(admit('alpha')); await hub.prepareLookup('op', 'alpha');
+  assert.equal(ready.count, 2);
+});
+
+// Correction 1, finding 1: the company of an operation stays with it through the terminal report and through recovery.
+test('an unbound shadow reports the end of an observed operation under its own company', async () => {
+  const { HubShadowStore } = require(path.join(out, 'backend/hubShadowStore'));
+  const { calls, client } = channel({ 'team.projection': args => ({ company: args.company, super: null, omitted: [], teams: [{ obligationId: 'o', alias: 'task-1', state: 'open',
+    supervisor: 'codex:super1', bindings: [{ sessionId: 'codex:work1', bindingGeneration: 3, mode: 'edit', selection: { providerId: 'codex', model: 'm', effort: 'low', thinking: false },
+      node: { team: 'task-1', nodeKey: 'work', role: 'work', workspace: 'D:/w' } }] }] }) });
+  const hub = svc.serviceHub(client, {}); const store = new HubShadowStore(path.join(dir, 'shadow-end.sqlite'));
+  const shadow = new shadowModule.HubShadow({ company: 'alpha', hub, store, isLegacy: () => true, sweepMs: 1e6 });
+  shadow.observeSend({ operationId: 'op-end', company: 'alpha', sessionId: 'codex:work1', callerKey: 'codex:super1', text: 'hi', outcome: 'admitted', turnId: 't1', terminalOutcome: 'completed' });
+  for (let i = 0; i < 20 && !store.get('detached:op-end')?.ended; i++) { await new Promise(resolve => setImmediate(resolve)); await shadow.idle(); }
+  shadow.dispose();
+  assert.deepEqual(calls.filter(c => ['shadow.observe', 'report'].includes(c.method)).map(c => [c.method, c.args.company]), [['shadow.observe', 'alpha'], ['report', 'alpha']]);
+  assert.equal(store.get('detached:op-end').ended, true, 'the row was settled, so the Hub releases its shadow occupancy');
+});
+
+test('an unbound reconcile looks an unknown operation up under the journal company and settles it', async () => {
+  const store = new HubInterlockStore(path.join(dir, 'recover.sqlite')); store.setCompanyMode('alpha', 'hub', 1);
+  store.recordFirst('codex:rec', 'plain'); store.beginTransition('codex:rec', 'adopt', 't-rec', 'alpha');
+  store.reserve('op:rec', 'codex:rec', 'fingerprint', { pid: process.pid, instance: 'a2' }); store.markUnknown('op:rec');
+  assert.equal(store.unsettled('alpha').length, 1, 'precondition: one unsettled alpha operation');
+  const { calls, client } = channel({ lookup: args => ({ operationKey: args.operationKey, state: 'abandoned', version: 1 }) });
+  await HubAdapter.reconcile(store, svc.serviceHub(client, {}), 'alpha');
+  assert.deepEqual(calls.filter(c => c.method === 'lookup').map(c => c.args.company), ['alpha']);
+  assert.equal(store.unsettled('alpha').length, 0, 'the operation was settled');
 });

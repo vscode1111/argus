@@ -242,7 +242,7 @@ export class HubAdapter {
       // The connect runs under the client's own deadline; only the lookup spends this budget. Either failure fails closed,
       // and so does a reply that settles after the budget while the loop held the timer back (as admission checks).
       try {
-        const send = hub.prepareLookup ? await hub.prepareLookup(opKey) : () => hub.lookup(opKey);
+        const send = hub.prepareLookup ? await hub.prepareLookup(opKey, company) : () => hub.lookup(opKey, company);
         const sentAt = performance.now();
         disposition = await withTimeout(send, timeout);
         if (performance.now() - sentAt >= (timeout ?? 1500)) throw Error('hub_lookup_late');
@@ -299,7 +299,7 @@ export class HubAdapter {
           throw new AdapterError('hub_dispatch_pending');
         }
         if (state !== current.state && !(current.state === 'abandoned' && ['unknown-key', 'refused'].includes(state))) {
-          try { await withTimeout(hub.report({ operationKey: opKey, state: current.state, version: current.version,
+          try { await withTimeout(hub.report({ operationKey: opKey, company, state: current.state, version: current.version,
             nativeTurn: current.nativeTurn, outcome: current.outcome }), timeout); }
           catch { throw new AdapterError('hub_dispatch_pending'); }
         }
@@ -499,7 +499,7 @@ export class HubAdapter {
   }
   private fact(fact: Omit<HubFact, 'version'>, version: number): void {
     // Fire and forget: a lost fact is reconciled by lookup when the Hub is reached again.
-    void this.deps.hub.report({ ...fact, version }).then(() => {
+    void this.deps.hub.report({ company: this.deps.company, ...fact, version }).then(() => {
       if (fact.state !== 'admitted') this.deps.store.acknowledge(fact.operationKey);
     }).catch(() => { /* reconciled later */ });
   }
@@ -532,7 +532,7 @@ export class HubAdapter {
     const existing = this.deps.store.existingDisposition(opKey);
     if (existing) {
       if (existing.state !== 'terminal' && existing.state !== 'abandoned') try {
-        const disposition = await this.withTimeout(this.deps.hub.lookup(opKey));
+        const disposition = await this.withTimeout(this.deps.hub.lookup(opKey, this.deps.company));
         if (disposition.operationKey === opKey && (disposition.state === 'terminal' || disposition.state === 'abandoned')
           && (!existing.nativeTurn || disposition.nativeTurn === existing.nativeTurn)
           && (disposition.version ?? 0) >= (existing.version ?? 0)) this.deps.store.recordExistingDisposition(opKey, disposition);
@@ -549,7 +549,7 @@ export class HubAdapter {
           receipt = { operationId, status: 'terminal', turnId: saved.turnId, outcome: saved.outcome };
       } catch { /* The journal receipt remains when the ledger cannot be read. */ }
       try {
-        const remote = await this.withTimeout(this.deps.hub.lookup(opKey));
+        const remote = await this.withTimeout(this.deps.hub.lookup(opKey, this.deps.company));
         if (remote.operationKey !== opKey || remote.state !== 'terminal') return receipt;
         const recovered = record.outcome === OWNER_LOST && remote.nativeTurn && remote.outcome
           && (!record.nativeTurn || remote.nativeTurn === record.nativeTurn)
@@ -568,7 +568,7 @@ export class HubAdapter {
     }
     if (record.state !== 'unknown') return receiptOf(operationId, record);
     let disposition: HubDisposition;
-    try { disposition = await this.withTimeout(this.deps.hub.lookup(opKey)); } catch { return receiptOf(operationId, record); }
+    try { disposition = await this.withTimeout(this.deps.hub.lookup(opKey, this.deps.company)); } catch { return receiptOf(operationId, record); }
     const latestDisposition = this.deps.store.existingDisposition(opKey);
     if (latestDisposition && (latestDisposition.state === 'terminal' || latestDisposition.state === 'abandoned'
       || (latestDisposition.version ?? 0) > (disposition.version ?? 0))) {

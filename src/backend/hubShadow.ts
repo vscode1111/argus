@@ -268,7 +268,7 @@ export class HubShadow {
   private async end(row: ShadowRow): Promise<Called> {
     const { store, hub } = this.options;
     try {
-      await this.bounded(hub.report({ operationKey: row.opKey, state: row.endState!, version: 1, ...(row.endOutcome && { outcome: row.endOutcome }) }));
+      await this.bounded(hub.report({ operationKey: row.opKey, company: row.company, state: row.endState!, version: 1, ...(row.endOutcome && { outcome: row.endOutcome }) }));
       return 'ok';
     } catch (error) {
       const code = this.noteRefusal(error, row.opKey, 'end');
