@@ -76,8 +76,9 @@ test('a company named still recovers only its own rows', async () => {
 });
 
 // --- a journal row that carries no company -----------------------------------------------------------------------------------------------
+let lastFile;
 function lost(prepare) {
-  const file = storeFile();
+  const file = storeFile(); lastFile = file;
   const before = new HubInterlockStore(file);
   before.setCompanyMode('acme', 'hub', 1); before.setCompanyMode('beta', 'hub', 1);
   manage(before, 'codex:acme-super', 'acme'); manage(before, 'codex:beta-super', 'beta'); manage(before, 'codex:plain');
@@ -106,6 +107,15 @@ test('a store that is not lost never settles a row that carries no company', () 
   const store = new HubInterlockStore(storeFile());
   store.setCompanyMode('acme', 'hub', 1); manage(store, 'codex:plain');
   openTurn(store, 'op:none', 'codex:plain', 1);
+  assert.throws(() => store.settleJournal('acme', 'op:none', QUOTE, DATE), /hub_journal_settle_unavailable/);
+  assert.equal(state(store, 'op:none'), 'admitted');
+});
+test('an exit recorded for a store that no longer records a loss cannot settle a row that carries no company', () => {
+  const store = lost(openRows);
+  store.ownerExitLostState('acme', QUOTE, DATE, 'frozen');
+  const { DatabaseSync } = require('node:sqlite');
+  const raw = new DatabaseSync(lastFile);
+  try { raw.exec('UPDATE hub_meta SET lost_state=0'); } finally { raw.close(); }
   assert.throws(() => store.settleJournal('acme', 'op:none', QUOTE, DATE), /hub_journal_settle_unavailable/);
   assert.equal(state(store, 'op:none'), 'admitted');
 });
