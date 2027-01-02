@@ -749,6 +749,19 @@ export class HubInterlockStore {
     if (!row) return { mode: this.lostState ? 'frozen' : 'legacy', generation: 0 };
     return { mode: row.mode, generation: row.generation, ...(row.transition_id && { transitionId: row.transition_id }) };
   }
+  /**
+   * Companies with a recorded authority other than legacy. Only rows count: the fail-closed `frozen` that
+   * `companyMode` reports for every company after lost state is not a company entering Hub mode. A row is written
+   * only by the owner's transition path, so this list never grows by itself (MC-A1).
+   */
+  hubAuthorityCompanies(): string[] {
+    return this.read(db => (db.prepare("SELECT company FROM hub_company_authority WHERE mode <> 'legacy' ORDER BY company").all() as { company: string }[])
+      .map(row => row.company));
+  }
+  /** The company a journal row was written for, or undefined when no row names one. */
+  journalCompany(opKey: string): string | undefined {
+    return (this.read(db => db.prepare('SELECT company FROM hub_journal_company WHERE op_key=?').get(opKey)) as { company: string } | undefined)?.company;
+  }
   setCompanyMode(company: string, mode: CompanyMode, generation: number, transitionId?: string, expectedGeneration?: number): void {
     if (!['legacy', 'frozen', 'hub'].includes(mode) || !Number.isSafeInteger(generation) || generation < 0) throw Error('hub_company_mode_invalid');
     this.transaction(db => {

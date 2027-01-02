@@ -171,8 +171,14 @@ export interface HubInterlockOptions {
   admitTimeoutMs?: number;
   now?: () => number;
   alive?: (pid: number) => boolean;
+  /** One company in Hub scope: the fixed-company form of `hubCompanies`. */
   pilotCompany?: string;
-  reconcilePilot?: () => Promise<void>;
+  /**
+   * The companies in Hub scope, read when asked (the store's recorded authority in production). A company outside it is
+   * never treated as a pilot: it keeps the ordinary local path. Combined with `pilotCompany` by union.
+   */
+  hubCompanies?: () => Iterable<string>;
+  reconcilePilot?: (company: string) => Promise<void>;
   /** Tests only: when this host booted (epoch ms); defaults to the system uptime. */
   bootedAt?: number;
 }
@@ -271,7 +277,8 @@ export class HubInterlock {
   private readonly admitTimeoutMs: number;
   private readonly now: () => number;
   private readonly pilotCompany?: string;
-  private readonly reconcilePilot?: () => Promise<void>;
+  private readonly hubCompanies?: () => Iterable<string>;
+  private readonly reconcilePilot?: (company: string) => Promise<void>;
   private readonly owner: JournalOwner = { pid: process.pid, instance: randomUUID() };
   private readonly launches = new WeakMap<SessionState, string>();
   private readonly principals = new WeakMap<object, { principal: HubPrincipal; token?: unknown }>();
@@ -301,6 +308,7 @@ export class HubInterlock {
     this.admitTimeoutMs = options.admitTimeoutMs ?? ADMIT_TIMEOUT_MS;
     this.now = options.now ?? (() => performance.now());
     this.pilotCompany = options.pilotCompany;
+    this.hubCompanies = options.hubCompanies;
     this.reconcilePilot = options.reconcilePilot;
     // Only a reservation whose process is gone becomes unknown (row 13); a live peer keeps its own.
     this.store.recoverDeadReservations(this.owner, options.alive ?? processAlive);
@@ -309,10 +317,30 @@ export class HubInterlock {
   }
 
   tagPrincipal(input: object, principal: HubPrincipal, token?: unknown): void { this.principals.set(input, { principal, token }); }
+  /** Whether any company is in Hub scope at all: without one the interlock reads no graph evidence and proves nothing ordinary. */
+  private get hubScope(): boolean { return !!this.pilotCompany || !!this.hubCompanies; }
+  /** The one predicate for "this company is in Hub scope" (MC-A1). False for an absent company. */
+  isHubCompany(company: string | undefined): boolean {
+    if (!company) return false;
+    if (company === this.pilotCompany) return true;
+    if (!this.hubCompanies) return false;
+    for (const each of this.hubCompanies()) if (each === company) return true;
+    return false;
+  }
+  private hubCompanyList(): string[] {
+    const list = new Set<string>();
+    if (this.pilotCompany) list.add(this.pilotCompany);
+    if (this.hubCompanies) for (const each of this.hubCompanies()) list.add(each);
+    return [...list];
+  }
   async recoverPilotAtStartup(): Promise<void> {
-    if (!this.pilotCompany || this.store.companyMode(this.pilotCompany).mode === 'legacy') return;
-    if (this.reconcilePilot) await this.reconcilePilot();
-    else this.store.retryTransitions();
+    let reconciled = false;
+    for (const company of this.hubCompanyList()) {
+      if (this.store.companyMode(company).mode === 'legacy') continue;
+      if (this.reconcilePilot) await this.reconcilePilot(company);
+      else if (!reconciled) this.store.retryTransitions();
+      reconciled = true;
+    }
   }
   // A send nobody tagged and no scheduler names is `derived` (an error retry, a continuation):
   // managed work refuses it rather than guessing which request it repeats.
@@ -363,10 +391,10 @@ export class HubInterlock {
     if (record?.state === 'pending' || record?.state === 'managed') return record;
     const evidence = this.evidenceOf(sessionId);
     const claude = isClaudeSessionId(sessionId);
-    const scopedPlainClaude = claude && record?.state === 'plain' && !!record.company && record.company === this.pilotCompany;
+    const scopedPlainClaude = claude && record?.state === 'plain' && this.isHubCompany(record.company);
     // A pilot identity needs an explicit authority change before losing its company evidence
     // can turn it into an ordinary local session.
-    if ((record?.state === 'unknown' || scopedPlainClaude) && record?.company && record.company === this.pilotCompany
+    if ((record?.state === 'unknown' || scopedPlainClaude) && record?.company && this.isHubCompany(record.company)
       && (evidence.kind !== 'company' || evidence.company !== record.company)
       && this.store.companyMode(record.company).mode !== 'legacy') {
       return scopedPlainClaude ? this.store.reclassify(sessionId, record.version, 'unknown', record.company) : record;
@@ -376,10 +404,10 @@ export class HubInterlock {
     if (this.companyIsLegacy(evidence) && !record?.hidden
       && (record?.state !== 'unknown' || this.legacyLeftover(record, evidence))) return 'legacy';
     const company = evidence.kind === 'company' ? evidence.company : undefined;
-    if (record?.state === 'plain' && !record.hidden && company && company === this.pilotCompany
-      && this.store.companyMode(company).mode === 'frozen') return record;
+    if (record?.state === 'plain' && !record.hidden && this.isHubCompany(company)
+      && this.store.companyMode(company!).mode === 'frozen') return record;
     if (claude) {
-      if (company && company === this.pilotCompany && (!record?.company || record.company === company)
+      if (company && this.isHubCompany(company) && (!record?.company || record.company === company)
         && this.ordinaryProof(sessionId)) {
         if (!record) return this.store.recordFirst(sessionId, 'plain', company);
         if (record.state === 'plain' && record.company === company) return record;
@@ -415,18 +443,19 @@ export class HubInterlock {
   }
   private ordinaryProof(sessionId: string): boolean { return this.ordinaryRead(sessionId) !== undefined; }
   /**
-   * The ordinary proof and what it read: the store, the company's mode generation and the record's version, for a caller
-   * that captures the proof and compares it later (SP-S7.3). `goals` false lets a coordinator without a goal of its own
-   * pass; every other clause is unchanged.
+   * The ordinary proof and what it read: the store, the company's own mode generation and the record's version, for a
+   * caller that captures the proof and compares it later (SP-S7.3). The company is the session's single graph company, and
+   * it must be in the Hub scope (MC-A1). `goals` false lets a coordinator without a goal of its own pass; every other
+   * clause is unchanged.
    */
-  private ordinaryRead(sessionId: string, goals = true): { storeId: string; generation: number; version: number } | undefined {
-    const company = this.pilotCompany;
-    if (!company) return undefined;
+  private ordinaryRead(sessionId: string, goals = true): { company: string; storeId: string; generation: number; version: number } | undefined {
+    if (!this.hubScope) return undefined;
     const id = canonicalSessionId(sessionId);
     // The snapshot checks the durable hidden flag without retrying a bind.
     if (this.unboundSessions.has(id)) return undefined;
     const membership = this.membershipOf(id);
-    if (membership.companies.length !== 1 || membership.companies[0] !== company || membership.archived || membership.providerOwned
+    const company = membership.companies.length === 1 ? membership.companies[0] : undefined;
+    if (!company || !this.isHubCompany(company) || membership.archived || membership.providerOwned
       || goals && !membership.goals.length || membership.goals.some(each => each.archived || each.company !== company)) return undefined;
     const snapshot = this.store.ordinarySnapshot(id, company);
     // A binding of this session in any company disqualifies it; a team binding counts only in the pilot company.
@@ -436,7 +465,7 @@ export class HubInterlock {
     for (const other of snapshot.inFlight) {
       if (this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal))) return undefined;
     }
-    return ordinaryRecord(snapshot.record) ? { storeId: snapshot.storeId, generation: snapshot.generation, version: snapshot.record?.version ?? 0 } : undefined;
+    return ordinaryRecord(snapshot.record) ? { company, storeId: snapshot.storeId, generation: snapshot.generation, version: snapshot.record?.version ?? 0 } : undefined;
   }
   /**
    * SP-S7.3: positive evidence that the pilot manages this session: a binding of it, a team binding of its goal, a co-member
@@ -444,16 +473,17 @@ export class HubInterlock {
    * store throws; it is never read as either answer.
    */
   pilotManaged(sessionId: string): boolean {
-    const company = this.pilotCompany;
-    if (!company) return false;
     const id = canonicalSessionId(sessionId);
     const membership = this.membershipOf(id);
-    const snapshot = this.store.ordinarySnapshot(id, company);
-    if (!snapshot) throw new HubWriteRefused('hub_identity_unavailable', false);
-    return snapshot.bindings.some(binding => binding.identityKey === id
-        || binding.company === company && membership.goals.some(each => teamBound([binding], each.goal)))
-      || snapshot.record?.state === 'managed' || snapshot.record?.state === 'pending'
-      || snapshot.inFlight.some(other => this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal)));
+    // Evidence in any company of the Hub scope counts; an unreadable snapshot of any of them throws.
+    return this.hubCompanyList().some(company => {
+      const snapshot = this.store.ordinarySnapshot(id, company);
+      if (!snapshot) throw new HubWriteRefused('hub_identity_unavailable', false);
+      return snapshot.bindings.some(binding => binding.identityKey === id
+          || binding.company === company && membership.goals.some(each => teamBound([binding], each.goal)))
+        || snapshot.record?.state === 'managed' || snapshot.record?.state === 'pending'
+        || snapshot.inFlight.some(other => this.membershipOf(other).goals.some(each => membership.goals.some(own => own.company === each.company && own.goal === each.goal)));
+    });
   }
   /**
    * SP-S7.3: the proof that a delegation is ordinary work, captured once. The caller and the target are both disjoint from
@@ -466,8 +496,9 @@ export class HubInterlock {
     const read = (): string | undefined => {
       if (canonicalOwner === canonicalTarget) return undefined;
       const to = this.ordinaryRead(canonicalTarget), from = this.ordinaryRead(canonicalOwner, false);
-      if (!to || !from || to.storeId !== from.storeId || to.generation !== from.generation) return undefined;
-      return JSON.stringify({ v: 1, store: to.storeId, generation: to.generation, target: to.version, owner: from.version });
+      // Both sides are one company's ordinary work, and the generation is that company's own mode generation.
+      if (!to || !from || to.company !== from.company || to.storeId !== from.storeId || to.generation !== from.generation) return undefined;
+      return JSON.stringify({ v: 1, company: to.company, store: to.storeId, generation: to.generation, target: to.version, owner: from.version });
     };
     const proof = read();
     if (!proof) return undefined;
@@ -568,24 +599,24 @@ export class HubInterlock {
   route(state: SessionState, input: TurnInput, options: HubAdmitOptions): HubRoute {
     const delegation = options.admission?.ordinaryDelegation;
     if (delegation) return this.delegatedRoute(state, input, options, delegation);
-    const ordinaryStart = !!options.ordinaryCodexStart && !options.requirePlainEvidence && !!this.pilotCompany
+    const ordinaryStart = !!options.ordinaryCodexStart && !options.requirePlainEvidence && this.hubScope
       && this.principalOf(input, options.admission).principal === 'agent';
     let current: Classified;
     try {
       const id = state.sessionId;
       if (ordinaryStart && id && !this.launches.has(state) && ordinaryRecord(this.store.identity(id))) {
         const evidence = this.evidenceOf(id);
-        if (evidence.kind === 'company' && evidence.company === this.pilotCompany && this.ordinaryProof(id)) {
+        if (evidence.kind === 'company' && this.isHubCompany(evidence.company) && this.ordinaryProof(id)) {
           return { local: true, veto: () => this.localVeto(state, false, false, 'proven') };
         }
       }
       current = this.currentIdentity(state);
       if (id && isClaudeSessionId(id) && !this.launches.has(state) && typeof current === 'object'
-        && current.state === 'plain' && current.company && current.company === this.pilotCompany) {
+        && current.state === 'plain' && this.isHubCompany(current.company)) {
         if (!options.requirePlainEvidence && ordinaryRecord(current) && this.ordinaryProof(id)) {
           return { local: true, frameVeto: true, veto: () => this.ordinaryClaudeVeto(state, id) };
         }
-        if (this.store.companyMode(current.company).mode === 'frozen') {
+        if (this.store.companyMode(current.company!).mode === 'frozen') {
           refuse('hub_company_frozen', 'Managed input is frozen');
         }
         refuse('hub_identity_unknown', 'Managed identity uncertain');
@@ -614,7 +645,7 @@ export class HubInterlock {
    */
   private delegatedRoute(state: SessionState, input: TurnInput, options: HubAdmitOptions, delegation: OrdinaryDelegation): HubRoute {
     const id = state.sessionId;
-    if (!this.pilotCompany || !id || options.requirePlainEvidence || !options.admission?.detached || this.launches.has(state)
+    if (!this.hubScope || !id || options.requirePlainEvidence || !options.admission?.detached || this.launches.has(state)
       || this.principalOf(input, options.admission).principal !== 'agent' || canonicalSessionId(id) !== delegation.target) {
       refuse('hub_identity_changed', 'Ownership changed while this input was being admitted; nothing was written');
     }
@@ -689,9 +720,9 @@ export class HubInterlock {
       // SP-A6d: a leftover unknown record passes under legacy like an untouched member (`legacyLeftover`).
       const staleUnknown = legacy && record?.state === 'unknown';
       const ordinaryCandidate = ordinaryStart && !this.launches.has(state) && ordinaryRecord(record);
-      const evidence = requirePlainEvidence || staleUnknown || ordinaryCandidate || this.pilotCompany && (!record || record.state === 'plain')
+      const evidence = requirePlainEvidence || staleUnknown || ordinaryCandidate || this.hubScope && (!record || record.state === 'plain')
         ? this.evidenceOf(state.sessionId) : undefined;
-      if (evidence?.kind === 'company' && evidence.company === this.pilotCompany) mode = this.store.companyMode(evidence.company).mode;
+      if (evidence?.kind === 'company' && this.isHubCompany(evidence.company)) mode = this.store.companyMode(evidence.company).mode;
       if (ordinaryCandidate && (evidence?.kind === 'ambiguous' || ordinaryStart === 'proven' && mode === undefined)) {
         throw new HubWriteRefused('hub_identity_changed', false);
       }
@@ -737,15 +768,15 @@ export class HubInterlock {
       if (identity.kind === 'launch') refuse('hub_identity_pending', 'A pending launch has no running turn to write into');
       return new ManagedInjectGate(this, target, identity.record);
     }
-    if (this.pilotCompany && identity.record.company === this.pilotCompany) {
-      const authority = this.store.companyMode(this.pilotCompany);
+    if (this.isHubCompany(identity.record.company)) {
+      const authority = this.store.companyMode(identity.record.company!);
       if (identity.kind === 'launch') refuse('hub_s3b_only', 'Fresh managed launches require S3b');
       if (authority.mode !== 'hub') refuse('hub_company_frozen', 'Pilot authority is not active');
       target.pilotGeneration = authority.generation;
     }
     if (identity.kind === 'managed') this.checkApproved(target, identity.record);
     if (target.pilotGeneration !== undefined && this.reconcilePilot) {
-      try { await this.reconcilePilot(); }
+      try { await this.reconcilePilot(identity.record.company!); }
       catch (error) {
         const { code = 'hub_dispatch_pending', previousTurn } = error as { code?: string; previousTurn?: ProviderProcess & { session?: string } };
         if (!previousTurn) refuse(code, 'Pilot operations could not be reconciled');
@@ -886,9 +917,9 @@ export class HubInterlock {
    * as a start does. Returns that generation, or the refusal; other companies have no pilot authority.
    */
   pilotInjectAuthority(approved: IdentityRecord, generation?: number): { generation?: number; code?: string } {
-    if (!this.pilotCompany || approved.company !== this.pilotCompany) return {};
+    if (!this.isHubCompany(approved.company)) return {};
     let authority: { mode: CompanyMode; generation: number };
-    try { authority = this.store.companyMode(this.pilotCompany); } catch { return { code: 'hub_identity_unavailable' }; }
+    try { authority = this.store.companyMode(approved.company!); } catch { return { code: 'hub_identity_unavailable' }; }
     if (authority.mode !== 'hub' || (generation !== undefined && authority.generation !== generation)) return { code: 'hub_company_frozen' };
     return { generation: authority.generation };
   }
@@ -1158,7 +1189,13 @@ let startupConfig: ArgusConfig | undefined;
 let startupRetry: (() => ArgusConfig) | undefined;
 let startupRecovery: (() => void) | undefined;
 let instance: HubInterlock | undefined;
-let pilotApi: import('./hubService').HubServiceApi | undefined;
+/**
+ * The company Hub scope starts from, and the company every caller that names none means. It is a default, not the
+ * scope: a company joins Hub scope only by a recorded authority row, which only the owner's transition path writes.
+ * The callers that still pass no company (agentCommands, detachedSend, hubPilotOperator) belong to MC-A3.
+ */
+export const DEFAULT_HUB_COMPANY = 'scub111g';
+const hubApis = new Map<string, import('./hubService').HubServiceApi>();
 function readSwitch(): boolean {
   try { if (((startupConfig ?? readConfigFile()) as { hubInterlock?: unknown }).hubInterlock === true) return true; }
   catch (error) {
@@ -1200,33 +1237,54 @@ export function hubInterlockEnabled(): boolean {
 }
 /** Startup or WebSocket routing has checked the switch. Cold local reads do no I/O. */
 export function hubInterlockActive(): boolean { return enabled === true || switchError !== undefined; }
-export function hubPilotService(): import('./hubService').HubServiceApi | undefined {
-  if (pilotApi) return pilotApi;
+export function hubPilotService(company: string = DEFAULT_HUB_COMPANY): import('./hubService').HubServiceApi | undefined {
+  const known = hubApis.get(company);
+  if (known) return known;
   const service = require('./hubService') as typeof import('./hubService');
   const data = service.hubDataDir();
   if (!data) return undefined;
   const { vaultServiceKey } = require('./hubPeerKeys') as typeof import('./hubPeerKeys');
-  return pilotApi = service.serviceHub(new service.HubServiceClient({ data, keys: vaultServiceKey }), { company: 'scub111g' });
+  const api = service.serviceHub(new service.HubServiceClient({ data, keys: vaultServiceKey }), { company });
+  hubApis.set(company, api);
+  return api;
+}
+/**
+ * One service connection per company, each bound to its own company (MC-A1). The company comes from the interlock's own
+ * record (the identity's company, the journal row of a fact, the decision context), never from a caller's field, and
+ * only a company in the Hub scope has a connection: any other is refused as unavailable. The per-call authority of the
+ * Hub side (review round 2, blocker 3) is MC-A2.
+ */
+export function hubClientByCompany(
+  store: Pick<HubInterlockStore, 'journalCompany'>, hubCompanies: () => Iterable<string>,
+  serviceOf: (company: string) => import('./hubService').HubServiceApi | undefined,
+): { apiFor: (company: string | undefined) => import('./hubService').HubServiceApi | undefined; hub: HubClient } {
+  const apiFor = (company: string | undefined) => company && [...hubCompanies()].includes(company) ? serviceOf(company) : undefined;
+  const ownerAdmission = (request: HubAdmissionRequest) => request.principal === 'owner-ui' ? apiFor(request.company) : undefined;
+  const hub: HubClient = {
+    prepareAdmission: request => ownerAdmission(request)?.prepareAdmission(request) ?? Promise.reject(new HubUnavailable()),
+    admit: request => ownerAdmission(request)?.admit(request) ?? Promise.reject(new HubUnavailable()),
+    decide: (transitionId, decision, expectedGeneration, context) => apiFor(context?.company ?? DEFAULT_HUB_COMPANY)?.decide(transitionId, decision, expectedGeneration, context)
+      ?? Promise.reject(new HubUnavailable()),
+    report: fact => apiFor(store.journalCompany(fact.operationKey) ?? DEFAULT_HUB_COMPANY)?.report(fact) ?? Promise.reject(new HubUnavailable()),
+  };
+  return { apiFor, hub };
 }
 export function hubInterlock(): HubInterlock {
   if (!hubInterlockEnabled()) throw Error('hub_interlock_disabled');
   if (switchError) throw switchError;
   if (instance) return instance;
   const store = new HubInterlockStore(hubInterlockDbPath());
-  const api = hubPilotService();
-  if (!api) return instance = new HubInterlock({ store, pilotCompany: 'scub111g' });
-  const ownerAdmission = (request: HubAdmissionRequest) => request.company === 'scub111g' && request.principal === 'owner-ui';
-  const hub: HubClient = {
-    prepareAdmission: request => ownerAdmission(request) ? api.prepareAdmission(request) : Promise.reject(new HubUnavailable()),
-    admit: request => ownerAdmission(request) ? api.admit(request) : Promise.reject(new HubUnavailable()),
-    decide: api.decide,
-    report: fact => api.report(fact),
-  };
-  return instance = new HubInterlock({ store, hub, pilotCompany: 'scub111g', reconcilePilot: () => {
+  // The Hub scope: the default company plus every company the store records an authority for. Read each time.
+  const hubCompanies = (): string[] => [DEFAULT_HUB_COMPANY, ...store.hubAuthorityCompanies().filter(each => each !== DEFAULT_HUB_COMPANY)];
+  if (!hubPilotService()) return instance = new HubInterlock({ store, hubCompanies });
+  const { apiFor, hub } = hubClientByCompany(store, hubCompanies, hubPilotService);
+  return instance = new HubInterlock({ store, hub, hubCompanies, reconcilePilot: company => {
     const { HubAdapter } = require('./hubAdapter') as typeof import('./hubAdapter');
     const { preserveRecoveredReceipt } = require('./detachedSend') as typeof import('./detachedSend');
     const { agentGraphService } = require('./agentGraphRequests') as typeof import('./agentGraphRequests');
-    return HubAdapter.reconcile(store, api, 'scub111g', undefined, undefined, undefined,
+    const api = apiFor(company);
+    if (!api) return Promise.reject(new HubUnavailable());
+    return HubAdapter.reconcile(store, api, company, undefined, undefined, undefined,
       (receipt, record, context) => preserveRecoveredReceipt(agentGraphService().store, receipt, record, context));
   } });
 }
