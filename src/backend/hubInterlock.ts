@@ -338,6 +338,7 @@ export class HubInterlock {
     this.ticketTtlMs = options.ticketTtlMs ?? TICKET_TTL_MS;
     // Only a reservation whose process is gone becomes unknown (row 13); a live peer keeps its own.
     this.store.recoverDeadReservations(this.owner, options.alive ?? processAlive);
+    this.store.purgeTickets(this.owner, options.alive ?? processAlive);
     // An intent or admitted row from an earlier boot becomes terminal (owner_lost), so startup reconciliation can report it.
     this.store.recoverDeadDispatches(this.owner, options.bootedAt ?? Date.now() - os.uptime() * 1000);
   }
@@ -847,20 +848,32 @@ export class HubInterlock {
     const operationKey = callerKey ? 'op:' + createHash('sha256').update(callerKey).digest('hex').slice(0, 48) : randomUUID();
     const digest = digestOf(record.key, target.input);
     let reserved: ReturnType<HubInterlockStore['reserve']>;
+    let opened = false;
     try {
       // A1: the room is held first (the ticket carries no digest), then the exact final input is sealed on it, then the row is reserved.
       // A replayed key that already has its journal row skips the ticket and gets its stored disposition below.
-      const at = this.now();
+      // Ticket times are the store's wall clock; the interlock's own clock is only the authorization deadline.
       if (ticketed && !this.store.journal(operationKey)) {
-        this.store.openTicket(operationKey, target.launchKey ?? operationKey, target.principal, at, this.ticketTtlMs);
-        this.store.sealTicket(operationKey, digest, at);
+        const at = this.store.clock();
+        try {
+          const scope = target.callerKey ? target.principal + ':' + target.callerKey : target.principal;
+          opened = !this.store.ticketOf(operationKey);
+          this.store.openTicket(operationKey, target.launchKey ?? operationKey, scope, at, this.ticketTtlMs, this.owner);
+          this.store.sealTicket(operationKey, digest, this.store.clock());
+        }
+        catch (error) {
+          // Another process wrote the row between the read and the ticket: the replay is answered from that row below.
+          if ((error as Error).message !== 'hub_journal_exists') throw error;
+        }
       }
       reserved = this.store.reserve(operationKey, record.key, digest, this.owner, undefined,
         target.pilotGeneration === undefined ? undefined : { company: record.company!, generation: target.pilotGeneration,
-          identity: record, cancellation: target.durableGenerations.get(record.key) }, undefined, at);
+          identity: record, cancellation: target.durableGenerations.get(record.key) });
     }
     catch (error) {
       const code = (error as Error).message;
+      // A refusal before any Hub call leaves the key retryable: the ticket this call opened is released.
+      if (opened && !['hub_ticket_expired', 'hub_ticket_unsealed', 'hub_idempotency_conflict'].includes(code)) this.store.releaseTicket(operationKey);
       if (code === 'hub_journal_pressure') refuse(code, 'Journal pressure: no room to record this operation');
       if (code === 'hub_idempotency_conflict') refuse(code, 'This operation ID was already used for different input');
       if (code === 'hub_ticket_expired' || code === 'hub_ticket_unsealed') refuse(code, 'The capacity ticket for this operation is not usable');
@@ -936,7 +949,8 @@ export class HubInterlock {
     }
     if (target.principal === 'owner-ui' && identity.kind === 'managed') {
       const role = this.callerNode(identity.record.key)?.node.role;
-      if (role && role !== 'super' && !this.forward.owner?.(company, role)) refuse('hub_owner_forward_closed', 'Owner starts of this binding are not open');
+      // A binding whose node cannot be read is refused: a closed gate fails closed.
+      if (role !== 'super' && (!role || !this.forward.owner?.(company, role))) refuse('hub_owner_forward_closed', 'Owner starts of this binding are not open');
     }
   }
   private admissionRequest(operationKey: string, target: AdmittedTarget, record: IdentityRecord): HubAdmissionRequest {

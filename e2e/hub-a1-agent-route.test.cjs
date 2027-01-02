@@ -55,10 +55,12 @@ const SUPER_TOKEN = token => token === 'tok-super' ? 'codex:super1' : token === 
 // --- the capacity ticket and the digest seal, in the store ----------------------------------------------------------------------------
 test('a ticket holds room for three records, an unsealed ticket expires and releases it', () => {
   const store = new HubInterlockStore(storeFile(), UNITS_PER_OPERATION);
-  store.openTicket('k1', 'L1', 'agent', 1000, 5000);
-  assert.throws(() => store.openTicket('k2', 'L2', 'agent', 1000, 5000), /hub_journal_pressure/, 'the first ticket holds the only room');
-  assert.throws(() => store.reserve('k3', 'codex:x', 'd', OWNER, undefined, undefined, undefined, 1000), /hub_journal_pressure/, 'a plain reserve sees the held room');
-  assert.equal(store.openTicket('k2', 'L2', 'agent', 6000, 5000).opKey, 'k2', 'after expiry the room is free again');
+  let at = 1000; store.clock = () => at;
+  store.openTicket('k1', 'L1', 'agent', at, 5000);
+  assert.throws(() => store.openTicket('k2', 'L2', 'agent', at, 5000), /hub_journal_pressure/, 'the first ticket holds the only room');
+  assert.throws(() => store.reserve('k3', 'codex:x', 'd', OWNER), /hub_journal_pressure/, 'a plain reserve sees the held room');
+  at = 6000;
+  assert.equal(store.openTicket('k2', 'L2', 'agent', at, 5000).opKey, 'k2', 'after expiry the room is free again');
 });
 test('a ticket is sealed once: the same digest replays, another is a conflict, and the digest is never overwritten', () => {
   const store = new HubInterlockStore(storeFile());
@@ -70,12 +72,25 @@ test('a ticket is sealed once: the same digest replays, another is a conflict, a
   assert.equal(store.ticketOf('k1').digest, 'd1');
   assert.throws(() => store.sealTicket('missing', 'd', 1), /hub_ticket_unknown/);
 });
-test('a replay never renews an expired ticket, and another launch or principal on the key is a conflict', () => {
-  const store = new HubInterlockStore(storeFile());
+test('a live replay keeps its expiry; a lapsed ticket is reopened with the room re-checked and its digest kept; another launch or principal is a conflict', () => {
+  const store = new HubInterlockStore(storeFile(), 2 * UNITS_PER_OPERATION);
+  let at = 0; store.clock = () => at;
   const first = store.openTicket('k1', 'L1', 'agent', 0, 5000);
-  assert.equal(store.openTicket('k1', 'L1', 'agent', 4000, 5000).expiresAt, first.expiresAt, 'a replay keeps the original expiry');
-  assert.throws(() => store.openTicket('k1', 'L1', 'agent', 5000, 5000), /hub_ticket_expired/);
-  assert.throws(() => store.sealTicket('k1', 'd', 5000), /hub_ticket_expired/);
+  assert.equal(store.openTicket('k1', 'L1', 'agent', 4000, 5000).expiresAt, first.expiresAt, 'a live replay keeps the original expiry');
+  store.sealTicket('k1', 'dk', 1);
+  assert.throws(() => store.sealTicket('k1', 'd', 5000), /hub_idempotency_conflict|hub_ticket_expired/);
+  const reopened = store.openTicket('k1', 'L1', 'agent', 5000, 5000);
+  assert.equal(reopened.digest, 'dk', 'the sealed digest survives the reopening');
+  assert.ok(reopened.expiresAt > first.expiresAt);
+  at = 5000; assert.throws(() => store.reserve('k1', 'codex:x', 'other', OWNER), /hub_idempotency_conflict/, 'a different digest stays refused');
+  store.openTicket('kfull1', 'F1', 'agent', 99999, 60000); store.openTicket('kfull2', 'F2', 'agent', 99999, 60000);
+  assert.throws(() => store.openTicket('k1', 'L1', 'agent', 99999, 5000), /hub_journal_pressure/, 'a lapsed ticket needs room again');
+  store.releaseTicket('kfull1'); store.releaseTicket('kfull2');
+  const unsealed = store.openTicket('ku', 'LU', 'agent', 0, 5000);
+  assert.throws(() => store.sealTicket('ku', 'd', 5000), /hub_ticket_expired/);
+  assert.equal(store.openTicket('ku', 'LU', 'agent', 5000, 5000).digest, undefined, 'an expired unsealed ticket can be opened again and sealed');
+  assert.equal(unsealed.opKey, 'ku');
+  store.releaseTicket('k1'); store.releaseTicket('ku');
   const other = store.openTicket('k2', 'L2', 'agent', 0, 5000);
   assert.throws(() => store.openTicket('k2', 'L-other', 'agent', 1, 5000), /hub_idempotency_conflict/);
   assert.throws(() => store.openTicket('k2', 'L2', 'owner-ui', 1, 5000), /hub_idempotency_conflict/);
@@ -84,12 +99,13 @@ test('a replay never renews an expired ticket, and another launch or principal o
 test('the journal row takes the ticket over: the sealed digest must match, and the room is not counted twice', () => {
   const store = new HubInterlockStore(storeFile(), UNITS_PER_OPERATION);
   store.openTicket('k1', 'L1', 'agent', 0, 5000);
-  assert.throws(() => store.reserve('k1', 'codex:x', 'd1', OWNER, undefined, undefined, undefined, 1), /hub_ticket_unsealed/);
+  let at = 1; store.clock = () => at;
+  assert.throws(() => store.reserve('k1', 'codex:x', 'd1', OWNER), /hub_ticket_unsealed/);
   store.sealTicket('k1', 'd1', 1);
-  assert.throws(() => store.reserve('k1', 'codex:x', 'other', OWNER, undefined, undefined, undefined, 2), /hub_idempotency_conflict/, 'restart with the same key and changed content is refused');
-  assert.throws(() => store.reserve('k1', 'codex:x', 'd1', OWNER, undefined, undefined, undefined, 5000), /hub_ticket_expired/);
-  store.openTicket('k9', 'L9', 'agent', 6000, 5000); store.sealTicket('k9', 'd9', 6000);
-  assert.equal(store.reserve('k9', 'codex:x', 'd9', OWNER, undefined, undefined, undefined, 6001).created, true, 'capacity for one operation is enough');
+  at = 2; assert.throws(() => store.reserve('k1', 'codex:x', 'other', OWNER), /hub_idempotency_conflict/, 'restart with the same key and changed content is refused');
+  store.releaseTicket('k1');
+  at = 6000; store.openTicket('k9', 'L9', 'agent', at, 5000); store.sealTicket('k9', 'd9', at);
+  at = 6001; assert.equal(store.reserve('k9', 'codex:x', 'd9', OWNER).created, true, 'capacity for one operation is enough');
   assert.equal(store.ticketOf('k9'), undefined, 'the ticket is gone once the row exists');
 });
 
@@ -121,30 +137,31 @@ test('an authenticated agent start carries the caller key and goes through a sea
 });
 test('journal pressure refuses a ticketed start with zero Hub calls', async () => {
   const { admits, interlock, store } = world({ capacity: UNITS_PER_OPERATION, forward: { agent: () => true }, resolveCaller: SUPER_TOKEN });
-  store.openTicket('held', 'L', 'agent', interlock.now?.() ?? performance.now(), 60000);
+  store.openTicket('held', 'L', 'agent', store.clock(), 60000);
   await assert.rejects(send(interlock), code('hub_journal_pressure'));
   assert.equal(admits.length, 0);
 });
 test('a key whose ticket was sealed with other content is refused, and a sealed-equal or unsealed ticket proceeds', async () => {
   const { store, admits, interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN });
-  const key = opKeyOf('call-1'), now = performance.now();
-  store.openTicket(key, key, 'agent', now, 60000); store.sealTicket(key, 'not-this-input', now);
+  const key = opKeyOf('call-1'), now = store.clock();
+  store.openTicket(key, key, 'agent:codex:super1', now, 60000); store.sealTicket(key, 'not-this-input', now);
   await assert.rejects(send(interlock), code('hub_idempotency_conflict'));
   assert.equal(admits.length, 0);
   assert.equal(store.ticketOf(key).digest, 'not-this-input', 'the seal was not overwritten');
   const open = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN });
-  open.store.openTicket(opKeyOf('call-1'), opKeyOf('call-1'), 'agent', performance.now(), 60000);
+  open.store.openTicket(opKeyOf('call-1'), opKeyOf('call-1'), 'agent:codex:super1', open.store.clock(), 60000);
   await send(open.interlock);
   assert.equal(open.admits.length, 1, 'a preflight ticket without a digest is sealed by the final send');
 });
-test('an expired ticket refuses the start and the replay does not renew it', async () => {
+test('a lapsed unsealed preflight ticket does not burn the key: the send opens it again', async () => {
   let clock = 1000;
-  const { store, admits, interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN, now: () => clock, ticketTtlMs: 500 });
+  const { store, admits, interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN, ticketTtlMs: 500 });
+  store.clock = () => clock;
   const key = opKeyOf('call-1');
-  store.openTicket(key, key, 'agent', clock, 500);
+  store.openTicket(key, key, 'agent:codex:super1', clock, 500);
   clock += 600;
-  await assert.rejects(send(interlock), code('hub_ticket_expired'));
-  assert.equal(admits.length, 0);
+  await send(interlock);
+  assert.equal(admits.length, 1);
 });
 test('the owner forward start of a Work binding is refused unless its gate is open; the super is not gated', async () => {
   const closed = world({ forward: { owner: () => false } });
@@ -175,8 +192,9 @@ test('the routing client sends an agent start only with a caller key, for a comp
 });
 test('the deadline is checked at the last frame: a start written after its window is refused', async () => {
   let clock = 0;
-  const { interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN, now: () => clock });
+  const { interlock, admits } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN, now: () => clock });
   const gate = await send(interlock);
+  assert.equal(admits[0].callerKey, 'codex:super1', 'the start went through the forward agent route (red on the base)');
   clock = 40000;
   assert.throws(() => gate.commit('start'), error => error instanceof HubWriteRefused && error.code === 'hub_window_passed');
 });
@@ -194,10 +212,91 @@ test('a fresh launch is refused as before unless its gate is open, and then it i
   assert.equal(open.store.ticketOf(open.admits[0].operationKey), undefined, 'ticket taken over by the journal row');
 });
 
+// --- correction 1 ---------------------------------------------------------------------------------------------------------------------
+test('F1: the interlock stamps tickets on the store wall clock, not on its own clock, so both reservation paths share one room', async () => {
+  const { store, interlock } = world({ capacity: 2 * UNITS_PER_OPERATION, forward: { agent: () => true }, resolveCaller: SUPER_TOKEN, now: () => 5e8 });
+  const stamped = []; const open = store.openTicket.bind(store);
+  store.openTicket = (...args) => { stamped.push(args[3]); return open(...args); };
+  await send(interlock);
+  assert.equal(stamped.length, 1);
+  assert.ok(Math.abs(stamped[0] - Date.now()) < 60000, 'the ticket time is the wall clock although the interlock clock reads 5e8');
+  // a preflight ticket holds its room against a detached-style reserve (no clock argument) on the same store
+  store.releaseTicket(opKeyOf('call-9'));
+  store.openTicket(opKeyOf('call-9'), opKeyOf('call-9'), 'agent', store.clock(), 60000);
+  assert.throws(() => store.reserve('detached-2', 'codex:work1', 'd', OWNER), /hub_journal_pressure/, 'the ticket and the first row fill the store; the detached path sees the ticket');
+});
+test('F1: a second store instance on the same file sees a ticket and its expiry, and startup drops tickets of dead owners and lapsed tickets', async () => {
+  const file = storeFile();
+  const a = new HubInterlockStore(file, UNITS_PER_OPERATION), b = new HubInterlockStore(file, UNITS_PER_OPERATION);
+  b.clock = () => performance.now() + 5e11;
+  a.openTicket('k1', 'L1', 'agent', a.clock(), 60000, { pid: 4242424, instance: 'gone' });
+  assert.throws(() => b.reserve('other', 'codex:x', 'd', OWNER), /hub_journal_pressure/, 'the second instance sees the held room');
+  assert.equal(a.purgeTickets(OWNER, pid => pid === process.pid), 1, 'the ticket of a dead process is dropped');
+  assert.equal(b.reserve('other', 'codex:x', 'd', OWNER).created, true);
+  const c = new HubInterlockStore(storeFile(), UNITS_PER_OPERATION);
+  c.openTicket('live', 'L', 'agent', c.clock(), 60000, { pid: 4242425, instance: 'alive' });
+  assert.equal(c.purgeTickets(OWNER, () => true), 0, 'a live owner keeps its ticket');
+  const lapsed = new HubInterlockStore(storeFile(), UNITS_PER_OPERATION);
+  lapsed.openTicket('old', 'L', 'agent', lapsed.clock() - 90000, 1000, OWNER);
+  assert.equal(lapsed.purgeTickets(OWNER, () => true), 1, 'an expired ticket is purged');
+  // the interlock does it at start
+  const held = new HubInterlockStore(storeFile(), UNITS_PER_OPERATION);
+  held.openTicket('dead', 'L', 'agent', held.clock(), 60000, { pid: 4242426, instance: 'gone' });
+  new HubInterlock({ store: held, hub: { admit: async () => { throw new HubUnavailable(); }, decide: () => Promise.reject(new HubUnavailable()), report: async () => {} },
+    evidenceOf: () => ({ kind: 'none' }), alive: () => false });
+  assert.equal(held.ticketOf('dead'), undefined, 'the interlock purges at startup');
+});
+test('F2: a local refusal after the seal leaves the key retryable with the same content', async () => {
+  let clock = 1000;
+  const { store, admits, interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN, ticketTtlMs: 500 });
+  store.clock = () => clock;
+  let frozen = true; const real = store.pilotRefusal.bind(store);
+  store.pilotRefusal = (db, expected) => frozen ? 'hub_company_frozen' : real(db, expected);
+  await assert.rejects(send(interlock), code('hub_company_frozen'));
+  assert.equal(admits.length, 0);
+  assert.equal(store.ticketOf(opKeyOf('call-1')), undefined, 'the refused start released its ticket');
+  frozen = false; clock += 5000;
+  await send(interlock);
+  assert.equal(admits.length, 1, 'the same key and content starts once the refusal is gone');
+});
+test('F3: a caller key supplied in the message is ignored; only the token names the caller', async () => {
+  const { admits, interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN });
+  const input = { text: 'go', mode: 'edit', callerKey: 'codex:other1', agentCaller: 'codex:other1' }; interlock.tagPrincipal(input, 'agent', 'tok-super');
+  await interlock.admit(stateOf('codex:work1'), input, { active: false, admission: { operationKey: 'call-1', callerKey: 'codex:other1' } });
+  assert.equal(admits[0].callerKey, 'codex:super1');
+  const spoof = { text: 'go', mode: 'edit', callerKey: 'codex:super1' }; interlock.tagPrincipal(spoof, 'agent', 'tok-unknown');
+  await assert.rejects(interlock.admit(stateOf('codex:work1'), spoof, { active: false, admission: { operationKey: 'call-2' } }), code('hub_caller_unauthenticated'));
+});
+test('F4: a key whose journal row exists opens no ticket and gets its stored disposition, also when it loses the race', async () => {
+  const { store, admits, interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN });
+  let opened = 0; const open = store.openTicket.bind(store); store.openTicket = (...args) => { opened++; return open(...args); };
+  await send(interlock);
+  assert.equal(opened, 1);
+  await assert.rejects(send(interlock), code('hub_operation_in_progress'));
+  assert.equal(opened, 1, 'the replay opened no ticket');
+  const read = store.journal.bind(store); let calls = 0;
+  store.journal = key => (calls++ === 0 ? undefined : read(key));
+  await assert.rejects(send(interlock), code('hub_operation_in_progress'), 'a replay that lost the race gets the stored disposition, not a content conflict');
+  assert.equal(admits.length, 1);
+});
+test('F5: the owner gate fails closed when the node cannot be read', async () => {
+  const closed = world({ forward: { owner: () => true } });
+  closed.interlock.callerNode = () => undefined;
+  await assert.rejects(send(closed.interlock, { principal: 'owner-ui', token: undefined }), code('hub_owner_forward_closed'));
+  assert.equal(closed.admits.length, 0);
+});
+test('N2: a ticket is scoped to the caller, so another agent holding the same key cannot seal it', async () => {
+  const { store, admits, interlock } = world({ forward: { agent: () => true }, resolveCaller: SUPER_TOKEN });
+  const key = opKeyOf('call-1');
+  store.openTicket(key, key, 'agent:codex:work1', store.clock(), 60000);
+  await assert.rejects(send(interlock), code('hub_idempotency_conflict'));
+  assert.equal(admits.length, 0);
+});
+
 // --- the wire contract of the H1 Hub branch, read only: its own request schemas, never a daemon or a live Hub ---------------------------
 const { spawnSync } = require('node:child_process');
 const H1_BUILD = process.env.HUB_H1_BUILD || 'D:/_Projects/_tools/workday-hub-worktrees/h1/.build/src';
-test('the agent admit request Argus builds passes the H1 Hub admit schema, and the schema still refuses an agent start without a caller key', { skip: !fs.existsSync(path.join(H1_BUILD, 'hub-service.js')) && 'H1 Hub build absent' }, () => {
+test('PIN: the agent admit request Argus builds passes the H1 Hub admit schema, and the schema still refuses an agent start without a caller key', { skip: !fs.existsSync(path.join(H1_BUILD, 'hub-service.js')) && 'H1 Hub build absent' }, () => {
   const svc = require(path.join(out, 'backend/hubService'));
   const agent = { operationKey: 'k', digest: 'd', identityKey: 'codex:work1', bindingGeneration: 7, principal: 'agent', kind: 'start', callerKey: 'codex:super1', company: 'acme', expectedMode: 'edit' };
   const launch = { ...agent, launchId: 'launch:abc' };

@@ -90,7 +90,7 @@ export type IntentResult = { won: true } | { won: false; code: string; dispositi
 // after admission. They are reserved before the Hub is asked, so a terminal write always
 // has room (design "Journal capacity").
 export const UNITS_PER_OPERATION = 3;
-export interface CapacityTicket { opKey: string; launchId: string; principal: string; units: number; digest?: string; expiresAt: number }
+export interface CapacityTicket { opKey: string; launchId: string; principal: string; units: number; digest?: string; expiresAt: number; ownerPid?: number; ownerInstance?: string }
 export const DEFAULT_JOURNAL_UNITS = 3 * 512;
 const SCHEMA_VERSION = 1;
 const KEY = /^[A-Za-z0-9_:.-]{1,200}$/;
@@ -172,8 +172,10 @@ function insertImportProof(db: Database, identityKey: string, transitionId: stri
 }
 function selectTicket(db: Database, opKey: string): CapacityTicket | undefined {
   const row = db.prepare('SELECT * FROM hub_capacity_ticket WHERE op_key=?').get(opKey) as
-    { op_key: string; launch_id: string; principal: string; units: number; digest: string | null; expires_at: number } | undefined;
+    { op_key: string; launch_id: string; principal: string; units: number; digest: string | null; expires_at: number;
+      owner_pid: number | null; owner_instance: string | null } | undefined;
   return row && { opKey: row.op_key, launchId: row.launch_id, principal: row.principal, units: row.units, expiresAt: row.expires_at,
+    ...(row.owner_pid !== null && { ownerPid: row.owner_pid }), ...(row.owner_instance !== null && { ownerInstance: row.owner_instance }),
     ...(row.digest !== null && { digest: row.digest }) };
 }
 function selectJournal(db: Database, opKey: string): JournalRecord | undefined {
@@ -263,7 +265,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS hub_journal_company (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), company TEXT NOT NULL);
   -- A1: room for one operation's three records, held before the Hub is asked; the digest is sealed once, when the input exists.
   CREATE TABLE IF NOT EXISTS hub_capacity_ticket (op_key TEXT PRIMARY KEY, launch_id TEXT NOT NULL, principal TEXT NOT NULL,
-    units INTEGER NOT NULL, digest TEXT, expires_at REAL NOT NULL);
+    units INTEGER NOT NULL, digest TEXT, expires_at REAL NOT NULL, owner_pid INTEGER, owner_instance TEXT);
   CREATE TABLE IF NOT EXISTS hub_legacy_fence (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key),
     digest TEXT, confirmed INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS hub_legacy_recovery (op_key TEXT PRIMARY KEY REFERENCES hub_dispatch_journal(op_key), context TEXT NOT NULL);
@@ -335,6 +337,9 @@ export class HubInterlockStore {
   readonly storeId: string;
   private readonly markerFile: string;
 
+  /** The one wall clock of every ticket time, the same clock the journal rows use; tests may replace it. */
+  clock: () => number = Date.now;
+
   constructor(readonly file: string, private readonly capacityUnits = DEFAULT_JOURNAL_UNITS) {
     this.markerFile = file + '.store-id';
     const marker = this.readMarker();
@@ -355,6 +360,9 @@ export class HubInterlockStore {
     if (version !== 0 && version !== SCHEMA_VERSION) throw Error('hub_interlock_schema_unsupported');
     const recoveryExisted = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_legacy_recovery'").get();
     db.exec(SCHEMA);
+    const ticketColumns = new Set((db.prepare('PRAGMA table_info(hub_capacity_ticket)').all() as { name: string }[]).map(column => column.name));
+    if (!ticketColumns.has('owner_pid')) db.exec('ALTER TABLE hub_capacity_ticket ADD COLUMN owner_pid INTEGER');
+    if (!ticketColumns.has('owner_instance')) db.exec('ALTER TABLE hub_capacity_ticket ADD COLUMN owner_instance TEXT');
     if (!recoveryExisted) db.exec(`UPDATE hub_legacy_fence SET confirmed=0 WHERE op_key IN
       (SELECT op_key FROM hub_existing_disposition WHERE json_extract(disposition,'$.state')='terminal')`);
     db.exec(`INSERT OR IGNORE INTO hub_journal_company SELECT j.op_key,i.company FROM hub_dispatch_journal j
@@ -827,18 +835,34 @@ export class HubInterlockStore {
    * One ticket per key; it carries no input digest until the final input exists, and the digest is sealed once. A replay returns the
    * stored ticket and never renews an expired one, and an expired ticket no longer holds room.
    */
-  openTicket(opKey: string, launchId: string, principal: string, now: number, ttlMs: number): CapacityTicket {
+  openTicket(opKey: string, launchId: string, principal: string, now: number, ttlMs: number,
+    owner: JournalOwner = { pid: process.pid, instance: 'store' }): CapacityTicket {
     return this.transaction(db => {
       const row = selectTicket(db, opKey);
       if (row) {
         if (row.launchId !== launchId || row.principal !== principal) throw Error('hub_idempotency_conflict');
-        if (row.expiresAt <= now) throw Error('hub_ticket_expired');
-        return row;
+        if (row.expiresAt > now) return row;
+        // A lapsed ticket that nothing used asks for its room again: the room is re-checked, the sealed digest (if any) stays.
+        if (this.heldUnits(db, now, opKey) + UNITS_PER_OPERATION > this.capacityUnits) throw Error('hub_journal_pressure');
+        db.prepare('UPDATE hub_capacity_ticket SET expires_at=?, owner_pid=?, owner_instance=? WHERE op_key=?').run(now + ttlMs, owner.pid, owner.instance, opKey);
+        return selectTicket(db, opKey)!;
       }
-      if (selectJournal(db, opKey)) throw Error('hub_idempotency_conflict');
+      // The row exists: the replay gets that row's disposition from reserve, so the caller is told to go on without a ticket.
+      if (selectJournal(db, opKey)) throw Error('hub_journal_exists');
       if (this.heldUnits(db, now, opKey) + UNITS_PER_OPERATION > this.capacityUnits) throw Error('hub_journal_pressure');
-      db.prepare('INSERT INTO hub_capacity_ticket VALUES(?,?,?,?,NULL,?)').run(opKey, launchId, principal, UNITS_PER_OPERATION, now + ttlMs);
+      db.prepare('INSERT INTO hub_capacity_ticket VALUES(?,?,?,?,NULL,?,?,?)').run(opKey, launchId, principal, UNITS_PER_OPERATION, now + ttlMs, owner.pid, owner.instance);
       return selectTicket(db, opKey)!;
+    });
+  }
+  /** Startup: tickets that lapsed, and tickets of a process that is gone, hold no room and are removed. */
+  purgeTickets(self: JournalOwner, alive: (pid: number) => boolean, now: number = this.clock()): number {
+    return this.transaction(db => {
+      const rows = db.prepare('SELECT op_key, expires_at, owner_pid, owner_instance FROM hub_capacity_ticket').all() as
+        { op_key: string; expires_at: number; owner_pid: number | null; owner_instance: string | null }[];
+      const gone = rows.filter(row => row.expires_at <= now || row.owner_pid !== null && row.owner_instance !== self.instance
+        && row.owner_pid !== self.pid && !alive(row.owner_pid));
+      for (const row of gone) db.prepare('DELETE FROM hub_capacity_ticket WHERE op_key=?').run(row.op_key);
+      return gone.length;
     });
   }
   /** Seals the exact final input digest on the ticket: once. A second, different digest is a conflict; the same digest is a replay. */
@@ -871,7 +895,8 @@ export class HubInterlockStore {
    * unchanged with created false: the same operation is never reserved twice.
    */
   reserve(opKey: string, identityKey: string, digest: string, owner: JournalOwner, legacyDigest?: string,
-    authority?: PilotReservation, recovery?: Omit<LegacyRecovery, 'digest'>, ticketNow: number = Date.now()): { created: boolean; record: JournalRecord } {
+    authority?: PilotReservation, recovery?: Omit<LegacyRecovery, 'digest'>): { created: boolean; record: JournalRecord } {
+    const ticketNow = this.clock();
     return this.transaction(db => {
       const existing = selectJournal(db, opKey);
       if (existing) {
@@ -887,8 +912,7 @@ export class HubInterlockStore {
       // A ticket for this key is the room already held: its digest must be sealed and equal, and it is gone once the row exists.
       const ticket = selectTicket(db, opKey);
       if (ticket) {
-        if (ticket.expiresAt <= ticketNow) throw Error('hub_ticket_expired');
-        if (ticket.digest === undefined) throw Error('hub_ticket_unsealed');
+        if (ticket.digest === undefined) throw Error(ticket.expiresAt <= ticketNow ? 'hub_ticket_expired' : 'hub_ticket_unsealed');
         if (ticket.digest !== digest) throw Error('hub_idempotency_conflict');
       }
       if (this.heldUnits(db, ticketNow, opKey) + UNITS_PER_OPERATION > this.capacityUnits) throw Error('hub_journal_pressure');
