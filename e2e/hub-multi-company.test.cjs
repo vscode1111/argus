@@ -158,6 +158,18 @@ test('MC-A1 startup recovery: one company\'s refusal never stops the recovery of
   assert.deepEqual([healthy.calls, healthy.failure], [['alpha', 'beta'], undefined]);
 });
 
+test('MC-A1 startup recovery: a failing company-mode read for one company does not stop the next', async () => {
+  const calls = [];
+  const env = setup(['alpha', 'beta'], { reconcilePilot: async company => { calls.push(company); } });
+  env.store.setCompanyMode('alpha', 'hub', 1);
+  env.store.setCompanyMode('beta', 'hub', 1);
+  const original = env.store.companyMode.bind(env.store);
+  let reads = 0;
+  env.store.companyMode = company => { if (++reads === 1) throw Error('mode_read_failed'); return original(company); };
+  await assert.rejects(env.interlock.recoverPilotAtStartup(), /mode_read_failed/);
+  assert.deepEqual(calls, ['beta'], 'beta is still reconciled, and the first failure is reported');
+});
+
 test('MC-A1 store scope: only recorded authority rows other than legacy name a company, and lost state adds none', () => {
   const env = setup([]);
   assert.deepEqual(env.store.hubAuthorityCompanies(), []);

@@ -340,8 +340,8 @@ export class HubInterlock {
     const failures: unknown[] = [];
     // One company's refusal or outage never decides whether the next company is recovered.
     for (const company of this.hubCompanyList()) {
-      if (this.store.companyMode(company).mode === 'legacy') continue;
       try {
+        if (this.store.companyMode(company).mode === 'legacy') continue;
         if (this.reconcilePilot) await this.reconcilePilot(company);
         else if (!reconciled) this.store.retryTransitions();
       } catch (error) { failures.push(error); }
@@ -1266,14 +1266,18 @@ export function hubClientByCompany(
   hubCompanies: () => Iterable<string>,
   serviceOf: (company: string) => import('./hubService').HubServiceApi | undefined,
 ): { apiFor: (company: string | undefined) => import('./hubService').HubServiceApi | undefined; hub: HubClient } {
-  const apiFor = (company: string | undefined) => company && [...hubCompanies()].includes(company) ? serviceOf(company) : undefined;
+  // The default company is always in the scope (the production scope lists it first), so it needs no store read.
+  const apiFor = (company: string | undefined) => company === DEFAULT_HUB_COMPANY || company && [...hubCompanies()].includes(company)
+    ? serviceOf(company) : undefined;
   const ownerAdmission = (request: HubAdmissionRequest) => request.principal === 'owner-ui' ? apiFor(request.company) : undefined;
   const hub: HubClient = {
     prepareAdmission: request => ownerAdmission(request)?.prepareAdmission(request) ?? Promise.reject(new HubUnavailable()),
     admit: request => ownerAdmission(request)?.admit(request) ?? Promise.reject(new HubUnavailable()),
     decide: (transitionId, decision, expectedGeneration, context) => apiFor(context?.company)?.decide(transitionId, decision, expectedGeneration, context)
       ?? Promise.reject(new HubUnavailable()),
-    report: fact => apiFor(fact.company)?.report(fact) ?? Promise.reject(new HubUnavailable()),
+    // Off the caller's stack: a scope read that fails or waits on a locked store rejects this promise (the journal keeps the
+    // fact for reconciliation) and never throws into the write path that reports.
+    report: fact => Promise.resolve().then(() => apiFor(fact.company)?.report(fact) ?? Promise.reject(new HubUnavailable())),
   };
   return { apiFor, hub };
 }
