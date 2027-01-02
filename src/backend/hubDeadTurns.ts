@@ -5,7 +5,7 @@ import { findProviderProcess, processTable, sameProcess, type ProcessTable, type
 /** A turn whose daemon is gone while the provider process that runs it is not. */
 export interface PreviousTurn extends ProviderProcess { opKey: string }
 
-type ReadProcesses = () => Promise<ProcessTable | undefined>;
+export type ReadProcesses = () => Promise<ProcessTable | undefined>;
 
 // The caller is about to write the turn, and starting the process listing blocks the event loop for a moment, so the first
 // attempt waits. The CLI also appears under its shell only after the spawn; a loaded machine can need the later attempts.
@@ -52,7 +52,7 @@ export async function recordTurnProcess(store: HubInterlockStore, opKey: string,
 // turn's process still reads fresh, and a kill clears the cache.
 const RECOVERY_SAMPLE_MAX_AGE_MS = 3_000;
 
-export async function recoverDeadTurns(store: HubInterlockStore, company: string,
+export async function recoverDeadTurns(store: HubInterlockStore, company: string | undefined,
   read: ReadProcesses = () => processTable(RECOVERY_SAMPLE_MAX_AGE_MS)): Promise<PreviousTurn[]> {
   const rows = store.foreignDispatches(company);
   if (!rows.length) return [];

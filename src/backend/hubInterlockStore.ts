@@ -339,6 +339,8 @@ export class HubInterlockStore {
 
   /** The one wall clock of every ticket time, the same clock the journal rows use; tests may replace it. */
   clock: () => number = Date.now;
+  /** Companies configured for Hub mode. A row that carries no company is settled only while at most one is (A-REC M1); the interlock sets it. */
+  companyCount: () => number = () => 1;
 
   constructor(readonly file: string, private readonly capacityUnits = DEFAULT_JOURNAL_UNITS) {
     this.markerFile = file + '.store-id';
@@ -865,6 +867,21 @@ export class HubInterlockStore {
       return gone.length;
     });
   }
+  /**
+   * A-REC (A1 residual N3): the scheduled sweep. A ticket of another process that lapsed, or whose process is gone, holds no
+   * room and is removed. A lapsed ticket of this process stays, so its own reopening keeps the sealed digest (A1).
+   */
+  purgeForeignTickets(self: JournalOwner, alive: (pid: number) => boolean): number {
+    return this.transaction(db => {
+      const now = this.clock();
+      const rows = db.prepare('SELECT op_key, expires_at, owner_pid, owner_instance FROM hub_capacity_ticket').all() as
+        { op_key: string; expires_at: number; owner_pid: number | null; owner_instance: string | null }[];
+      const gone = rows.filter(row => row.owner_instance !== self.instance && row.owner_pid !== self.pid
+        && (row.expires_at <= now || row.owner_pid !== null && !alive(row.owner_pid)));
+      for (const row of gone) db.prepare('DELETE FROM hub_capacity_ticket WHERE op_key=?').run(row.op_key);
+      return gone.length;
+    });
+  }
   /** Seals the exact final input digest on the ticket: once. A second, different digest is a conflict; the same digest is a replay. */
   sealTicket(opKey: string, digest: string, now: number): CapacityTicket {
     return this.transaction(db => {
@@ -1268,13 +1285,20 @@ export class HubInterlockStore {
     });
   }
 
+  /**
+   * A-REC: a row that carries another company is never settled here. A row that carries none (its identity was plain when it was
+   * written) is settled after a loss by an owner who has exited this company, and the settlement pins the row to that company.
+   */
   settleJournal(company: string, opKey: string, quote: string, date: string): JournalRecord {
     const admission = this.pendingTransitions.get(opKey);
     const settled = this.transaction(db => {
       const row = selectJournal(db, opKey);
-      if ((row?.state !== 'intent' && row?.state !== 'admitted') ||
-        !db.prepare('SELECT 1 FROM hub_journal_company WHERE op_key=? AND company=?').get(opKey, company))
+      const pinned = db.prepare('SELECT company FROM hub_journal_company WHERE op_key=?').get(opKey) as { company: string } | undefined;
+      const meta = db.prepare('SELECT store_id, lost_state FROM hub_meta WHERE id=1').get() as StoreMeta | undefined;
+      const adoptable = !pinned && this.companyCount() <= 1 && meta?.store_id === this.storeId && meta.lost_state === 1 && liveLostStateExit(db, company) !== undefined;
+      if ((row?.state !== 'intent' && row?.state !== 'admitted') || (pinned ? pinned.company !== company : !adoptable))
         throw Error('hub_journal_settle_unavailable');
+      if (!pinned) db.prepare('INSERT INTO hub_journal_company VALUES(?,?)').run(opKey, company);
       if (this.providerEnds.has(opKey)) throw Error('hub_journal_end_pending');
       if (this.providerWatches.has(opKey) || this.isSupervised(opKey)) throw Error('hub_journal_provider_alive');
       db.exec(`CREATE TABLE IF NOT EXISTS hub_owner_settlement (
@@ -1401,12 +1425,14 @@ export class HubInterlockStore {
       db.prepare('INSERT OR REPLACE INTO hub_dispatch_provider VALUES(?,?,?,?)').run(opKey, provider.pid, provider.startedAt, provider.name);
     });
   }
-  foreignDispatches(company: string): ForeignDispatch[] {
+  /** The dispatches of a daemon that is gone: one company's, or (no company named) every company's and those that carry none. */
+  foreignDispatches(company?: string): ForeignDispatch[] {
     const startedAt = Date.now() - process.uptime() * 1000;
+    const scoped = company === undefined ? null : key(company, 'company');
     return this.database(db => (db.prepare(`SELECT j.op_key, j.owner_pid, j.owner_instance, j.created_at, p.pid, p.started_at, p.name
-      FROM hub_dispatch_journal j JOIN hub_journal_company c ON c.op_key=j.op_key JOIN hub_dispatch_provider p ON p.op_key=j.op_key
-      WHERE c.company=? AND j.state IN ('intent','admitted') AND (j.owner_pid<>? OR j.created_at<?) ORDER BY j.op_key`)
-      .all(key(company, 'company'), process.pid, startedAt) as { op_key: string; owner_pid: number; owner_instance: string;
+      FROM hub_dispatch_journal j LEFT JOIN hub_journal_company c ON c.op_key=j.op_key JOIN hub_dispatch_provider p ON p.op_key=j.op_key
+      WHERE (? IS NULL OR c.company=?) AND j.state IN ('intent','admitted') AND (j.owner_pid<>? OR j.created_at<?) ORDER BY j.op_key`)
+      .all(scoped, scoped, process.pid, startedAt) as { op_key: string; owner_pid: number; owner_instance: string;
         created_at: number; pid: number; started_at: number; name: string }[])
       .map(row => ({ opKey: row.op_key, ownerPid: row.owner_pid, ownerInstance: row.owner_instance, createdAt: row.created_at,
         provider: { pid: row.pid, startedAt: row.started_at, name: row.name } })));
