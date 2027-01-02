@@ -6,6 +6,7 @@ import { performance } from 'perf_hooks';
 import { CONFIG_PATH, readConfigFile, type ArgusConfig } from './config';
 import { canonicalSessionId, isClaudeSessionId } from '../shared/sessionId';
 import type { ProviderProcess } from './processes';
+import { recoverDeadTurns, type ReadProcesses } from './hubDeadTurns';
 import type { SessionState } from './sessionState';
 import type { SendAdmission, TurnInput } from './providers/types';
 import {
@@ -163,6 +164,7 @@ export interface HubAdmitOptions {
 const ADMIT_TIMEOUT_MS = 1500;
 /** A1: an unsealed capacity ticket releases its room after this long. */
 const TICKET_TTL_MS = 30_000;
+const TICKET_SWEEP_MS = 60_000;
 export const WINDOW_MARGIN_MS = 1000;
 
 export interface ForwardGates {
@@ -197,6 +199,10 @@ export interface HubInterlockOptions {
   resolveCaller?: (token: unknown) => string | undefined;
   /** How long a capacity ticket holds its room without being sealed. */
   ticketTtlMs?: number;
+  /** A-REC: how often the lapsed tickets of other processes are swept (default one minute; 0 turns the sweep off). */
+  ticketSweepMs?: number;
+  /** A-REC: the process list the store-wide dead-turn recovery reads; the default is the live table. */
+  readProcesses?: ReadProcesses;
   /** Tests only: when this host booted (epoch ms); defaults to the system uptime. */
   bootedAt?: number;
 }
@@ -302,6 +308,8 @@ export class HubInterlock {
   private readonly forward?: ForwardGates;
   private readonly resolveCaller?: (token: unknown) => string | undefined;
   private readonly ticketTtlMs: number;
+  private readonly readProcesses?: ReadProcesses;
+  private sweepTimer?: NodeJS.Timeout;
   private readonly owner: JournalOwner = { pid: process.pid, instance: randomUUID() };
   private readonly launches = new WeakMap<SessionState, string>();
   private readonly principals = new WeakMap<object, { principal: HubPrincipal; token?: unknown }>();
@@ -339,6 +347,12 @@ export class HubInterlock {
     // Only a reservation whose process is gone becomes unknown (row 13); a live peer keeps its own.
     this.store.recoverDeadReservations(this.owner, options.alive ?? processAlive);
     this.store.purgeTickets(this.owner, options.alive ?? processAlive);
+    this.readProcesses = options.readProcesses;
+    const sweepMs = options.ticketSweepMs ?? TICKET_SWEEP_MS;
+    if (sweepMs > 0) {
+      this.sweepTimer = setInterval(() => this.sweepTickets(options.alive ?? processAlive), sweepMs);
+      this.sweepTimer.unref();
+    }
     // An intent or admitted row from an earlier boot becomes terminal (owner_lost), so startup reconciliation can report it.
     this.store.recoverDeadDispatches(this.owner, options.bootedAt ?? Date.now() - os.uptime() * 1000);
   }
@@ -360,9 +374,16 @@ export class HubInterlock {
     if (this.hubCompanies) for (const each of this.hubCompanies()) list.add(each);
     return [...list];
   }
+  /** A-REC: the lapsed tickets of other processes hold no room; a busy store is swept next time. */
+  sweepTickets(alive: (pid: number) => boolean = processAlive): number {
+    try { return this.store.purgeForeignTickets(this.owner, alive); } catch { return 0; }
+  }
+  stopTicketSweep(): void { if (this.sweepTimer) clearInterval(this.sweepTimer); this.sweepTimer = undefined; }
   async recoverPilotAtStartup(): Promise<void> {
     let reconciled = false;
     const failures: unknown[] = [];
+    // A-REC: the rows of a daemon that is gone are finished for every company and for rows that carry none, whichever company sends next.
+    try { await recoverDeadTurns(this.store, undefined, this.readProcesses); } catch (error) { failures.push(error); }
     // One company's refusal or outage never decides whether the next company is recovered.
     for (const company of this.hubCompanyList()) {
       try {
