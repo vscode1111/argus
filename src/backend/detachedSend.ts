@@ -496,8 +496,9 @@ const unreadRoute = (row: { company: string; route: string | null }): 'legacy' |
 /**
  * What a queued row may do now (SP-S7.3). A row enqueued under the ordinary proof dispatches only while a fresh proof equals
  * the one it stored: a freeze, an adoption or a release that ends in a look-alike state changes the mode generation or a
- * record version and the row is cancelled; it is never renewed. While the pilot is frozen, or its evidence cannot be read,
- * the row waits under its own expiry. A row with no recorded route is never armed into a Hub route. The reads fail fast.
+ * record version and the row is cancelled; it is never renewed. A freeze moves the generation, so the scan settles the row
+ * before this read; a frozen read at the same generation, or evidence that cannot be read, holds it under its own expiry. A row
+ * with no recorded route is never armed into a Hub route. The reads fail fast.
  */
 export function rowRoute(row: { company: string; owner: string; session: string; route: string | null; route_proof: string | null }, scan: HubScan): RowRoute {
   const quick = unreadRoute(row);
@@ -570,13 +571,6 @@ class IdleQueue {
     }
     return current;
   }
-
-  /**
-   * What a queued row may do now (SP-S7.3). A row enqueued under the ordinary proof dispatches only while a fresh proof equals
-   * the one it stored: a freeze, an adoption or a release that ends in a look-alike state changes the mode generation or a
-   * record version and the row is cancelled; it is never renewed. While the pilot is frozen, or its evidence cannot be read,
-   * the row waits under its own expiry. A row with no recorded route is never armed into a Hub route.
-   */
 
   private drain(): void {
     if (graphDraining()) return;

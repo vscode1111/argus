@@ -292,6 +292,9 @@ function launch(n, owner) {
       if (refusal) {
         log(`refused before the stop: ${refusal}`);
         console.error(refusal);
+        // The replacement was started first and retries for the port for several seconds: stop it, or it takes over once the
+        // old daemon goes, which is the outcome the gate refused.
+        try { process.kill(child.pid); log(`stopped the replacement pid ${child.pid}`); } catch { /* already gone */ }
         process.exitCode = 1;
         return;
       }

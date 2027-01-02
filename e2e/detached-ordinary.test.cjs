@@ -257,7 +257,7 @@ test('SP-S7.3 a goal bound to the pilot after enqueue cancels the queued row and
   assert.equal(w.rows().queue[0].text, null, 'the queued payload is erased');
 });
 
-test('SP-S7.3 a freeze holds the queued row, and a thaw to the same mode does not renew its proof', async t => {
+test('SP-S7.3 a freeze settles the queued row at once, and a thaw to the same mode does not renew its proof', async t => {
   const w = world(t);
   w.provider.active = true; w.provider.activeTurnId = w.provider.provenTurnId = 'turn-predecessor';
   const queued = w.message({ type: 'sendWhenIdle' });
@@ -512,6 +512,7 @@ test('SP-S7.3 c1 a rollback to a build from before routes finds no queued ordina
   const reader = old && require(path.join(old, 'backend/detachedReceipt'));
   const oldRows = () => new reader.DetachedReceipts(w.ledgerFile, `ledger-${w.n}`, () => true).pendingIdle()
     .map(row => [row.operation, row.text]);
+  if (!reader) t.diagnostic('NOT RUN: the old-reader control needs ARGUS_S7_3_BASE_OUT to point at an out/ of 941c5c4');
   if (reader) assert.deepEqual(oldRows().map(row => row[0]), [queued.operationId], 'control: the base reader sees the row as queued work');
   assert.equal(w.receipts.settleOrdinaryIdle(), 1);
   assert.equal(w.receipts.ordinaryQueued(), 0);
@@ -765,10 +766,11 @@ test('SP-S7.3 c2 the downgrade gate refuses a positive, unknown or unreadable qu
   const http = require('node:http');
   const { spawn, spawnSync } = require('node:child_process');
   const script = path.resolve(__dirname, '../scripts/restart-daemon-detached.js');
-  const run = async (name, detached, args) => {
+  const run = async (name, detached, args, stubAlive = false) => {
     const home = path.join(dir, `gate-${name}`); fs.mkdirSync(home, { recursive: true });
     const marker = path.join(home, 'stub-started');
-    fs.writeFileSync(path.join(home, 'stub.js'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started')`);
+    // A stub that stays alive shows whether the script stops the replacement it started.
+    fs.writeFileSync(path.join(home, 'stub.js'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid));${stubAlive ? 'setInterval(() => {}, 1000);' : ''}`);
     const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     let asked = 0;
     const server = http.createServer((_request, reply) => { reply.setHeader('content-type', 'application/json');
@@ -787,7 +789,10 @@ test('SP-S7.3 c2 the downgrade gate refuses a positive, unknown or unreadable qu
       });
       await sleep(1800);
       let alive = true; try { process.kill(sleeper.pid, 0); } catch { alive = false; }
-      return { ...ran, started: fs.existsSync(marker), alive };
+      const stubPid = fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8')) : 0;
+      let replacementAlive = false; if (stubPid) { try { process.kill(stubPid, 0); replacementAlive = true; } catch { /* gone */ } }
+      if (replacementAlive) { try { process.kill(stubPid); } catch { /* the stub this run started, by its recorded PID */ } }
+      return { ...ran, started: fs.existsSync(marker), alive, replacementAlive };
     } finally { try { sleeper.kill(); } catch { /* recorded PID of this test's own helper */ } server.close(); }
   };
   const stopOnly = pid => ['--stop-only', '--expected-pid', String(pid)];
@@ -799,8 +804,9 @@ test('SP-S7.3 c2 the downgrade gate refuses a positive, unknown or unreadable qu
     assert.match(replace.stderr, /ordinary/i);
   }
   // Rows queued after the first read: the second read, just before the stop, refuses although the replacement already started.
-  const late = await run('replace-late', asked => ({ state: 'ready', ordinaryQueued: asked === 0 ? 0 : 2 }), () => []);
+  const late = await run('replace-late', asked => ({ state: 'ready', ordinaryQueued: asked === 0 ? 0 : 2 }), () => [], true);
   assert.deepEqual([late.code, late.started, late.alive], [1, true, true], 'a row queued after the first read still stops the replacement');
+  assert.equal(late.replacementAlive, false, 'and the replacement it had started is stopped, so it cannot take the port over');
   const clear = await run('stop-clear', { state: 'ready', ordinaryQueued: 0 }, stopOnly);
   assert.deepEqual([clear.code, clear.alive], [0, false], 'positive control: a verified zero stops');
 });
@@ -874,4 +880,51 @@ test('SP-S7.3 c2 a request asserting the pilot company for a target stored elsew
   await refused(w.command(request), 'agent_forbidden');
   await refused(w.command({ ...request, type: 'sendWhenIdle' }), 'agent_forbidden');
   assert.equal(w.counts.pilotService, 0);
+});
+
+// ---- Correction 3 ----
+
+const { graphFamilyOutstanding } = require(path.join(out, 'backend/graphFamily'));
+/** The drain inventory of the world's ledger, read the way the operator's drain and the stopped-family check read it. */
+function inventory(w) {
+  fs.copyFileSync(w.ledgerFile, w.graph.file + '.detached.sqlite');
+  return graphFamilyOutstanding(w.graph.file, path.join(w.wdir, 'no-hub.sqlite'), path.join(w.wdir, 'no-shadow.sqlite'));
+}
+
+test('SP-S7.3 c3 a queue row cancelled by the scan, by a fresh enqueue or by expiry leaves no open send in the drain inventory', async t => {
+  // The running daemon: the scan cancels the row within a second of the freeze, before any legacy transition.
+  const w = world(t);
+  await queuedRow(w);
+  const open = inventory(w);
+  assert.deepEqual([open.sends, open.queued], [1, 1], 'control: a queued row is an open send');
+  freeze(w, 2);
+  await until(() => w.rows().queue[0].state === 'cancelled', 'the scan to cancel the stale row');
+  const scanned = inventory(w);
+  assert.deepEqual([scanned.sends, scanned.queued], [0, 0], 'the scan cancel leaves nothing open');
+  assert.equal((await w.lookup(w.message({ operationId: w.rows().sends[0].operation }))).status, 'cancelled', 'the public status is unchanged');
+  // The operator's legacy transition after that scan still leaves the inventory clear.
+  assert.equal(w.receipts.settleOrdinaryIdle(), 0);
+  assert.equal(inventory(w).sends, 0);
+
+  // The enqueue-time cancel: only the new row is open.
+  const direct = world(t);
+  await queuedRow(direct);
+  direct.stopQueue();
+  freeze(direct, 2); thaw(direct, 3);
+  const sent = direct.rows().sends[0], proof = direct.interlock.ordinaryDelegation(direct.owner, direct.child).proof;
+  const enqueue = (operation, extra = {}) => direct.receipts.enqueueIdle({ operation, session: direct.child, owner: direct.owner, company: COMPANY, goal: GOAL, key: KEY,
+    revision: sent.revision, stop: 0, expires: Date.now() + 60000, text: 'fresh', binding: sent.binding, digest: `digest-${operation}`,
+    predecessor: 'turn-predecessor', route: 'ordinary', proof, generation: JSON.parse(proof).generation, ...extra }, [8, 1 << 20, 8, 1 << 20, 32, 1 << 20]);
+  assert.equal(enqueue(`fresh-${direct.n}`), true);
+  assert.equal(inventory(direct).sends, 1, 'only the fresh row is open');
+
+  // Expiry.
+  assert.equal(enqueue(`short-${direct.n}`, { expires: Date.now() + 40, predecessor: null }), true);
+  await sleep(90);
+  direct.receipts.expireIdle();
+  assert.equal(inventory(direct).sends, 1, 'the expired row is not open either');
+
+  // A prepared receipt with no queue row (an immediate send that has not written) is still an open send.
+  direct.receipts.claim(`bare-${direct.n}`, direct.child, sent.binding, 'bare-digest', sent.revision);
+  assert.equal(inventory(direct).sends, 2, 'control: a prepared receipt outside the queue still counts');
 });
