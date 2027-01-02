@@ -608,6 +608,9 @@ test('SP-S7.1a an ordinary super launches an ordinary goal and never a pilot goa
 test('SP-S7.1a an old binary sees no ordinary super; replacement and removal keep the pilot slot', {
   skip: !process.env.ARGUS_OLD_INTERLOCK_OUT && 'Set ARGUS_OLD_INTERLOCK_OUT to the 1bbb427 build',
 }, async t => {
+  // Set but missing (a fresh worktree has no private build): say so, rather than fail inside a child process.
+  assert.ok(fs.existsSync(path.join(process.env.ARGUS_OLD_INTERLOCK_OUT, 'backend/hubInterlockStore.js')),
+    `ARGUS_OLD_INTERLOCK_OUT must be the out directory of a private 1bbb427 build; backend/hubInterlockStore.js is missing under ${process.env.ARGUS_OLD_INTERLOCK_OUT}`);
   const { graph, file, id, caller } = await ordinaryRegistration(t, 'ordinary-super-lifecycle');
   graph.updateScope(pilotCompany, 'receiving', scopeData, 0);
   // A binary that predates the ordinary slot treats the ordinary super as unregistered: fail closed.

@@ -1354,6 +1354,9 @@ test('a node record is never an authority without a managed identity; release re
 test('an older writer cannot reactivate retired node metadata after release and re-adoption', {
   skip: !process.env.ARGUS_OLD_INTERLOCK_OUT && 'Set ARGUS_OLD_INTERLOCK_OUT to a private 1bbb427 build',
 }, () => {
+  // Set but missing (a fresh worktree has no private build): say so, rather than fail inside a child process.
+  assert.ok(fs.existsSync(path.join(process.env.ARGUS_OLD_INTERLOCK_OUT, 'backend/hubInterlockStore.js')),
+    `ARGUS_OLD_INTERLOCK_OUT must be the out directory of a private 1bbb427 build; backend/hubInterlockStore.js is missing under ${process.env.ARGUS_OLD_INTERLOCK_OUT}`);
   const { spawnSync } = require('node:child_process');
   const { store } = fixture();
   const script = `const path=require('node:path');
