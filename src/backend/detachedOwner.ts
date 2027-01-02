@@ -10,6 +10,12 @@ export function ownsDetachedStore(file: string): boolean {
   try { return owner?.file === file && owner.valid(); } catch { return false; }
 }
 
+/** The detached part of /health. `ordinaryQueued` (SP-S7.3): queued rows only this build may dispatch; a stop for a rollback waits until it is 0. */
+export function detachedHealthOf(receipts: DetachedReceipts | undefined, reason: string): { state: string; reason?: string; ordinaryQueued?: number | 'unknown' } {
+  if (!receipts) return { state: 'unavailable', reason };
+  try { return { state: 'ready', ordinaryQueued: receipts.ordinaryQueued() }; } catch { return { state: 'ready', ordinaryQueued: 'unknown' }; }
+}
+
 export function detachedReceipts(file: string): DetachedReceipts | undefined {
   if (owner?.file === file && owner.receipts?.available()) return owner.receipts;
 }

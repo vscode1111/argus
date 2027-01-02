@@ -33,7 +33,8 @@ export interface IdleRequest {
   /** How the entry routed this row (SP-S7.3): under the pilot's ordinary proof, or as before with no Hub authority. */
   route: 'legacy' | 'ordinary'; proof?: string;
 }
-type IdleSummaryRow = Pick<IdleRequest, 'operation' | 'session' | 'company' | 'goal' | 'key' | 'owner' | 'stop' | 'expires' | 'revision' | 'binding'>;
+type IdleSummaryRow = Pick<IdleRequest, 'operation' | 'session' | 'company' | 'goal' | 'key' | 'owner' | 'stop' | 'expires' | 'revision' | 'binding'>
+  & { route: 'legacy' | 'ordinary' | null; route_proof: string | null };
 
 export interface IdleRow extends Omit<IdleRequest, 'route' | 'proof'> {
   parent: string | null;
@@ -185,17 +186,42 @@ export class DetachedReceipts {
 
   idleSummary(owner: string, company: string, goal: string, key: string): IdleSummaryRow[] {
     return this.database(db => db.prepare(`SELECT q.operation, q.session, q.company, q.goal, q.key, q.owner,
-      q.stop, q.expires, r.revision, r.binding FROM detached_idle q
+      q.stop, q.expires, r.revision, r.binding, q.route, q.route_proof FROM detached_idle q
       JOIN detached_send_v1 r ON r.operation=q.operation
       WHERE q.owner=? AND q.company=? AND (?='' OR q.goal=?) AND (?='' OR q.key=?)
         AND q.state='queued' AND q.expires>? ORDER BY q.seq`)
       .all(owner, company, goal, goal, key, key, Date.now()) as IdleSummaryRow[], 'read');
   }
 
-  cancelIdle(operation: string): void {
+  /**
+   * Cancels a queued row. With `match` (SP-S7.3) the cancellation is one statement conditioned on the receipt the caller verified
+   * and on the route and proof it read, so a row that is not that receipt's own, or changed since, is left untouched.
+   */
+  cancelIdle(operation: string, match?: { session: string; binding: string; digest: string; route: string | null; proof: string | null }): void {
     this.queueTransaction(db => {
-      db.prepare("UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE operation=? AND state='queued'").run(operation);
+      if (!match) {
+        db.prepare("UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE operation=? AND state='queued'").run(operation);
+        return;
+      }
+      db.prepare(`UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE operation=? AND state='queued'
+        AND session=? AND route IS ? AND route_proof IS ?
+        AND EXISTS (SELECT 1 FROM detached_send_v1 r WHERE r.operation=detached_idle.operation AND r.session=? AND r.binding=? AND r.digest=?)`)
+        .run(operation, match.session, match.route, match.proof, match.session, match.binding, match.digest);
     });
+  }
+
+  /** Queued rows enqueued under an ordinary proof. A build from before routes existed would arm and dispatch them without it. */
+  ordinaryQueued(): number {
+    if (!this.idleEnabled) return 0;
+    return this.database(db => Number((db.prepare("SELECT count(*) AS n FROM detached_idle WHERE state='queued' AND route='ordinary'")
+      .get() as { n: number }).n), 'read');
+  }
+
+  /** Cancels every queued ordinary row, so that no reader of this ledger that ignores the recorded proof can dispatch one. */
+  settleOrdinaryIdle(): number {
+    if (!this.idleEnabled) return 0;
+    return this.queueTransaction(db => Number(db.prepare(
+      "UPDATE detached_idle SET state='cancelled',text=NULL,bytes=0 WHERE state='queued' AND route='ordinary'").run().changes));
   }
 
   idleTerminal(session: string, turn: string, outcome: NativeOutcome): void {

@@ -404,7 +404,12 @@ export function createHubPilotOperator(deps: { states?: () => SessionState[]; pr
           if (nodes.some(({ identity }) => !projected.some(binding => binding.sessionId === identity.key
             && binding.bindingGeneration === identity.bindingGeneration))) return fail('hub_binding_changed');
         }
+        // SP-S7.3: a queued ordinary row carries a proof only this build reads. Leaving legacy settles them before and after
+        // the mode changes, so that a build from before routes existed never finds one to arm.
+        const settle = () => { try { detachedReceipts(agentGraphPath())?.settleOrdinaryIdle(); return true; } catch { return false; } };
+        if (action === 'legacy' && !settle()) return fail('detached_ordinary_queue_unsettled');
         store.setCompanyMode(company, action, current.generation + 1, current.transitionId, current.generation);
+        if (action === 'legacy' && !settle()) return fail('detached_ordinary_queue_unsettled');
       }
       return { ok: true, status: status(store) };
     } catch (error) {

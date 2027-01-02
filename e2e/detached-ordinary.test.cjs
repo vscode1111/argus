@@ -114,7 +114,8 @@ function world(t, options = {}) {
   t.mock.method(hub, 'hubInterlockEnabled', () => active.value);
   t.mock.method(hub, 'hubInterlock', () => interlock);
   t.mock.method(hub, 'hubPilotService', () => { counts.pilotService++; throw Error('pilot_adapter_entry'); });
-  t.mock.method(detachedOwner, 'detachedReceipts', file => file === graph.file ? receipts : undefined);
+  const ledgerOn = { value: true };
+  t.mock.method(detachedOwner, 'detachedReceipts', file => ledgerOn.value && file === graph.file ? receipts : undefined);
   t.mock.method(channel, 'findAgentState', token => callers.get(token));
   t.mock.method(channel, 'listAgentStates', () => [state]);
   t.mock.method(channel, 'acquireSessionEntry', () => ({ state, created: false, release() {} }));
@@ -140,7 +141,7 @@ function world(t, options = {}) {
   };
   const lookup = original => command({ type: 'getDetachedReceipt', agentToken: original.agentToken, company: original.company, goal: original.goal,
     key: original.key, operationId: original.operationId, sessionId: original.sessionId });
-  return { n, graph, store, interlock, receipts, ledgerFile, owner, child, pilotWorker, state, caller, callers, counts, hooks, provider,
+  return { ledgerOn, n, graph, store, interlock, receipts, ledgerFile, owner, child, pilotWorker, state, caller, callers, counts, hooks, provider,
     active, command, message, rows, lookup, wdir, node, slot, document, restartQueue: () => { stop(); const next = detachedSend.startIdleQueue(graph, init, () => false); t.after(next); return next; } };
 }
 const refused = (promise, code) => assert.rejects(promise, error => { assert.equal(error.message, code); return true; });
@@ -467,4 +468,184 @@ test('SP-S7.3 a queued row waits while the ordinary evidence cannot be read, and
   live.notifyNativeTerminal(w.state, 'turn-other', 'success');
   await until(() => w.provider.frames.length === 1, 'the frame once the evidence reads');
   assert.equal(w.counts.attempts, 1);
+});
+
+// ---- Correction 1 ----
+
+test('SP-S7.3 c1 a replay that is not the stored receipt cancels nothing, and one that is the receipt is fenced by a conditional cancel', async t => {
+  const w = world(t);
+  w.provider.active = true; w.provider.activeTurnId = w.provider.provenTurnId = 'turn-predecessor';
+  const queued = w.message({ type: 'sendWhenIdle', text: 'Then recount the dock' });
+  assert.equal((await w.command(queued)).status, 'queued');
+  // The proof no longer matches (a freeze and thaw): any replay that reaches the proof comparison would fence the row.
+  freeze(w, 2); thaw(w, 3);
+  const before = JSON.stringify(w.rows());
+  // Same operation ID, another payload: the receipt is not this request's, so the stored row is neither cancelled nor erased.
+  await assert.rejects(w.command({ ...queued, text: 'A different request under the same ID' }), error => /receipt_payload_conflict/.test(error.message));
+  assert.equal(JSON.stringify(w.rows()), before, 'the queued row and its text are untouched');
+  // Another revision of the same request fails closed the same way.
+  await assert.rejects(w.command({ ...queued, expectedMode: 'plan' }));
+  assert.equal(JSON.stringify(w.rows()), before);
+  // The ledger-level cancel is conditional on the receipt it names.
+  const { route, route_proof: proof } = w.rows().queue[0], sent = w.rows().sends[0];
+  for (const other of [{ binding: 'not-the-binding' }, { digest: 'not-the-digest' }, { session: 'codex:someone-else' }]) {
+    w.receipts.cancelIdle(queued.operationId, { session: w.child, binding: sent.binding, digest: sent.digest, route, proof, ...other });
+    assert.equal(JSON.stringify(w.rows()), before, 'a cancel that names another receipt changes nothing');
+  }
+  w.receipts.cancelIdle(queued.operationId, { session: w.child, binding: sent.binding, digest: sent.digest, route: 'legacy', proof });
+  assert.equal(JSON.stringify(w.rows()), before, 'nor does one that names another route');
+  // Positive control: the exact request is fenced and erased.
+  assert.equal((await w.command(queued)).status, 'cancelled');
+  assert.equal(w.rows().queue[0].text, null);
+});
+
+test('SP-S7.3 c1 a rollback to a build from before routes finds no queued ordinary row once the legacy transition settled them', async t => {
+  const w = world(t);
+  w.provider.active = true; w.provider.activeTurnId = w.provider.provenTurnId = 'turn-predecessor';
+  const queued = w.message({ type: 'sendWhenIdle' });
+  assert.equal((await w.command(queued)).status, 'queued');
+  assert.equal(w.receipts.ordinaryQueued(), 1, 'the daemon reports the row, so a stop for a rollback refuses');
+  assert.deepEqual(detachedOwner.detachedHealthOf(w.receipts, 'r'), { state: 'ready', ordinaryQueued: 1 });
+  assert.deepEqual(detachedOwner.detachedHealthOf(undefined, 'r'), { state: 'unavailable', reason: 'r' });
+  const old = process.env.ARGUS_S7_3_BASE_OUT;
+  const reader = old && require(path.join(old, 'backend/detachedReceipt'));
+  const oldRows = () => new reader.DetachedReceipts(w.ledgerFile, `ledger-${w.n}`, () => true).pendingIdle()
+    .map(row => [row.operation, row.text]);
+  if (reader) assert.deepEqual(oldRows().map(row => row[0]), [queued.operationId], 'control: the base reader sees the row as queued work');
+  assert.equal(w.receipts.settleOrdinaryIdle(), 1);
+  assert.equal(w.receipts.ordinaryQueued(), 0);
+  if (reader) assert.deepEqual(oldRows(), [], 'the base reader finds nothing to arm or dispatch');
+  assert.equal((await w.lookup(queued)).status, 'cancelled');
+  assert.equal(w.rows().queue[0].text, null);
+  // A legacy-route row is not an ordinary row: it is left alone.
+  w.active.value = false;
+  assert.equal((await w.command(w.message({ type: 'sendWhenIdle', operationId: `legacy-${w.n}` }))).status, 'queued');
+  w.active.value = true;
+  assert.equal(w.receipts.settleOrdinaryIdle(), 0);
+  assert.equal(w.rows().queue.filter(row => row.state === 'queued').length, 1);
+});
+
+test('SP-S7.3 c1 the legacy transition settles queued ordinary rows, and the restart script refuses to stop while any remain', async t => {
+  const { randomBytes } = require('node:crypto');
+  const w = world(t);
+  const ownerKey = randomBytes(32).toString('hex');
+  // The operator reads its owner key at load, so it runs in a child with the same mocks' data on disk.
+  const script = `
+    const path = require('node:path');
+    process.env.ARGUS_S3A_OWNER_KEY = ${JSON.stringify(ownerKey)};
+    const out = ${JSON.stringify(out)};
+    const { HubInterlockStore } = require(path.join(out, 'backend/hubInterlockStore'));
+    const hub = require(path.join(out, 'backend/hubInterlock'));
+    const requests = require(path.join(out, 'backend/agentGraphRequests'));
+    const owner = require(path.join(out, 'backend/detachedOwner'));
+    const { DetachedReceipts } = require(path.join(out, 'backend/detachedReceipt'));
+    const { createHubPilotOperator } = require(path.join(out, 'backend/hubPilotOperator'));
+    // A company with no binding, frozen, so that the only thing between it and legacy is the queue.
+    const store = new HubInterlockStore(${JSON.stringify(path.join(w.wdir, 'operator-store.sqlite'))});
+    store.setCompanyMode('scub111g', 'frozen', 1);
+    const receipts = new DetachedReceipts(${JSON.stringify(w.ledgerFile)}, ${JSON.stringify(`ledger-${w.n}`)}, () => true);
+    receipts.enableIdle();
+    requests.agentGraphPath = () => ${JSON.stringify(w.graph.file)};
+    owner.detachedReceipts = () => receipts;
+    hub.installHubInterlockForTest(new hub.HubInterlock({ store, pilotCompany: 'scub111g', membershipOf: () => ({ companies: [], goals: [] }) }));
+    const run = createHubPilotOperator({ states: () => [] });
+    (async () => {
+      const before = receipts.ordinaryQueued();
+      const reply = await run(JSON.stringify({ type: 's3aPilot', action: 'legacy', ownerKey: ${JSON.stringify(ownerKey)} }));
+      console.log(JSON.stringify({ before, reply, after: receipts.ordinaryQueued(), mode: store.companyMode('scub111g').mode }));
+    })();`;
+  w.provider.active = true; w.provider.activeTurnId = w.provider.provenTurnId = 'turn-predecessor';
+  assert.equal((await w.command(w.message({ type: 'sendWhenIdle' }))).status, 'queued');
+  const { spawnSync } = require('node:child_process');
+  const ran = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env: { ...process.env, ARGUS_CONFIG: process.env.ARGUS_CONFIG } });
+  const result = JSON.parse(ran.stdout.trim().split('\n').pop() || '{}');
+  assert.equal(result.before, 1, ran.stderr);
+  assert.equal(result.reply.ok, true, JSON.stringify(result));
+  assert.deepEqual([result.after, result.mode], [0, 'legacy']);
+  assert.equal(w.rows().queue[0].state, 'cancelled');
+  // The restart script refuses a stop while the daemon reports queued ordinary rows, with or without --require-drained.
+  const source = fs.readFileSync(path.join(__dirname, '../scripts/restart-daemon-detached.js'), 'utf8');
+  assert.match(source, /ordinaryQueued[\s\S]{0,200}Ordinary queued rows remain/);
+  assert.ok(source.indexOf('Ordinary queued rows remain') < source.indexOf("includes('--require-drained')"), 'checked before, and regardless of, the optional flag');
+});
+
+test('SP-S7.3 c1 an unavailable Hub ledger stops the scan at one fast read, and a pass after it proceeds', async t => {
+  const w = world(t);
+  w.provider.active = true; w.provider.activeTurnId = w.provider.provenTurnId = 'turn-predecessor';
+  const queued = [w.message({ type: 'sendWhenIdle', text: 'first' }), w.message({ type: 'sendWhenIdle', text: 'second' })];
+  for (const each of queued) assert.equal((await w.command(each)).status, 'queued');
+  // A row that is not a dispatch candidate (its predecessor still runs) is not proved: the scan reads no Hub authority for it.
+  const reads = t.mock.method(w.store, 'companyMode');
+  live.notifyNativeTerminal(w.state, 'turn-other', 'success');
+  await settles(250);
+  assert.equal(reads.mock.callCount(), 0, 'no Hub read while no row is a dispatch candidate');
+  // Another writer holds the Hub store.
+  const lock = new DatabaseSync(w.store.file);
+  lock.exec('BEGIN EXCLUSIVE');
+  w.provider.active = false;
+  const started = Date.now();
+  live.notifyNativeTerminal(w.state, 'turn-predecessor', 'success');
+  await settles(400);
+  await sleep(0);
+  assert.ok(Date.now() - started < 3000, `the scan did not wait on the locked ledger (${Date.now() - started} ms)`);
+  assert.deepEqual([w.counts.attempts, w.provider.frames.length], [0, 0], 'held: no admission call and no frame');
+  assert.deepEqual(w.rows().queue.map(row => row.state), ['queued', 'queued'], 'neither row was cancelled');
+  lock.exec('ROLLBACK'); lock.close();
+  await until(() => w.provider.frames.length === 1, 'the head dispatches once the ledger is readable');
+  assert.ok(w.provider.frames[0].includes('first'));
+});
+
+test('SP-S7.3 c1 after one failed Hub read the rest of a scan reads nothing and holds, and a fresh scan reads again', async t => {
+  const w = world(t);
+  w.provider.active = true; w.provider.activeTurnId = w.provider.provenTurnId = 'turn-predecessor';
+  assert.equal((await w.command(w.message({ type: 'sendWhenIdle' }))).status, 'queued');
+  const row = w.rows().queue[0];
+  const reads = t.mock.method(w.store, 'companyMode');
+  const lock = new DatabaseSync(w.store.file);
+  lock.exec('BEGIN EXCLUSIVE');
+  const scan = { down: false };
+  const started = Date.now();
+  assert.equal(detachedSend.rowRoute(row, scan), 'hold');
+  assert.ok(Date.now() - started < 2000, 'the failed read was fast');
+  assert.equal(scan.down, true);
+  lock.exec('ROLLBACK'); lock.close();
+  const after = reads.mock.callCount();
+  assert.equal(detachedSend.rowRoute(row, scan), 'hold', 'the same scan holds without reading, although the ledger is readable again');
+  assert.equal(reads.mock.callCount(), after, 'no read in the rest of the scan');
+  assert.equal(typeof detachedSend.rowRoute(row, { down: false }), 'object', 'a fresh scan reads and proves the row');
+});
+
+test('SP-S7.3 c1 the queue status lists an ordinary row only while its stored proof is current, and a legacy row stays listed', async t => {
+  const w = world(t);
+  w.provider.active = true; w.provider.activeTurnId = w.provider.provenTurnId = 'turn-predecessor';
+  const queued = w.message({ type: 'sendWhenIdle' });
+  assert.equal((await w.command(queued)).status, 'queued');
+  const ask = () => detachedSend.idleQueueStatus(w.graph, { agentToken: 'owner-token', company: COMPANY, goal: GOAL, key: KEY }).map(entry => entry.operationId);
+  assert.deepEqual(ask(), [queued.operationId], 'positive control');
+  freeze(w, 2);
+  assert.deepEqual(ask(), [], 'frozen: not listed');
+  thaw(w, 3);
+  assert.deepEqual(ask(), [], 'a look-alike thaw does not renew the proof');
+  // A legacy-route row (queued by the original route while the interlock was off) stays visible as before.
+  const legacy = w.message({ type: 'sendWhenIdle', operationId: `legacy-${w.n}`, text: 'legacy text' });
+  w.active.value = false;
+  assert.equal((await w.command(legacy)).status, 'queued');
+  assert.deepEqual(ask(), [legacy.operationId]);
+  w.active.value = true;
+  assert.deepEqual(ask(), [legacy.operationId]);
+});
+
+test('SP-S7.3 c1 the policy follows the stored company, and a managed queue request is refused before any receipt read', async t => {
+  const w = world(t);
+  // An asserted company that is not the stored one is refused before the ledger is looked at.
+  w.ledgerOn.value = false;
+  await refused(w.command(w.message({ company: 'acme' })), 'agent_forbidden');
+  w.ledgerOn.value = true;
+  // A confirmed managed target gets the queue refusal although every receipt read fails; the control shows those reads do fail.
+  const managed = w.message({ type: 'sendWhenIdle', goal: PILOT_GOAL, sessionId: w.pilotWorker });
+  t.mock.method(w.store, 'journal', () => { throw Error('journal unreadable'); });
+  await refused(w.command(w.message()), 'hub_identity_unavailable');
+  await refused(w.command(managed), 'hub_s3b_only');
+  assert.deepEqual(w.rows(), { sends: [], queue: [] });
+  assert.equal(w.provider.frames.length, 0);
 });

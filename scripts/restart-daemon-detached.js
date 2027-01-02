@@ -186,6 +186,9 @@ async function stopRecordedOwner() {
   const health = await reply.json();
   const current = readOwner();
   if (!reply.ok || health.pid !== pid || current?.pid !== pid || current.port !== owner.port) throw Error('Serving daemon identity changed');
+  // Always, not only with --require-drained: a replacement that predates the ordinary proof would arm and dispatch these rows.
+  const ordinary = health.detached?.ordinaryQueued;
+  if (ordinary === 'unknown' || typeof ordinary === 'number' && ordinary > 0) throw Error('Ordinary queued rows remain. Settle them before stopping the daemon.');
   if (process.argv.includes('--require-drained') && (health.graphDrain?.ready !== true || health.graphDrain?.fenced !== true)) {
     throw Error('Graph window drain has not cleared. Keep the daemon running.');
   }

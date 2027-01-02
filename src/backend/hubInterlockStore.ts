@@ -376,6 +376,12 @@ export class HubInterlockStore {
   }
 
   private database<T>(action: (db: Database) => T): T { return withDurableLedger(this.file, action, { failFast: this.retryingWrite }); }
+  /** SP-S7.3: reads inside `action` wait for no competing writer, so a held lock is an unavailable store at once, not after five seconds. */
+  failFastReads<T>(action: () => T): T {
+    const previous = this.retryingWrite;
+    this.retryingWrite = true;
+    try { return action(); } finally { this.retryingWrite = previous; }
+  }
   private attemptWrite<T>(attempt: number, write: () => T): T {
     const previous = this.retryingWrite;
     this.retryingWrite = previous || attempt > 0;
@@ -473,7 +479,7 @@ export class HubInterlockStore {
           'SELECT identity_key AS identityKey, company, team FROM hub_binding WHERE company=? OR identity_key=?')
           .all(key(company, 'company'), key(identityKey, 'identity')) as { identityKey: string; company: string; team: string }[] };
       } finally { db.exec('ROLLBACK'); }
-    }, { readOnly: true });
+    }, { readOnly: true, failFast: this.retryingWrite });
   }
 
   hiddenKeys(): Set<string> {
